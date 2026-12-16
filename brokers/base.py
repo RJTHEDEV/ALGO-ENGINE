@@ -7,9 +7,18 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, Optional
 
-from core.models import AssetClass, Bar, Instrument, OrderRequest, OrderResult, Position
+from core.models import (
+    AssetClass,
+    Bar,
+    Instrument,
+    OrderRequest,
+    OrderResult,
+    Position,
+    PrivateExecutionEvent,
+)
 
 BarCallback = Callable[[Bar], Awaitable[None] | None]
+PrivateExecutionCallback = Callable[[PrivateExecutionEvent], Awaitable[None] | None]
 
 
 class BaseBroker(ABC):
@@ -66,6 +75,24 @@ class BaseBroker(ABC):
     @abstractmethod
     async def place_order(self, order: OrderRequest) -> OrderResult:
         """Submit a risk-approved order to the broker."""
+
+    @abstractmethod
+    async def amend_order(
+        self,
+        broker_order_id: str,
+        instrument: Instrument,
+        *,
+        new_price: float | None = None,
+        new_quantity: float | None = None,
+    ) -> OrderResult:
+        """Amend price and/or quantity of an open working order in-place."""
+
+    @abstractmethod
+    async def subscribe_private_executions(
+        self,
+        callback: PrivateExecutionCallback,
+    ) -> None:
+        """Subscribe to real-time authenticated execution, order, and position updates."""
 
     @abstractmethod
     async def cancel_all_orders(self, instrument: Optional[Instrument] = None) -> int:

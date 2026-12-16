@@ -16,10 +16,12 @@ from core.models import (
     AssetClass,
     Bar,
     Instrument,
+    OrderBookSnapshot,
     OrderRequest,
     OrderType,
     Position,
     Side,
+    TradeTick,
     bars_to_dataframe,
     standardize_ohlcv_df,
 )
@@ -499,6 +501,227 @@ class BacktestEngine:
             sharpe_ratio=sharpe_ratio,
             win_rate=float(win_rate),
             profit_factor=float(profit_factor),
+            trade_count=len(trades),
+            total_fees=float(total_fees),
+            total_funding=float(total_funding),
+            trades=trades,
+            equity_curve=equity_curve,
+        )
+
+    def run_l2_replay(
+        self,
+        instrument: Instrument,
+        snapshots: Sequence[OrderBookSnapshot],
+        *,
+        ticks: Sequence[TradeTick] | None = None,
+        maker_queue_fill_alpha: float = 0.85,
+        seed: int = 42,
+    ) -> BacktestResult:
+        """Replay chronological L2 ``OrderBookSnapshot`` frames with maker queue-fill probability & funding accruals.
+
+        - Feeds live ``MicrostructureState`` into strategies that expose ``on_microstructure(...)``
+          or ``update_microstructure(...)``.
+        - Models passive maker fills probabilistically based on resting queue depth vs order size
+          and whether subsequent BBO touches/trades through the limit price.
+        - Accrues 8-hour perpetual funding rates on open ``CRYPTO_PERP`` positions.
+        """
+        from data.streams import MicrostructureTracker
+
+        if not snapshots:
+            return BacktestResult(
+                initial_capital=self._config.initial_capital,
+                final_equity=self._config.initial_capital,
+                total_return_pct=0.0,
+                cagr_pct=0.0,
+                max_drawdown_pct=0.0,
+                sharpe_ratio=0.0,
+                win_rate=0.0,
+                profit_factor=0.0,
+                trade_count=0,
+                total_fees=0.0,
+            )
+
+        rng = np.random.default_rng(seed)
+        sorted_snaps = sorted(snapshots, key=lambda s: (s.timestamp_utc, s.update_id))
+        sorted_ticks = sorted(ticks or [], key=lambda t: t.timestamp_utc)
+        tick_idx = 0
+
+        tracker = MicrostructureTracker(instrument.symbol)
+        cash = float(self._config.initial_capital)
+        pos_qty = 0.0
+        pos_entry_price = 0.0
+        pos_entry_time = sorted_snaps[0].timestamp_utc
+        pos_entry_fee = 0.0
+        pos_funding_accrued = 0.0
+        total_fees = 0.0
+        total_funding = 0.0
+        trades: list[TradeRecord] = []
+        equity_curve: list[dict[str, Any]] = []
+        pending_maker: OrderRequest | None = None
+        last_funding_bucket: int | None = None
+        synth_rows: list[dict[str, Any]] = []
+
+        for snap in sorted_snaps:
+            ts = snap.timestamp_utc
+            while tick_idx < len(sorted_ticks) and sorted_ticks[tick_idx].timestamp_utc <= ts:
+                tracker.on_trade(sorted_ticks[tick_idx])
+                tick_idx += 1
+            micro = tracker.on_orderbook(snap, is_stale=False)
+            mid = snap.mid_price
+            if mid <= 0:
+                continue
+
+            # 1. Accrue 8h perpetual funding if crossing an 8h boundary
+            if instrument.asset_class == AssetClass.CRYPTO_PERP and pos_qty != 0.0:
+                bucket = int(ts.timestamp()) // _EIGHT_HOURS_SECONDS
+                if last_funding_bucket is not None and bucket > last_funding_bucket:
+                    periods = bucket - last_funding_bucket
+                    notional = instrument.notional_value(pos_qty, mid)
+                    funding_cash = (-notional if pos_qty > 0 else notional) * self._config.perp_funding_rate_8h * periods
+                    cash += funding_cash
+                    total_funding += funding_cash
+                    pos_funding_accrued += funding_cash
+                last_funding_bucket = bucket
+            elif pos_qty == 0.0:
+                last_funding_bucket = int(ts.timestamp()) // _EIGHT_HOURS_SECONDS
+
+            # 2. Evaluate pending passive maker order against current BBO queue depth
+            if pending_maker is not None:
+                lmt = pending_maker.limit_price or mid
+                touched = (
+                    (pending_maker.side == Side.BUY and snap.best_ask <= lmt)
+                    or (pending_maker.side == Side.SELL and snap.best_bid >= lmt)
+                )
+                queue_vol = snap.volume_at_price(pending_maker.side, lmt)
+                fill_prob = 1.0 if touched else min(
+                    0.95,
+                    maker_queue_fill_alpha * (pending_maker.quantity / max(queue_vol + pending_maker.quantity, 1e-9)),
+                )
+                if touched or float(rng.random()) < fill_prob:
+                    fill_px = instrument.round_price(lmt)
+                    fee_bps = (
+                        self._config.bybit_perp_maker_bps
+                        if instrument.asset_class == AssetClass.CRYPTO_PERP
+                        else self._config.bybit_spot_maker_bps
+                    )
+                    fee = instrument.notional_value(pending_maker.quantity, fill_px) * (fee_bps / 10_000.0)
+                    cash -= fee
+                    total_fees += fee
+                    signed_delta = pending_maker.quantity if pending_maker.side == Side.BUY else -pending_maker.quantity
+                    if pos_qty == 0.0:
+                        pos_qty = signed_delta
+                        pos_entry_price = fill_px
+                        pos_entry_time = ts
+                        pos_entry_fee = fee
+                        pos_funding_accrued = 0.0
+                    elif (pos_qty > 0 and signed_delta < 0) or (pos_qty < 0 and signed_delta > 0):
+                        close_qty = min(abs(pos_qty), abs(signed_delta))
+                        signed_close = close_qty if pos_qty > 0 else -close_qty
+                        gross_pnl = instrument.pnl(signed_close, pos_entry_price, fill_px)
+                        cash += gross_pnl
+                        trades.append(
+                            TradeRecord(
+                                symbol=instrument.symbol,
+                                asset_class=instrument.asset_class,
+                                side=Side.BUY if pos_qty > 0 else Side.SELL,
+                                quantity=close_qty,
+                                contract_multiplier=instrument.contract_multiplier,
+                                entry_time=pos_entry_time,
+                                exit_time=ts,
+                                entry_price=pos_entry_price,
+                                exit_price=fill_px,
+                                gross_pnl=gross_pnl,
+                                fees=pos_entry_fee + fee,
+                                funding_pnl=pos_funding_accrued,
+                                net_pnl=gross_pnl - (pos_entry_fee + fee) + pos_funding_accrued,
+                                exit_reason="l2_maker_fill",
+                            )
+                        )
+                        pos_qty = 0.0
+                        pos_entry_price = 0.0
+                        pos_entry_fee = 0.0
+                        pos_funding_accrued = 0.0
+                    pending_maker = None
+
+            synth_rows.append(
+                {
+                    "timestamp": ts,
+                    "open": mid,
+                    "high": max(mid, snap.best_ask or mid),
+                    "low": min(mid, snap.best_bid or mid),
+                    "close": mid,
+                    "volume": snap.best_bid_size + snap.best_ask_size,
+                }
+            )
+            unrealized = instrument.pnl(pos_qty, pos_entry_price, mid) if pos_qty != 0.0 else 0.0
+            equity = cash + unrealized
+            equity_curve.append({"timestamp": ts, "equity": equity, "position_qty": pos_qty})
+
+            if len(synth_rows) < 20 or pending_maker is not None:
+                continue
+
+            cur_pos = (
+                Position(
+                    instrument=instrument,
+                    quantity=pos_qty,
+                    avg_entry_price=pos_entry_price,
+                    market_price=mid,
+                    unrealized_pnl=unrealized,
+                    updated_at=ts,
+                )
+                if pos_qty != 0.0
+                else None
+            )
+            tf = self._strategy.timeframes[0]
+            window_df = standardize_ohlcv_df(pd.DataFrame(synth_rows[-60:]))
+            if hasattr(self._strategy, "on_microstructure"):
+                sig = self._strategy.on_microstructure(instrument, micro, {tf: window_df}, cur_pos)
+            else:
+                if hasattr(self._strategy, "update_microstructure"):
+                    self._strategy.update_microstructure(instrument.symbol, micro, mark_price=mid)
+                sig = self._strategy.on_bars(instrument, {tf: window_df}, cur_pos)
+
+            if sig is None:
+                continue
+            order = self._risk.build_order_from_signal(sig, equity=equity, mark_price=mid, current_position=cur_pos)
+            if order is None:
+                continue
+            lmt_px = snap.best_bid if order.side == Side.BUY else snap.best_ask
+            order = order.model_copy(update={"order_type": OrderType.LIMIT, "limit_price": instrument.round_price(lmt_px)})
+            decision = self._risk.evaluate(
+                order,
+                equity=equity,
+                open_positions=[cur_pos] if cur_pos is not None else [],
+                mark_price=mid,
+                now=ts,
+            )
+            if decision.approved and decision.order is not None:
+                pending_maker = decision.order
+
+        final_equity = equity_curve[-1]["equity"] if equity_curve else self._config.initial_capital
+        total_return_pct = (final_equity - self._config.initial_capital) / self._config.initial_capital
+        equities = np.array([pt["equity"] for pt in equity_curve], dtype=float)
+        if len(equities) > 1:
+            peaks = np.maximum.accumulate(equities)
+            max_dd = float(np.max((peaks - equities) / np.where(peaks > 0, peaks, 1.0)))
+            rets = np.diff(equities) / np.where(equities[:-1] > 0, equities[:-1], 1.0)
+            std = float(np.std(rets, ddof=1)) if len(rets) > 1 else 0.0
+            sharpe = float((np.mean(rets) / std) * np.sqrt(252)) if std > 0 else 0.0
+        else:
+            max_dd = 0.0
+            sharpe = 0.0
+
+        wins = [t.net_pnl for t in trades if t.net_pnl > 0]
+        losses = [abs(t.net_pnl) for t in trades if t.net_pnl <= 0]
+        return BacktestResult(
+            initial_capital=self._config.initial_capital,
+            final_equity=float(final_equity),
+            total_return_pct=float(total_return_pct),
+            cagr_pct=float(total_return_pct),
+            max_drawdown_pct=max_dd,
+            sharpe_ratio=sharpe,
+            win_rate=len(wins) / len(trades) if trades else 0.0,
+            profit_factor=(sum(wins) / sum(losses)) if losses and sum(losses) > 0 else (999.0 if wins else 0.0),
             trade_count=len(trades),
             total_fees=float(total_fees),
             total_funding=float(total_funding),

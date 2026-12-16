@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from enum import Enum
@@ -387,3 +388,168 @@ class Position(BaseModel):
     def compute_unrealized_pnl(self, mark_price: float) -> float:
         """Compute unrealized PnL at ``mark_price`` using the instrument's contract multiplier."""
         return self.instrument.pnl(self.quantity, self.avg_entry_price, mark_price)
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Tick-Level L2 Order Book & Trade Tape Microstructure Models
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class OrderBookLevel:
+    """Single price level in an L2 order book."""
+
+    price: float
+    size: float
+
+    def __post_init__(self) -> None:
+        if self.price <= 0.0:
+            raise ValueError(f"OrderBookLevel price must be > 0, got {self.price}")
+        if self.size < 0.0:
+            raise ValueError(f"OrderBookLevel size must be >= 0, got {self.size}")
+
+
+@dataclass(frozen=True, slots=True)
+class OrderBookSnapshot:
+    """Immutable, slotted L2 order-book snapshot with UTC timestamp & microstructure helpers."""
+
+    symbol: str
+    timestamp_utc: datetime
+    update_id: int
+    bids: tuple[OrderBookLevel, ...]
+    asks: tuple[OrderBookLevel, ...]
+    checksum: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "timestamp_utc",
+            ensure_utc(self.timestamp_utc, assume_utc_if_naive=False),
+        )
+        if not isinstance(self.bids, tuple):
+            object.__setattr__(self, "bids", tuple(self.bids))
+        if not isinstance(self.asks, tuple):
+            object.__setattr__(self, "asks", tuple(self.asks))
+
+    @property
+    def best_bid(self) -> float:
+        return self.bids[0].price if self.bids else 0.0
+
+    @property
+    def best_ask(self) -> float:
+        return self.asks[0].price if self.asks else 0.0
+
+    @property
+    def best_bid_size(self) -> float:
+        return self.bids[0].size if self.bids else 0.0
+
+    @property
+    def best_ask_size(self) -> float:
+        return self.asks[0].size if self.asks else 0.0
+
+    @property
+    def mid_price(self) -> float:
+        if self.best_bid > 0.0 and self.best_ask > 0.0:
+            return 0.5 * (self.best_bid + self.best_ask)
+        return self.best_bid or self.best_ask
+
+    @property
+    def spread_bps(self) -> float:
+        mid = self.mid_price
+        if mid <= 0.0 or self.best_bid <= 0.0 or self.best_ask <= 0.0:
+            return 0.0
+        return ((self.best_ask - self.best_bid) / mid) * 10_000.0
+
+    def imbalance(self, depth: int = 5) -> float:
+        """Top-N Order Book Imbalance in ``[-1.0, +1.0]``: ``(bid_vol - ask_vol) / (bid_vol + ask_vol)``."""
+        n = max(1, depth)
+        bid_vol = sum(lvl.size for lvl in self.bids[:n])
+        ask_vol = sum(lvl.size for lvl in self.asks[:n])
+        total = bid_vol + ask_vol
+        if total <= 0.0:
+            return 0.0
+        return (bid_vol - ask_vol) / total
+
+    def volume_at_price(self, side: Side, price: float, tol: float = 1e-9) -> float:
+        """Return resting size at ``price`` on the given side of the book."""
+        levels = self.bids if side == Side.BUY else self.asks
+        for lvl in levels:
+            if abs(lvl.price - price) <= tol:
+                return lvl.size
+        return 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class TradeTick:
+    """Single public trade print from the exchange trade tape."""
+
+    symbol: str
+    timestamp_utc: datetime
+    price: float
+    size: float
+    side: Side
+    is_liquidation: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "timestamp_utc",
+            ensure_utc(self.timestamp_utc, assume_utc_if_naive=False),
+        )
+        if self.price <= 0.0:
+            raise ValueError(f"TradeTick price must be > 0, got {self.price}")
+        if self.size < 0.0:
+            raise ValueError(f"TradeTick size must be >= 0, got {self.size}")
+
+
+@dataclass(frozen=True, slots=True)
+class MicrostructureState:
+    """Rolling real-time order-book & trade-tape microstructure state for a symbol."""
+
+    symbol: str
+    timestamp_utc: datetime
+    obi: float = 0.0  # Top-N Order Book Imbalance in [-1, +1]
+    cvd: float = 0.0  # Rolling Cumulative Volume Delta (buy_vol - sell_vol)
+    trade_intensity: float = 0.0  # Trades per second over rolling window
+    vpin: float = 0.0  # Volume-Synchronized Probability of Informed Trading in [0, 1]
+    toxicity_score: float = 0.0  # Composite adverse-selection toxicity score in [0, 1]
+    lead_lag_dislocation_bps: float = 0.0  # External venue mid vs local mid (bps)
+    spread_bps: float = 0.0
+    liquidation_imbalance: float = 0.0  # Signed liquidation volume (buy_liq - sell_liq)
+    is_feed_stale: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "timestamp_utc",
+            ensure_utc(self.timestamp_utc, assume_utc_if_naive=False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateExecutionEvent:
+    """Normalized private WebSocket execution or position update event."""
+
+    broker: str
+    event_type: str  # "execution" | "order" | "position"
+    symbol: str
+    timestamp_utc: datetime
+    broker_order_id: str = ""
+    client_order_id: str = ""
+    side: Side | None = None
+    filled_qty: float = 0.0
+    avg_fill_price: float = 0.0
+    commission: float = 0.0
+    status: OrderStatus | None = None
+    position_qty: float | None = None
+    position_entry_price: float | None = None
+    stop_loss: float | None = None
+    liq_price: float | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "timestamp_utc",
+            ensure_utc(self.timestamp_utc, assume_utc_if_naive=False),
+        )

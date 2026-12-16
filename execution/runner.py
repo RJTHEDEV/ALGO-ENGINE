@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -24,15 +25,18 @@ from core.models import (
     OrderResult,
     OrderStatus,
     Position,
+    PrivateExecutionEvent,
     Side,
     SignalAction,
+    TimeInForce,
     bars_to_dataframe,
     utc_now,
 )
+from data.lead_lag import CrossVenueLeadLagWatcher
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
 from execution.state_db import StateDB
-from execution.telemetry import TelemetryAnalyzer
+from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.manager import RiskDecision, RiskManager
 from strategy.base import BaseStrategy
@@ -169,6 +173,8 @@ class LiveRunner:
             TrailingStopConfig(enabled=settings.trailing_stop_enabled)
         )
         self._heartbeat_ping_url = settings.heartbeat_ping_url.get_secret_value().strip()
+        self._metrics = ExecutionMetricsTracker()
+        self._lead_lag_watcher: CrossVenueLeadLagWatcher | None = None
 
         self._entries: list[WatchlistEntry] = []
         if watchlist is not None:
@@ -199,6 +205,10 @@ class LiveRunner:
     def positions(self) -> dict[str, Position]:
         return dict(self._positions)
 
+    @property
+    def metrics(self) -> ExecutionMetricsTracker:
+        return self._metrics
+
     def _broker_for_symbol(self, symbol: str) -> BaseBroker:
         entry = self._symbol_to_entry[symbol]
         if entry.broker not in self._brokers:
@@ -214,6 +224,13 @@ class LiveRunner:
 
         await self.reconcile_once()
         await self.emit_heartbeat(status="STARTED")
+
+        # Subscribe to real-time authenticated private execution & position WebSocket streams
+        for name, brk in self._brokers.items():
+            try:
+                await brk.subscribe_private_executions(self._on_private_execution)
+            except Exception as exc:
+                logger.warning("Private execution WS subscription failed on %s: %s", name, exc)
 
         # Pre-seed rolling bar windows so the strategy is ready on the very first closed candle
         warmup_bars = max(self._strategy.lookback_bars + 10, 50)
@@ -254,6 +271,25 @@ class LiveRunner:
                         exc,
                     )
             await stream_mgr.subscribe(entry.instrument, entry.timeframe, self.handle_bar)
+            if self._settings.enable_l2_streams:
+                try:
+                    await stream_mgr.subscribe_orderbook(entry.instrument, depth=50)
+                    await stream_mgr.subscribe_trades(entry.instrument)
+                except Exception as exc:
+                    logger.warning("L2/trade stream subscription failed for %s: %s", entry.instrument.symbol, exc)
+
+        if self._settings.enable_lead_lag_guard and "bybit" in self._streams:
+            bybit_syms = [e.instrument.symbol for e in self._entries if e.broker == "bybit"]
+            if bybit_syms:
+                bybit_stream = self._streams["bybit"]
+                self._lead_lag_watcher = CrossVenueLeadLagWatcher(
+                    bybit_syms,
+                    local_mid_provider=lambda s: (
+                        book.mid_price if (book := bybit_stream.get_orderbook(s)) is not None else None
+                    ),
+                    on_dislocation=bybit_stream.set_lead_lag_dislocation,
+                )
+                await self._lead_lag_watcher.start()
 
         self._running = True
         self._stop_event.clear()
@@ -271,6 +307,10 @@ class LiveRunner:
             pass
         self._running = False
         self._stop_event.set()
+
+        if self._lead_lag_watcher is not None:
+            await self._lead_lag_watcher.stop()
+            self._lead_lag_watcher = None
 
         for task in self._tasks:
             task.cancel()
@@ -342,8 +382,45 @@ class LiveRunner:
                 risk_reason=risk_reason,
             )
 
+    async def _on_private_execution(self, event: PrivateExecutionEvent) -> None:
+        """Apply real-time private WebSocket execution and position updates under ``_order_lock``."""
+        async with self._order_lock:
+            entry = self._symbol_to_entry.get(event.symbol)
+            if event.event_type == "position" and event.position_qty is not None:
+                if abs(event.position_qty) <= 1e-12:
+                    self._positions.pop(event.symbol, None)
+                    self._trailing_stop.clear_symbol(event.symbol)
+                elif entry is not None:
+                    prev = self._positions.get(event.symbol)
+                    self._positions[event.symbol] = Position(
+                        instrument=entry.instrument,
+                        quantity=event.position_qty,
+                        avg_entry_price=event.position_entry_price or (prev.avg_entry_price if prev else 0.0),
+                        market_price=prev.market_price if prev else (event.position_entry_price or 0.0),
+                        stop_loss=event.stop_loss if event.stop_loss is not None else (prev.stop_loss if prev else None),
+                        liq_price=event.liq_price if event.liq_price is not None else (prev.liq_price if prev else None),
+                        updated_at=event.timestamp_utc,
+                    )
+            elif event.event_type == "execution" and event.filled_qty > 0 and entry is not None:
+                res = OrderResult(
+                    client_order_id=event.client_order_id or event.broker_order_id,
+                    broker_order_id=event.broker_order_id,
+                    instrument=entry.instrument,
+                    side=event.side or Side.BUY,
+                    quantity=event.filled_qty,
+                    status=event.status or OrderStatus.FILLED,
+                    filled_qty=event.filled_qty,
+                    avg_fill_price=event.avg_fill_price,
+                    commission=event.commission,
+                    timestamp=event.timestamp_utc,
+                    raw=event.raw,
+                )
+                if hasattr(self._db, "log_fill"):
+                    await self._db.log_fill(broker=event.broker, result=res)
+
     async def handle_bar(self, bar: Bar, entry_df: pd.DataFrame) -> OrderResult | None:
         """Closed-candle pipeline: bar window -> Strategy -> RiskManager -> Broker -> StateDB."""
+        t0_ns = time.perf_counter_ns()
         symbol = bar.instrument.symbol
         entry = self._symbol_to_entry.get(symbol)
         if entry is None:
@@ -352,6 +429,11 @@ class LiveRunner:
 
         broker = self._brokers[entry.broker]
         stream_mgr = self._streams[entry.broker]
+
+        # Pause new entries if L2 order-book feed is marked stale (sequence gap / resync pending)
+        if stream_mgr.is_feed_stale(symbol):
+            logger.warning("Skipping signal evaluation for %s: L2 feed is stale pending resync.", symbol)
+            return None
         bars_by_tf: dict[str, pd.DataFrame] = {bar.timeframe: entry_df}
         for tf in self._strategy.timeframes:
             if tf != bar.timeframe:
@@ -391,6 +473,8 @@ class LiveRunner:
         )
         if signal_obj is None:
             return None
+        t_sig_ns = time.perf_counter_ns()
+        self._metrics.record_tick_to_signal((t_sig_ns - t0_ns) / 1_000_000.0)
 
         if hasattr(self._db, "log_signal"):
             await self._db.log_signal(signal_obj)
@@ -530,6 +614,12 @@ class LiveRunner:
             result = await self._maker_executor.execute(broker, decision.order)
         else:
             result = await broker.place_order(decision.order)
+        t_ack_ns = time.perf_counter_ns()
+        self._metrics.record_signal_to_ack((t_ack_ns - t_sig_ns) / 1_000_000.0)
+        if result.filled_qty > 0:
+            self._metrics.record_fill_type(
+                is_maker=(self._maker_executor is not None and decision.order.time_in_force == TimeInForce.POST_ONLY)
+            )
 
         # Roll back optimistic reservation if order was rejected/cancelled with zero fill
         if result.filled_qty <= 0 and result.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
@@ -602,6 +692,10 @@ class LiveRunner:
             if broker_discrepancies:
                 logger.warning("Reconciliation discrepancies on %s: %s", name, broker_discrepancies)
                 all_discrepancies.extend(broker_discrepancies)
+                await self._alerter.send(
+                    "STATE_DRIFT",
+                    f"Broker '{name}' reconciliation drift detected: {broker_discrepancies}",
+                )
 
         self._positions = new_positions
         return all_discrepancies

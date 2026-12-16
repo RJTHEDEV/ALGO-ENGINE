@@ -1,4 +1,4 @@
-"""Passive PostOnly maker order execution helper to minimize fee & slippage drag."""
+"""Dynamic BBO-pegged PostOnly maker execution engine with toxicity & queue-evaporation protection."""
 
 from __future__ import annotations
 
@@ -8,90 +8,312 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from core.models import OrderRequest, OrderResult, OrderStatus, OrderType, Side, TimeInForce
+from core.models import (
+    MicrostructureState,
+    OrderBookSnapshot,
+    OrderRequest,
+    OrderResult,
+    OrderStatus,
+    OrderType,
+    Side,
+    TimeInForce,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class MakerExecutionConfig(BaseModel):
-    """Configuration for passive PostOnly limit order execution."""
+    """Configuration for Dynamic BBO-Pegged PostOnly maker execution."""
 
     enabled: bool = True
     timeout_seconds: float = Field(default=30.0, gt=0.0)
-    poll_interval_seconds: float = Field(default=2.0, gt=0.0)
+    poll_interval_seconds: float = Field(default=0.5, gt=0.0)
+    max_chase_bps: float = Field(
+        default=12.0,
+        ge=0.0,
+        description="Maximum basis points to chase moving BBO via amend_order from initial anchor price.",
+    )
+    max_amends: int = Field(default=8, ge=0)
+    min_queue_volume_ratio: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=1.0,
+        description="Pull resting quote if queue volume at our price collapses below this fraction of initial queue.",
+    )
+    max_toxicity_score: float = Field(
+        default=0.75,
+        gt=0.0,
+        le=1.0,
+        description="Pull resting quote immediately if MicrostructureState.toxicity_score >= this threshold.",
+    )
+    max_adverse_lead_lag_bps: float = Field(
+        default=8.0,
+        gt=0.0,
+        description="Pull resting quote immediately if external reference venue moves against us by >= this bps.",
+    )
     fallback_to_market_on_exit: bool = True
     fallback_to_market_on_entry: bool = False
 
 
 class MakerOrderExecutor:
-    """Executes orders passively as ``PostOnly`` limits at best bid/ask to capture maker fees.
+    """Dynamic BBO-Pegged Maker Execution Engine.
 
-    - For ``BUY`` orders: posts ``LIMIT`` ``PostOnly`` at ``best_bid``.
-    - For ``SELL`` orders: posts ``LIMIT`` ``PostOnly`` at ``best_ask``.
-    - Polls order status until filled or ``timeout_seconds`` elapses.
-    - If unfilled at timeout: cancels the resting limit order. For ``reduce_only`` protective
-      exits (or if ``fallback_to_market_on_entry=True``), submits a ``MARKET`` order for the
-      remaining unfilled quantity.
+    - Posts ``LIMIT`` ``PostOnly`` (``GTX``) at top-of-book (``best_bid`` for BUY, ``best_ask`` for SELL).
+    - Tracks live ``OrderBookSnapshot`` & ``MicrostructureState`` while resting:
+      1. **Dynamic BBO Chasing:** When BBO moves within ``max_chase_bps`` of the initial anchor,
+         amends the resting order in-place via ``broker.amend_order(...)`` (never crossing the spread).
+         If a ``risk_manager`` is supplied, amended child orders are validated against risk limits.
+      2. **Queue-Evaporation Pull:** If resting volume at our price level collapses below
+         ``min_queue_volume_ratio`` of the initial queue, cancels immediately to avoid adverse selection.
+      3. **Toxicity & Lead-Lag Pull:** If ``toxicity_score >= max_toxicity_score`` or external
+         venue lead-lag dislocation moves adversely by ``>= max_adverse_lead_lag_bps``, cancels immediately.
+    - Only falls back to IOC/taker execution on urgent risk exits (``reduce_only`` with
+      ``fallback_to_market_on_exit=True`` or ``urgent_exit`` / kill-switch / panic-flatten).
     """
 
-    def __init__(self, config: MakerExecutionConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: MakerExecutionConfig | None = None,
+        *,
+        stream_manager: Any | None = None,
+        risk_manager: Any | None = None,
+    ) -> None:
         self._config = config or MakerExecutionConfig()
+        self._stream_manager = stream_manager
+        self._risk_manager = risk_manager
+        self._last_pull_reason: str = ""
+        self._total_maker_attempts: int = 0
+        self._total_maker_fills: int = 0
+        self._total_amends: int = 0
+        self._total_toxicity_pulls: int = 0
 
     @property
     def config(self) -> MakerExecutionConfig:
         return self._config
 
+    @property
+    def last_pull_reason(self) -> str:
+        return self._last_pull_reason
+
+    @property
+    def maker_fill_ratio(self) -> float:
+        return (
+            self._total_maker_fills / self._total_maker_attempts
+            if self._total_maker_attempts > 0
+            else 0.0
+        )
+
+    def _get_live_book(self, symbol: str) -> OrderBookSnapshot | None:
+        if self._stream_manager is not None and hasattr(self._stream_manager, "get_orderbook"):
+            return self._stream_manager.get_orderbook(symbol)
+        return None
+
+    def _get_microstructure(self, symbol: str) -> MicrostructureState | None:
+        if self._stream_manager is not None and hasattr(self._stream_manager, "get_microstructure"):
+            return self._stream_manager.get_microstructure(symbol)
+        return None
+
+    async def _fetch_bbo(self, broker: Any, order: OrderRequest) -> tuple[float, float, OrderBookSnapshot | None]:
+        book = self._get_live_book(order.instrument.symbol)
+        if book is not None and book.best_bid > 0 and book.best_ask > 0:
+            return book.best_bid, book.best_ask, book
+        bid, ask = await broker.get_best_bid_ask(order.instrument)
+        return bid, ask, None
+
+    def _check_adverse_pull(
+        self,
+        *,
+        order: OrderRequest,
+        quote_price: float,
+        initial_queue_vol: float,
+        book: OrderBookSnapshot | None,
+        micro: MicrostructureState | None,
+    ) -> str:
+        """Return a non-empty pull reason if resting quote is exposed to adverse selection."""
+        if micro is not None:
+            if micro.is_feed_stale:
+                return "FEED_STALE_PULL"
+            if micro.toxicity_score >= self._config.max_toxicity_score:
+                return f"TOXICITY_PULL({micro.toxicity_score:.2f}>={self._config.max_toxicity_score:.2f})"
+            # Adverse cross-venue lead-lag: external venue dropped below local while we are bidding,
+            # or jumped above local while we are offering.
+            adverse_ll = (
+                -micro.lead_lag_dislocation_bps
+                if order.side == Side.BUY
+                else micro.lead_lag_dislocation_bps
+            )
+            if adverse_ll >= self._config.max_adverse_lead_lag_bps:
+                return f"LEAD_LAG_PULL({adverse_ll:.1f}bps>={self._config.max_adverse_lead_lag_bps:.1f}bps)"
+
+        if book is not None and initial_queue_vol > 0.0 and self._config.min_queue_volume_ratio > 0.0:
+            cur_vol = book.volume_at_price(order.side, quote_price)
+            if cur_vol < initial_queue_vol * self._config.min_queue_volume_ratio:
+                return f"QUEUE_EVAPORATION({cur_vol:.4f}<{initial_queue_vol * self._config.min_queue_volume_ratio:.4f})"
+
+        return ""
+
     async def execute(self, broker: Any, order: OrderRequest) -> OrderResult:
-        """Route ``order`` through passive PostOnly limit logic if broker supports it."""
-        if not self._config.enabled or not hasattr(broker, "get_best_bid_ask"):
+        """Execute ``order`` via Dynamic BBO Pegging with toxicity & queue-evaporation guards."""
+        self._last_pull_reason = ""
+        is_urgent_exit = bool(
+            order.reduce_only
+            and (
+                order.metadata.get("urgent_exit")
+                or order.metadata.get("reason") in {"kill_switch_flatten", "panic_flatten"}
+            )
+        )
+        if is_urgent_exit or not self._config.enabled:
             return await broker.place_order(order)
+
+        if not hasattr(broker, "get_best_bid_ask") and self._get_live_book(order.instrument.symbol) is None:
+            return await broker.place_order(order)
+
+        # Pre-post toxicity / stale-feed guard for new entries
+        micro = self._get_microstructure(order.instrument.symbol)
+        if not order.reduce_only and micro is not None:
+            pre_pull = self._check_adverse_pull(
+                order=order,
+                quote_price=0.0,
+                initial_queue_vol=0.0,
+                book=None,
+                micro=micro,
+            )
+            if pre_pull:
+                self._last_pull_reason = pre_pull
+                self._total_toxicity_pulls += 1
+                logger.warning("MakerExecutor aborted %s before posting: %s", order.instrument.symbol, pre_pull)
+                return OrderResult(
+                    client_order_id=order.client_order_id,
+                    instrument=order.instrument,
+                    side=order.side,
+                    order_type=OrderType.LIMIT,
+                    quantity=order.quantity,
+                    status=OrderStatus.CANCELLED,
+                    raw={"pull_reason": pre_pull},
+                )
 
         try:
-            bid, ask = await broker.get_best_bid_ask(order.instrument)
+            bid, ask, book = await self._fetch_bbo(broker, order)
         except Exception as exc:
-            logger.warning("Failed to fetch bid/ask for %s (%s); falling back to direct order.", order.instrument.symbol, exc)
+            logger.warning("Failed to fetch BBO for %s (%s); falling back to direct order.", order.instrument.symbol, exc)
             return await broker.place_order(order)
 
-        passive_price = order.instrument.round_price(bid if order.side == Side.BUY else ask)
+        anchor_price = order.instrument.round_price(bid if order.side == Side.BUY else ask)
+        current_quote_price = anchor_price
+        initial_queue_vol = book.volume_at_price(order.side, current_quote_price) if book is not None else 0.0
+
         maker_order = order.model_copy(
             update={
                 "order_type": OrderType.LIMIT,
-                "limit_price": passive_price,
+                "limit_price": current_quote_price,
                 "time_in_force": TimeInForce.POST_ONLY,
             }
         )
+        self._total_maker_attempts += 1
         placed = await broker.place_order(maker_order)
-        if placed.status == OrderStatus.FILLED or not hasattr(broker, "get_order_status"):
+        if placed.status == OrderStatus.FILLED:
+            self._total_maker_fills += 1
+            return placed
+        if placed.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED} or not hasattr(broker, "get_order_status"):
             return placed
 
         elapsed = 0.0
+        amends_used = 0
         latest = placed
+        pulled_reason = ""
+
         while elapsed < self._config.timeout_seconds:
             sleep_for = min(self._config.poll_interval_seconds, self._config.timeout_seconds - elapsed)
             await asyncio.sleep(sleep_for)
             elapsed += sleep_for
+
             latest = await broker.get_order_status(placed.broker_order_id, order.instrument)
-            if latest.status in {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}:
+            if latest.status == OrderStatus.FILLED:
+                self._total_maker_fills += 1
+                return latest
+            if latest.status in {OrderStatus.CANCELLED, OrderStatus.REJECTED}:
                 return latest
 
-        # Timed out without full fill -> cancel resting limit order
+            # Inspect live microstructure & book for adverse-selection pull or BBO chase
+            try:
+                cur_bid, cur_ask, cur_book = await self._fetch_bbo(broker, order)
+            except Exception:
+                continue
+
+            cur_micro = self._get_microstructure(order.instrument.symbol)
+            pull_reason = self._check_adverse_pull(
+                order=order,
+                quote_price=current_quote_price,
+                initial_queue_vol=initial_queue_vol,
+                book=cur_book,
+                micro=cur_micro,
+            )
+            if pull_reason and not order.reduce_only:
+                pulled_reason = pull_reason
+                self._last_pull_reason = pull_reason
+                self._total_toxicity_pulls += 1
+                logger.warning("Pulling resting quote on %s: %s", order.instrument.symbol, pull_reason)
+                break
+
+            # Dynamic BBO pegging via amend_order within max_chase_bps ceiling
+            target_price = order.instrument.round_price(cur_bid if order.side == Side.BUY else cur_ask)
+            if (
+                target_price > 0
+                and target_price != current_quote_price
+                and amends_used < self._config.max_amends
+                and hasattr(broker, "amend_order")
+            ):
+                # Never cross opposite side of the book (stay strictly passive PostOnly)
+                if order.side == Side.BUY and cur_ask > 0 and target_price >= cur_ask:
+                    continue
+                if order.side == Side.SELL and cur_bid > 0 and target_price <= cur_bid:
+                    continue
+
+                chase_bps = (
+                    ((target_price - anchor_price) / anchor_price * 10_000.0)
+                    if order.side == Side.BUY
+                    else ((anchor_price - target_price) / anchor_price * 10_000.0)
+                )
+                if chase_bps <= self._config.max_chase_bps:
+                    # Validate amended notional against RiskManager if wired
+                    if self._risk_manager is not None and not order.reduce_only:
+                        notional = order.instrument.notional_value(order.quantity, target_price)
+                        if notional > self._risk_manager.config.max_position_notional_usd * 1.0001:
+                            logger.warning("Skipping amend on %s: notional exceeds risk cap.", order.instrument.symbol)
+                            continue
+                    amend_res = await broker.amend_order(
+                        placed.broker_order_id,
+                        order.instrument,
+                        new_price=target_price,
+                    )
+                    if amend_res.status != OrderStatus.REJECTED:
+                        current_quote_price = target_price
+                        amends_used += 1
+                        self._total_amends += 1
+                        if cur_book is not None:
+                            initial_queue_vol = cur_book.volume_at_price(order.side, current_quote_price)
+
+        # Cancel remaining resting order
         if hasattr(broker, "cancel_order"):
             await broker.cancel_order(placed.broker_order_id, order.instrument)
 
         remaining_qty = order.instrument.round_qty(max(0.0, order.quantity - latest.filled_qty))
         should_fallback = (
-            (order.reduce_only and self._config.fallback_to_market_on_exit)
-            or (not order.reduce_only and self._config.fallback_to_market_on_entry)
+            not pulled_reason
+            and (
+                (order.reduce_only and self._config.fallback_to_market_on_exit)
+                or (not order.reduce_only and self._config.fallback_to_market_on_entry)
+            )
         )
         if should_fallback and remaining_qty > 0:
             logger.info(
-                "Maker order timed out for %s; falling back to MARKET for remaining qty=%s",
+                "Maker order timed out for %s; falling back to IOC/MARKET for remaining qty=%s",
                 order.instrument.symbol,
                 remaining_qty,
             )
             fallback_order = order.model_copy(
                 update={
-                    "client_order_id": f"{order.client_order_id[:28]}_mkt",
+                    "client_order_id": f"{order.client_order_id[:28]}_ioc",
                     "order_type": OrderType.MARKET,
                     "limit_price": None,
                     "quantity": remaining_qty,
@@ -100,4 +322,7 @@ class MakerOrderExecutor:
             )
             return await broker.place_order(fallback_order)
 
-        return latest.model_copy(update={"status": OrderStatus.CANCELLED})
+        raw = dict(latest.raw)
+        if pulled_reason:
+            raw["pull_reason"] = pulled_reason
+        return latest.model_copy(update={"status": OrderStatus.CANCELLED, "raw": raw})

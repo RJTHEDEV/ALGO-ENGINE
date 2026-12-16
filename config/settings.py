@@ -97,9 +97,26 @@ class Settings(BaseSettings):
     watchlist_path: Path = Field(default=Path("config/watchlist.yaml"))
     data_parquet_dir: Path = Field(default=Path("data_store/parquet"))
     execution_sqlite_path: Path = Field(default=Path("data_store/trades.db"))
-    reconciliation_interval_seconds: int = Field(default=60, ge=1)
+    reconciliation_interval_seconds: int = Field(default=5, ge=1)
     heartbeat_interval_seconds: int = Field(default=15, ge=1)
     log_level: str = Field(default="INFO")
+    use_uvloop: bool = Field(
+        default=True,
+        description="Enable uvloop event loop on Linux/macOS (graceful fallback on Windows).",
+    )
+
+    # --- Microstructure, Dynamic Maker & Lead-Lag ---
+    enable_l2_streams: bool = Field(
+        default=False,
+        description="Subscribe to L2 orderbook.50 and publicTrade streams for live microstructure tracking.",
+    )
+    enable_lead_lag_guard: bool = Field(
+        default=False,
+        description="Watch external reference venue (Binance BBO) for cross-venue lead-lag quote pulling.",
+    )
+    maker_max_chase_bps: float = Field(default=12.0, ge=0.0)
+    maker_max_toxicity_score: float = Field(default=0.75, gt=0.0, le=1.0)
+    maker_max_adverse_lead_lag_bps: float = Field(default=8.0, gt=0.0)
 
     # --- Optional Webhook Alerting & Dead-Man's Switch ---
     discord_webhook_url: SecretStr = Field(default=SecretStr(""))

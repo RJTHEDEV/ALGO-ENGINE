@@ -35,6 +35,7 @@ from strategy.crypto_algos import (
     TrendPullbackConfig,
     TrendPullbackStrategy,
 )
+from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
 
@@ -78,6 +79,13 @@ def _build_strategy(name: str, timeframe: str, settings: Settings) -> BaseStrate
                 range_adx_max=18.0,
             )
         )
+    if name == "microflow":
+        return MicrostructureFlowStrategy(
+            MicrostructureFlowConfig(
+                timeframe=timeframe,
+                target_risk_pct=settings.risk_max_risk_per_trade_pct,
+            )
+        )
     if name == "pullback":
         return TrendPullbackStrategy(
             TrendPullbackConfig(
@@ -113,9 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy",
-        choices=["supertrend", "ensemble", "mtf", "pullback", "starter"],
+        choices=["supertrend", "ensemble", "microflow", "mtf", "pullback", "starter"],
         default="supertrend",
-        help="Strategy: 'supertrend' (default), 'ensemble' (Trend+Range), 'mtf', 'pullback', or 'starter'.",
+        help="Strategy: 'supertrend' (default), 'ensemble', 'microflow', 'mtf', 'pullback', or 'starter'.",
     )
     parser.add_argument(
         "--maker",
@@ -250,7 +258,17 @@ async def run_live_or_paper_mode(
     state_db = StateDB(settings.execution_sqlite_path)
     alerter = WebhookAlerter(settings)
     maker_executor = (
-        MakerOrderExecutor(MakerExecutionConfig(enabled=True, timeout_seconds=30.0, fallback_to_market_on_exit=True))
+        MakerOrderExecutor(
+            MakerExecutionConfig(
+                enabled=True,
+                timeout_seconds=30.0,
+                max_chase_bps=settings.maker_max_chase_bps,
+                max_toxicity_score=settings.maker_max_toxicity_score,
+                max_adverse_lead_lag_bps=settings.maker_max_adverse_lead_lag_bps,
+                fallback_to_market_on_exit=True,
+            ),
+            risk_manager=risk_manager,
+        )
         if use_maker
         else None
     )
@@ -265,8 +283,23 @@ async def run_live_or_paper_mode(
         alerter=alerter,
         maker_executor=maker_executor,
     )
+    if maker_executor is not None and "bybit" in runner._streams:
+        maker_executor._stream_manager = runner._streams["bybit"]
     await runner.run_forever()
     return 0
+
+
+def _configure_event_loop(use_uvloop: bool = True) -> None:
+    """Install uvloop on Linux/macOS for low-latency async I/O (graceful fallback on Windows)."""
+    if not use_uvloop or sys.platform == "win32":
+        return
+    try:
+        import uvloop
+
+        uvloop.install()
+        logger.info("uvloop event loop enabled.")
+    except ImportError:
+        logger.debug("uvloop not installed; using default asyncio event loop.")
 
 
 def main(
@@ -280,6 +313,7 @@ def main(
 
     cfg = settings or Settings()
     setup_logging(level=cfg.log_level)
+    _configure_event_loop(use_uvloop=cfg.use_uvloop)
 
     watchlist_path = args.watchlist or cfg.watchlist_path
     entries = load_watchlist(watchlist_path)

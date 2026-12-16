@@ -1,6 +1,9 @@
-# Broker SDKs
+# Broker SDKs & Fast Wire/Event-Loop
 ib_async>=1.0.0
 pybit>=5.8.0
+orjson>=3.10.0
+websockets>=12.0
+uvloop>=0.20.0; sys_platform != 'win32'
 
 # Data & Numerical
 pandas>=2.2.0

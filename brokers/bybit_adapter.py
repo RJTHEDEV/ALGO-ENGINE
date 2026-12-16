@@ -10,21 +10,39 @@ from datetime import datetime
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Optional
 
-from brokers.base import BarCallback, BaseBroker
+from brokers.base import BarCallback, BaseBroker, PrivateExecutionCallback
 from config.settings import Settings
 from core.models import (
     AssetClass,
     Bar,
     Instrument,
+    OrderBookLevel,
+    OrderBookSnapshot,
     OrderRequest,
     OrderResult,
     OrderStatus,
     OrderType,
     Position,
+    PrivateExecutionEvent,
     Side,
+    TradeTick,
     ensure_utc,
     utc_now,
 )
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover
+    _orjson = None  # type: ignore[assignment]
+import json as _stdlib_json
+
+
+def _fast_loads(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if _orjson is not None:
+        return _orjson.loads(raw)
+    return _stdlib_json.loads(raw)
 
 logger = logging.getLogger(__name__)
 
@@ -417,6 +435,227 @@ class BybitAdapter(BaseBroker):
             positionIdx=0,
         )
         return int(resp.get("retCode", -1) or 0) == 0
+
+    async def amend_order(
+        self,
+        broker_order_id: str,
+        instrument: Instrument,
+        *,
+        new_price: float | None = None,
+        new_quantity: float | None = None,
+    ) -> OrderResult:
+        """Amend price and/or quantity of an open Bybit order in-place via v5 ``amend_order``."""
+        self.validate_instrument(instrument)
+        flt = await self.get_instrument_filters(instrument)
+        http = self._ensure_http()
+        params: dict[str, Any] = {
+            "category": self._category_for(instrument.asset_class),
+            "symbol": instrument.symbol,
+            "orderId": broker_order_id,
+        }
+        rounded_price: float | None = None
+        rounded_qty: float | None = None
+        if new_price is not None:
+            rounded_price = flt.round_price(new_price)
+            params["price"] = f"{Decimal(str(rounded_price)):f}".rstrip("0").rstrip(".")
+        if new_quantity is not None:
+            rounded_qty = flt.round_qty(new_quantity)
+            if rounded_qty < float(flt.min_order_qty):
+                return OrderResult(
+                    client_order_id=broker_order_id,
+                    broker_order_id=broker_order_id,
+                    instrument=instrument,
+                    side=Side.BUY,
+                    quantity=rounded_qty,
+                    limit_price=rounded_price,
+                    status=OrderStatus.REJECTED,
+                    timestamp=utc_now(),
+                    raw={"error": "BELOW_MIN_ORDER_QTY"},
+                )
+            params["qty"] = f"{Decimal(str(rounded_qty)):f}".rstrip("0").rstrip(".")
+
+        resp = await asyncio.to_thread(http.amend_order, **params)
+        ret_code = int(resp.get("retCode", 0) or 0)
+        result = resp.get("result", {})
+        return OrderResult(
+            client_order_id=str(result.get("orderLinkId") or broker_order_id),
+            broker_order_id=str(result.get("orderId") or broker_order_id),
+            instrument=instrument,
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=rounded_qty or 0.0,
+            limit_price=rounded_price,
+            status=OrderStatus.SUBMITTED if ret_code == 0 else OrderStatus.REJECTED,
+            timestamp=utc_now(),
+            raw=resp,
+        )
+
+    async def fetch_orderbook_snapshot(
+        self,
+        instrument: Instrument,
+        *,
+        depth: int = 50,
+    ) -> OrderBookSnapshot:
+        """Fetch an authoritative L2 order-book snapshot via REST for initial seed or gap resync."""
+        self.validate_instrument(instrument)
+        http = self._ensure_http()
+        resp = await asyncio.to_thread(
+            http.get_orderbook,
+            category=self._category_for(instrument.asset_class),
+            symbol=instrument.symbol,
+            limit=max(1, min(depth, 200)),
+        )
+        res = resp.get("result", {})
+        bids = tuple(
+            OrderBookLevel(price=float(p), size=float(s))
+            for p, s in res.get("b", [])
+            if float(p) > 0 and float(s) > 0
+        )
+        asks = tuple(
+            OrderBookLevel(price=float(p), size=float(s))
+            for p, s in res.get("a", [])
+            if float(p) > 0 and float(s) > 0
+        )
+        ts = ensure_utc(int(res.get("ts") or int(utc_now().timestamp() * 1000)))
+        uid = int(res.get("u") or 1)
+        return OrderBookSnapshot(
+            symbol=instrument.symbol,
+            timestamp_utc=ts,
+            update_id=uid,
+            bids=bids,
+            asks=asks,
+        )
+
+    async def subscribe_orderbook(
+        self,
+        instrument: Instrument,
+        callback: Any,
+        *,
+        depth: int = 50,
+    ) -> None:
+        """Subscribe to Bybit v5 L2 order-book WebSocket stream (``orderbook.50``)."""
+        self.validate_instrument(instrument)
+        category = self._category_for(instrument.asset_class)
+        ws = self._ensure_ws(category)
+        loop = asyncio.get_running_loop()
+
+        def _on_message(raw_msg: Any) -> None:
+            msg = _fast_loads(raw_msg)
+            data = msg.get("data") or {}
+            if not isinstance(data, dict):
+                return
+            frame = {
+                "type": msg.get("type", "delta"),
+                "symbol": data.get("s", instrument.symbol),
+                "bids": [(float(p), float(s)) for p, s in data.get("b", [])],
+                "asks": [(float(p), float(s)) for p, s in data.get("a", [])],
+                "update_id": int(data.get("u", 0) or 0),
+                "seq": int(data["seq"]) if data.get("seq") is not None else None,
+                "timestamp_utc": ensure_utc(int(msg.get("ts") or int(utc_now().timestamp() * 1000))),
+            }
+            res = callback(frame)
+            if inspect.isawaitable(res):
+                loop.call_soon_threadsafe(asyncio.create_task, res)
+
+        ws.orderbook_stream(depth=depth, symbol=instrument.symbol, callback=_on_message)
+
+    async def subscribe_trades(
+        self,
+        instrument: Instrument,
+        callback: Any,
+    ) -> None:
+        """Subscribe to Bybit v5 public trade tape WebSocket stream (``publicTrade``)."""
+        self.validate_instrument(instrument)
+        category = self._category_for(instrument.asset_class)
+        ws = self._ensure_ws(category)
+        loop = asyncio.get_running_loop()
+
+        def _on_message(raw_msg: Any) -> None:
+            msg = _fast_loads(raw_msg)
+            for item in msg.get("data") or []:
+                tick = TradeTick(
+                    symbol=str(item.get("s", instrument.symbol)),
+                    timestamp_utc=ensure_utc(int(item.get("T") or int(utc_now().timestamp() * 1000))),
+                    price=float(item.get("p") or 0.0),
+                    size=float(item.get("v") or 0.0),
+                    side=Side.BUY if str(item.get("S", "")).lower() == "buy" else Side.SELL,
+                    is_liquidation=bool(item.get("L")) or str(item.get("BT", "")).lower() == "true",
+                )
+                res = callback(tick)
+                if inspect.isawaitable(res):
+                    loop.call_soon_threadsafe(asyncio.create_task, res)
+
+        ws.trade_stream(symbol=instrument.symbol, callback=_on_message)
+
+    def _ensure_private_ws(self) -> Any:
+        if "private" not in self._ws_clients:
+            from pybit.unified_trading import WebSocket
+
+            self._ws_clients["private"] = WebSocket(
+                testnet=self._settings.bybit_testnet,
+                channel_type="private",
+                api_key=self._settings.bybit_api_key.get_secret_value() or None,
+                api_secret=self._settings.bybit_api_secret.get_secret_value() or None,
+            )
+        return self._ws_clients["private"]
+
+    async def subscribe_private_executions(
+        self,
+        callback: PrivateExecutionCallback,
+    ) -> None:
+        """Subscribe to Bybit v5 authenticated execution & position WebSocket streams."""
+        ws = self._ensure_private_ws()
+        loop = asyncio.get_running_loop()
+
+        def _dispatch(ev: PrivateExecutionEvent) -> None:
+            res = callback(ev)
+            if inspect.isawaitable(res):
+                loop.call_soon_threadsafe(asyncio.create_task, res)
+
+        def _on_exec(raw_msg: Any) -> None:
+            msg = _fast_loads(raw_msg)
+            for item in msg.get("data") or []:
+                ev = PrivateExecutionEvent(
+                    broker=self.name,
+                    event_type="execution",
+                    symbol=str(item.get("symbol", "")),
+                    timestamp_utc=ensure_utc(int(item.get("execTime") or int(utc_now().timestamp() * 1000))),
+                    broker_order_id=str(item.get("orderId", "")),
+                    client_order_id=str(item.get("orderLinkId", "")),
+                    side=Side.BUY if str(item.get("side", "")).lower() == "buy" else Side.SELL,
+                    filled_qty=float(item.get("execQty") or 0.0),
+                    avg_fill_price=float(item.get("execPrice") or 0.0),
+                    commission=float(item.get("execFee") or 0.0),
+                    status=OrderStatus.FILLED if float(item.get("leavesQty") or 0.0) == 0.0 else OrderStatus.PARTIALLY_FILLED,
+                    raw=item,
+                )
+                _dispatch(ev)
+
+        def _on_pos(raw_msg: Any) -> None:
+            msg = _fast_loads(raw_msg)
+            for item in msg.get("data") or []:
+                size = float(item.get("size") or 0.0)
+                side_str = str(item.get("side", "")).lower()
+                signed_qty = size if side_str == "buy" else (-size if side_str == "sell" else 0.0)
+                sl_raw = float(item.get("stopLoss") or 0.0)
+                liq_raw = float(item.get("liqPrice") or 0.0)
+                ev = PrivateExecutionEvent(
+                    broker=self.name,
+                    event_type="position",
+                    symbol=str(item.get("symbol", "")),
+                    timestamp_utc=ensure_utc(int(item.get("updatedTime") or int(utc_now().timestamp() * 1000))),
+                    position_qty=signed_qty,
+                    position_entry_price=float(item.get("entryPrice") or item.get("avgPrice") or 0.0),
+                    stop_loss=sl_raw if sl_raw > 0 else None,
+                    liq_price=liq_raw if liq_raw > 0 else None,
+                    raw=item,
+                )
+                _dispatch(ev)
+
+        if hasattr(ws, "execution_stream"):
+            ws.execution_stream(callback=_on_exec)
+        if hasattr(ws, "position_stream"):
+            ws.position_stream(callback=_on_pos)
 
     async def get_order_status(self, broker_order_id: str, instrument: Instrument) -> OrderResult:
         """Query current execution status and filled quantity for a Bybit order."""

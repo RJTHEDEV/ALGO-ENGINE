@@ -9,7 +9,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Optional
 
-from brokers.base import BarCallback, BaseBroker
+from brokers.base import BarCallback, BaseBroker, PrivateExecutionCallback
 from config.settings import IBKR_LIVE_PORTS, Settings
 from core.models import (
     AssetClass,
@@ -20,6 +20,7 @@ from core.models import (
     OrderStatus,
     OrderType,
     Position,
+    PrivateExecutionEvent,
     Side,
     ensure_utc,
     utc_now,
@@ -474,6 +475,78 @@ class IBKRAdapter(BaseBroker):
             "realized_pnl": values.get("RealizedPnL", 0.0),
             "timestamp": utc_now(),
         }
+
+    async def amend_order(
+        self,
+        broker_order_id: str,
+        instrument: Instrument,
+        *,
+        new_price: float | None = None,
+        new_quantity: float | None = None,
+    ) -> OrderResult:
+        """Amend an open IBKR working order in-place with minTick rounding."""
+        self.validate_instrument(instrument)
+        ib = self._ensure_client()
+        target_trade = None
+        for trade in ib.openTrades():
+            if str(trade.order.orderId) == str(broker_order_id):
+                target_trade = trade
+                break
+        if target_trade is None:
+            return OrderResult(
+                client_order_id=broker_order_id,
+                broker_order_id=broker_order_id,
+                instrument=instrument,
+                side=Side.BUY,
+                status=OrderStatus.REJECTED,
+                timestamp=utc_now(),
+                raw={"error": "ORDER_NOT_FOUND"},
+            )
+        if new_price is not None:
+            target_trade.order.lmtPrice = instrument.round_price(new_price)
+        if new_quantity is not None:
+            target_trade.order.totalQuantity = instrument.round_qty(new_quantity)
+        ib.placeOrder(target_trade.contract, target_trade.order)
+        return OrderResult(
+            client_order_id=str(getattr(target_trade.order, "orderRef", "") or broker_order_id),
+            broker_order_id=str(target_trade.order.orderId),
+            instrument=instrument,
+            side=Side.BUY if str(target_trade.order.action).upper() == "BUY" else Side.SELL,
+            order_type=OrderType.LIMIT,
+            quantity=float(target_trade.order.totalQuantity),
+            limit_price=float(getattr(target_trade.order, "lmtPrice", 0.0) or 0.0) or None,
+            status=self._map_ib_status(target_trade.orderStatus.status),
+            timestamp=utc_now(),
+        )
+
+    async def subscribe_private_executions(
+        self,
+        callback: PrivateExecutionCallback,
+    ) -> None:
+        """Subscribe to IBKR real-time execution fill events."""
+        ib = self._ensure_client()
+        loop = asyncio.get_running_loop()
+
+        def _on_exec_details(trade: Any, fill: Any) -> None:
+            execution = getattr(fill, "execution", None)
+            ev = PrivateExecutionEvent(
+                broker=self.name,
+                event_type="execution",
+                symbol=str(getattr(trade.contract, "symbol", "")),
+                timestamp_utc=utc_now(),
+                broker_order_id=str(getattr(trade.order, "orderId", "")),
+                client_order_id=str(getattr(trade.order, "orderRef", "")),
+                side=Side.BUY if str(getattr(trade.order, "action", "")).upper() == "BUY" else Side.SELL,
+                filled_qty=float(getattr(execution, "shares", 0.0) or 0.0),
+                avg_fill_price=float(getattr(execution, "price", 0.0) or 0.0),
+                status=self._map_ib_status(getattr(trade.orderStatus, "status", "Filled")),
+            )
+            res = callback(ev)
+            if inspect.isawaitable(res):
+                loop.call_soon_threadsafe(asyncio.create_task, res)
+
+        if hasattr(ib, "execDetailsEvent"):
+            ib.execDetailsEvent += _on_exec_details
 
     @staticmethod
     def _map_ib_status(status: str) -> OrderStatus:

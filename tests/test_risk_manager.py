@@ -74,6 +74,20 @@ class _KillSwitchMockBroker(BaseBroker):
             avg_fill_price=100.0,
         )
 
+    async def amend_order(self, broker_order_id, instrument, *, new_price=None, new_quantity=None) -> OrderResult:
+        return OrderResult(
+            client_order_id=broker_order_id,
+            broker_order_id=broker_order_id,
+            instrument=instrument,
+            side=Side.BUY,
+            limit_price=new_price,
+            quantity=new_quantity or 0.0,
+            status=OrderStatus.SUBMITTED,
+        )
+
+    async def subscribe_private_executions(self, callback) -> None:
+        return None
+
     async def cancel_all_orders(self, instrument: Optional[Instrument] = None) -> int:
         self.cancel_all_called_with.append(instrument)
         count = self._open_order_count

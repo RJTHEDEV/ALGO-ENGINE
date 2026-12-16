@@ -12,6 +12,10 @@ from pydantic import BaseModel, Field
 from core.models import (
     Bar,
     Instrument,
+    OrderBookLevel,
+    OrderBookSnapshot,
+    Side,
+    TradeTick,
     bars_to_dataframe,
     ensure_utc,
     standardize_ohlcv_df,
@@ -255,3 +259,155 @@ class ParquetBarStore:
         """Load stored bars and run gap + timezone validation."""
         df = self.load_dataframe(instrument, timeframe, start_utc=start_utc, end_utc=end_utc)
         return detect_gaps(df, timeframe)
+
+    # --- Phase 1: Optional Partitioned L2 Order Book & Trade Tick Parquet Storage ---
+
+    def l2_path_for(self, instrument: Instrument) -> Path:
+        asset_dir = instrument.asset_class.value.lower()
+        symbol_dir = instrument.symbol.upper().replace("/", "_")
+        return self._base_dir / "l2" / asset_dir / symbol_dir / "snapshots.parquet"
+
+    def ticks_path_for(self, instrument: Instrument) -> Path:
+        asset_dir = instrument.asset_class.value.lower()
+        symbol_dir = instrument.symbol.upper().replace("/", "_")
+        return self._base_dir / "ticks" / asset_dir / symbol_dir / "trades.parquet"
+
+    def save_orderbook_snapshots(
+        self,
+        instrument: Instrument,
+        snapshots: Sequence[OrderBookSnapshot],
+        *,
+        merge_existing: bool = True,
+    ) -> Path:
+        """Persist L2 ``OrderBookSnapshot`` records to partitioned Parquet."""
+        target = self.l2_path_for(instrument)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {
+                "timestamp": s.timestamp_utc,
+                "symbol": s.symbol,
+                "update_id": int(s.update_id),
+                "checksum": int(s.checksum) if s.checksum is not None else -1,
+                "best_bid": s.best_bid,
+                "best_ask": s.best_ask,
+                "mid_price": s.mid_price,
+                "spread_bps": s.spread_bps,
+                "imbalance_5": s.imbalance(5),
+                "bids": [[lvl.price, lvl.size] for lvl in s.bids],
+                "asks": [[lvl.price, lvl.size] for lvl in s.asks],
+            }
+            for s in snapshots
+        ]
+        new_df = pd.DataFrame(rows)
+        if not new_df.empty:
+            new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+        if merge_existing and target.exists():
+            existing = pd.read_parquet(target)
+            new_df = pd.concat([existing, new_df], ignore_index=True)
+            new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+            new_df = new_df.sort_values(["timestamp", "update_id"]).drop_duplicates(
+                subset=["update_id"], keep="last"
+            ).reset_index(drop=True)
+        new_df.to_parquet(target, index=False)
+        return target
+
+    def load_orderbook_snapshots(
+        self,
+        instrument: Instrument,
+        *,
+        start_utc: datetime | None = None,
+        end_utc: datetime | None = None,
+    ) -> list[OrderBookSnapshot]:
+        """Load persisted L2 snapshots as chronological ``OrderBookSnapshot`` objects."""
+        target = self.l2_path_for(instrument)
+        if not target.exists():
+            return []
+        df = pd.read_parquet(target)
+        if df.empty:
+            return []
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+        if start_utc is not None:
+            df = df[df["timestamp"] >= pd.Timestamp(ensure_utc(start_utc))]
+        if end_utc is not None:
+            df = df[df["timestamp"] <= pd.Timestamp(ensure_utc(end_utc))]
+        out: list[OrderBookSnapshot] = []
+        for row in df.itertuples(index=False):
+            raw_bids = row.bids if row.bids is not None else []
+            raw_asks = row.asks if row.asks is not None else []
+            bids = tuple(OrderBookLevel(price=float(p), size=float(s)) for p, s in raw_bids)
+            asks = tuple(OrderBookLevel(price=float(p), size=float(s)) for p, s in raw_asks)
+            cs = int(row.checksum)
+            out.append(
+                OrderBookSnapshot(
+                    symbol=str(row.symbol),
+                    timestamp_utc=row.timestamp.to_pydatetime(),
+                    update_id=int(row.update_id),
+                    bids=bids,
+                    asks=asks,
+                    checksum=cs if cs >= 0 else None,
+                )
+            )
+        return out
+
+    def save_trade_ticks(
+        self,
+        instrument: Instrument,
+        ticks: Sequence[TradeTick],
+        *,
+        merge_existing: bool = True,
+    ) -> Path:
+        """Persist public ``TradeTick`` records to partitioned Parquet."""
+        target = self.ticks_path_for(instrument)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {
+                "timestamp": t.timestamp_utc,
+                "symbol": t.symbol,
+                "price": float(t.price),
+                "size": float(t.size),
+                "side": t.side.value,
+                "is_liquidation": bool(t.is_liquidation),
+            }
+            for t in ticks
+        ]
+        new_df = pd.DataFrame(rows)
+        if not new_df.empty:
+            new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+        if merge_existing and target.exists():
+            existing = pd.read_parquet(target)
+            new_df = pd.concat([existing, new_df], ignore_index=True)
+            new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+            new_df = new_df.sort_values("timestamp").reset_index(drop=True)
+        new_df.to_parquet(target, index=False)
+        return target
+
+    def load_trade_ticks(
+        self,
+        instrument: Instrument,
+        *,
+        start_utc: datetime | None = None,
+        end_utc: datetime | None = None,
+    ) -> list[TradeTick]:
+        """Load persisted trade ticks as chronological ``TradeTick`` objects."""
+        target = self.ticks_path_for(instrument)
+        if not target.exists():
+            return []
+        df = pd.read_parquet(target)
+        if df.empty:
+            return []
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+        if start_utc is not None:
+            df = df[df["timestamp"] >= pd.Timestamp(ensure_utc(start_utc))]
+        if end_utc is not None:
+            df = df[df["timestamp"] <= pd.Timestamp(ensure_utc(end_utc))]
+        return [
+            TradeTick(
+                symbol=str(row.symbol),
+                timestamp_utc=row.timestamp.to_pydatetime(),
+                price=float(row.price),
+                size=float(row.size),
+                side=Side(str(row.side).upper()),
+                is_liquidation=bool(row.is_liquidation),
+            )
+            for row in df.itertuples(index=False)
+        ]

@@ -125,3 +125,83 @@ class TelemetryAnalyzer:
             equity_change_pct=eq_chg,
             uptime_pct=uptime_pct,
         )
+
+
+class ExecutionMetricsTracker:
+    """Tracks tick-to-signal / signal-to-ack latency percentiles, maker-fill ratio, and post-fill markouts."""
+
+    def __init__(self) -> None:
+        self._tick_to_signal_ms: list[float] = []
+        self._signal_to_ack_ms: list[float] = []
+        self._maker_fills: int = 0
+        self._taker_fills: int = 0
+        self._markout_1s_bps: list[float] = []
+        self._markout_5s_bps: list[float] = []
+        self._markout_30s_bps: list[float] = []
+
+    def record_tick_to_signal(self, latency_ms: float) -> None:
+        if latency_ms >= 0.0:
+            self._tick_to_signal_ms.append(float(latency_ms))
+
+    def record_signal_to_ack(self, latency_ms: float) -> None:
+        if latency_ms >= 0.0:
+            self._signal_to_ack_ms.append(float(latency_ms))
+
+    def record_fill_type(self, *, is_maker: bool) -> None:
+        if is_maker:
+            self._maker_fills += 1
+        else:
+            self._taker_fills += 1
+
+    def record_adverse_selection_markout(
+        self,
+        *,
+        side: str,
+        fill_price: float,
+        price_1s: float | None = None,
+        price_5s: float | None = None,
+        price_30s: float | None = None,
+    ) -> dict[str, float]:
+        """Compute signed post-fill markout PnL in bps (+ = favorable move, - = adverse selection)."""
+        if fill_price <= 0.0:
+            return {}
+        sign = 1.0 if side.upper() == "BUY" else -1.0
+        out: dict[str, float] = {}
+        for label, px, bucket in (
+            ("1s", price_1s, self._markout_1s_bps),
+            ("5s", price_5s, self._markout_5s_bps),
+            ("30s", price_30s, self._markout_30s_bps),
+        ):
+            if px is not None and px > 0.0:
+                bps = sign * ((px - fill_price) / fill_price) * 10_000.0
+                bucket.append(bps)
+                out[label] = bps
+        return out
+
+    @staticmethod
+    def _percentiles(values: list[float]) -> dict[str, float]:
+        if not values:
+            return {"p50": 0.0, "p95": 0.0, "p99": 0.0}
+        arr = np.asarray(values, dtype=float)
+        return {
+            "p50": float(np.percentile(arr, 50)),
+            "p95": float(np.percentile(arr, 95)),
+            "p99": float(np.percentile(arr, 99)),
+        }
+
+    @property
+    def maker_fill_ratio(self) -> float:
+        total = self._maker_fills + self._taker_fills
+        return self._maker_fills / total if total > 0 else 0.0
+
+    def summary(self) -> dict[str, object]:
+        return {
+            "tick_to_signal_ms": self._percentiles(self._tick_to_signal_ms),
+            "signal_to_ack_ms": self._percentiles(self._signal_to_ack_ms),
+            "maker_fill_ratio": round(self.maker_fill_ratio, 4),
+            "maker_fills": self._maker_fills,
+            "taker_fills": self._taker_fills,
+            "markout_1s_bps": float(np.mean(self._markout_1s_bps)) if self._markout_1s_bps else 0.0,
+            "markout_5s_bps": float(np.mean(self._markout_5s_bps)) if self._markout_5s_bps else 0.0,
+            "markout_30s_bps": float(np.mean(self._markout_30s_bps)) if self._markout_30s_bps else 0.0,
+        }
