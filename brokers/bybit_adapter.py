@@ -482,6 +482,8 @@ class BybitAdapter(BaseBroker):
                 currency="USDT",
                 asset_class=AssetClass.CRYPTO_PERP,
             )
+            sl_raw = float(item.get("stopLoss") or 0.0)
+            liq_raw = float(item.get("liqPrice") or 0.0)
             positions.append(
                 Position(
                     instrument=inst,
@@ -489,6 +491,8 @@ class BybitAdapter(BaseBroker):
                     avg_entry_price=float(item.get("avgPrice", 0.0) or 0.0),
                     market_price=float(item.get("markPrice", 0.0) or 0.0),
                     unrealized_pnl=float(item.get("unrealisedPnl", 0.0) or 0.0),
+                    stop_loss=sl_raw if sl_raw > 0 else None,
+                    liq_price=liq_raw if liq_raw > 0 else None,
                     updated_at=utc_now(),
                 )
             )

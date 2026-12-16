@@ -366,6 +366,8 @@ class Position(BaseModel):
     unrealized_pnl: float = 0.0
     market_price: float = Field(default=0.0, ge=0.0)
     realized_pnl: float = 0.0
+    stop_loss: float | None = Field(default=None, ge=0.0)
+    liq_price: float | None = Field(default=None, ge=0.0)
     updated_at: datetime = Field(default_factory=utc_now)
 
     @field_validator("updated_at", mode="before")
