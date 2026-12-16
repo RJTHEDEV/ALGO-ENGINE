@@ -2,7 +2,7 @@
 
 A modular **Python 3.11+** algorithmic trading engine for **Equities & Futures** (Interactive Brokers via `ib_async`) and **Crypto Spot & Linear Perpetuals** (Bybit via `pybit`).
 
-Built with institutional separation of concerns: broker-decoupled strategies, UTC-only market data, a mandatory pre-trade `RiskManager` gate with percentage auto-compounding, live correlation & equity-curve drawdown throttling, pre-trade spread & funding microstructure checks, dynamic server-side trailing stop-losses, passive `PostOnly` maker execution, walk-forward & multi-asset portfolio backtesting, a live Rich terminal dashboard, external dead-man's-switch heartbeat monitoring, and 24/7 Docker deployment support.
+Built with institutional separation of concerns: broker-decoupled strategies, real-time 50-level L2 order book & trade-tape microstructure (`orjson` + `uvloop`), cross-venue Binance lead-lag protection, Dynamic BBO-pegged `PostOnly` maker execution, authenticated private WebSocket execution with 5s reconciliation, a mandatory pre-trade `RiskManager` gate (auto-compounding, directional cap, correlation scaling, equity-curve drawdown throttle, spread/funding guards), dynamic server-side trailing stop-losses, L2/walk-forward/portfolio backtesting, a live Rich terminal dashboard, and 24/7 Docker deployment support.
 
 ---
 
@@ -31,44 +31,51 @@ Algo-engine/
 │   ├── logging_setup.py       # Console + 10MB x 5 rotating UTF-8 file logger (logs/algo_engine.log)
 │   └── watchlist.yaml         # Active 25-pair watchlist, exchange specs & timeframes
 ├── core/
-│   └── models.py              # AssetClass, Instrument (tick/step/multiplier), Bar, Signal, OrderRequest/Result, Position
+│   └── models.py              # AssetClass, Instrument, Bar, Signal, OrderRequest/Result, Position, L2 OrderBookSnapshot, TradeTick, MicrostructureState, PrivateExecutionEvent
 ├── brokers/
-│   ├── base.py                # Abstract async BaseBroker interface
-│   ├── ibkr_adapter.py        # Interactive Brokers (ib_async) with contract qualification & minTick rounding
-│   └── bybit_adapter.py       # Bybit v5 Spot/Perps (pybit): kline pagination, exchange filters, market snapshots & server-side SL/TP
+│   ├── base.py                # Abstract async BaseBroker interface (including amend_order & subscribe_private_executions)
+│   ├── ibkr_adapter.py        # Interactive Brokers (ib_async) with contract qualification, minTick rounding & private exec events
+│   └── bybit_adapter.py       # Bybit v5 Spot/Perps (pybit + orjson): klines, L2 orderbook.50, publicTrade, amend_order, private WS & server-side SL/TP
 ├── data/
-│   ├── store.py               # Partitioned Parquet Bar store + gap & timezone mismatch detector
+│   ├── store.py               # Partitioned Parquet store for OHLCV bars, L2 snapshots & trade ticks + gap detector
 │   ├── historical.py          # Broker-agnostic historical bar fetcher
-│   ├── streams.py             # Live WebSocket bar manager with rolling UTC buffers
+│   ├── streams.py             # LiveStreamManager: LocalOrderBook (sequence-gap + CRC32 + REST resync) & MicrostructureTracker (OBI, CVD, VPIN, Toxicity)
+│   ├── lead_lag.py            # Cross-venue Binance BBO WebSocket watcher for real-time lead-lag quote pulling
 │   └── sentiment.py           # Live Bybit funding-rate & open-interest sentiment client
 ├── strategy/
-│   ├── base.py                # Abstract BaseStrategy
+│   ├── base.py                # Abstract BaseStrategy (zero imports from brokers/ or execution/)
 │   ├── mtf_trend_breakout.py  # Multi-timeframe EMA trend + Donchian breakout + ATR SL/TP
 │   ├── starter_momentum.py    # Donchian channel breakout with ratcheting ATR trailing stop
-│   ├── crypto_algos.py        # Supertrend+ADX, SupertrendEnsemble (Trend+Range), TrendPullback, BB/RSI Mean Reversion, Regime-Switching
+│   ├── crypto_algos.py        # Supertrend+ADX (default), SupertrendEnsemble, TrendPullback, BB/RSI Mean Reversion, Regime-Switching
 │   ├── crypto_research.py     # Keltner Squeeze, KAMA+HMA, Ichimoku+VWAP, MACD, Volume Breakout, Chandelier, Triple EMA, Z-Score
-│   └── cross_sectional.py     # Market-neutral cross-sectional relative-strength Long/Short ranker
+│   ├── cross_sectional.py     # Market-neutral cross-sectional relative-strength Long/Short ranker
+│   ├── microstructure_flow.py # Regime-aware OBI + CVD divergence + liquidation-cascade exhaustion strategy
+│   ├── funding_basis_arb.py   # Delta-neutral spot/perp funding & basis carry strategy with delta-drift rebalancing
+│   └── regime_allocator.py    # Live market regime classifier (TREND / CHOP / CASCADE) & dynamic sleeve weight allocator
 ├── risk/
-│   └── manager.py             # Auto-compounding sizing, drawdown throttle, correlation scaling, microstructure gate & kill switch
+│   └── manager.py             # Auto-compounding sizing, 2-per-direction cap, drawdown throttle, correlation scaling, microstructure gate & kill switch
 ├── backtest/
-│   ├── engine.py              # Event-driven no-lookahead simulator with per-asset-class friction & CSV export
+│   ├── engine.py              # Event-driven no-lookahead bar & L2/tick replay simulator (queue-fill probability, funding accruals & CSV export)
 │   ├── walk_forward.py        # Rolling/anchored out-of-sample walk-forward validator
 │   └── portfolio.py           # Multi-asset shared-equity portfolio simulator, EnsembleStrategy & correlation scaling
 ├── execution/
 │   ├── state_db.py            # Async SQLite (WAL) audit & restart-safe KV state store
-│   ├── maker_executor.py      # Passive PostOnly limit order executor with timeout cancel & exit market fallback
+│   ├── maker_executor.py      # Dynamic BBO-pegged PostOnly maker engine (amend_order chase, queue-evap, toxicity & lead-lag pull)
 │   ├── trailing_stop.py       # Strictly monotonic server-side trailing SL & +1.5R breakeven ratchet manager
-│   ├── runner.py              # Multi-broker LiveRunner, serialized order lock, 60s reconciliation, watchdog, external heartbeat & digest
-│   └── telemetry.py           # Implementation shortfall (live slippage), uptime & risk rejection analyzer
+│   ├── runner.py              # Multi-broker LiveRunner: private WS execs, 5s reconciliation, feed-stale pause, watchdog, external heartbeat & digest
+│   └── telemetry.py           # Implementation shortfall, latency percentiles (p50/p95/p99), maker-fill ratio & 1s/5s/30s markouts
 ├── scripts/
-│   ├── run_overnight.ps1      # Windows overnight launcher with sleep prevention
-│   ├── dashboard.py           # Live Rich dashboard (positions, SL/Liq, closed scorecard, BTC macro, kill-switch & throttle status)
+│   ├── run_overnight.ps1      # Windows overnight launcher with sleep prevention (defaults to live + supertrend + maker)
+│   ├── dashboard.py           # Live Rich dashboard (L2/OBI/Tox/LL, Regime, Maker latency, SL/Liq, closed scorecard, BTC macro & SL/drift feed)
+│   ├── verify_l2.py           # Live read-only Bybit L2 orderbook.50, trade tape & Binance lead-lag smoke test
+│   ├── restore_sls.py         # One-shot safety utility to attach 2.5x ATR server-side SLs to any unprotected positions
+│   ├── backtest_institutional.py # Benchmark suite for L2 replay, real 60d funding carry, RegimeAllocator & drawdown throttle
 │   ├── sync_data.py           # Incremental Parquet sync & gap health table
 │   ├── panic_flatten.py       # One-command emergency cancel-all & flatten-all
 │   ├── daily_digest.py        # Live SQLite telemetry digest (optional Discord/Telegram webhook)
 │   ├── verify_connections.py  # Paper/testnet connectivity smoke test
 │   └── ...                    # Universe screening, 12-strategy benchmark, portfolio & leverage sweep scripts
-└── tests/                     # 76-test pytest suite (unit + async integration)
+└── tests/                     # 85-test pytest suite (unit + async integration + decoupling AST audit)
 ```
 
 ---
@@ -106,29 +113,36 @@ pytest -v
 # Offline backtest against cached Parquet bars
 .\.venv\Scripts\python.exe main.py --mode backtest --strategy supertrend
 
-# Paper trading (IBKR Paper 7497/4002 & Bybit Testnet)
-.\.venv\Scripts\python.exe main.py --mode paper --strategy supertrend --maker
+# Paper trading (IBKR Paper 7497/4002 & Bybit Testnet; Dynamic BBO Maker + L2 + Lead-Lag ON by default)
+.\.venv\Scripts\python.exe main.py --mode paper
 
 # Live trading (requires LIVE_TRADING=true & LIVE_TRADING_CONFIRMED=true in .env + typing 'CONFIRM LIVE')
-.\.venv\Scripts\python.exe main.py --mode live --strategy supertrend --maker
+.\.venv\Scripts\python.exe main.py --mode live
 
 # Windows overnight launcher (prevents Windows sleep while running)
 .\scripts\run_overnight.ps1
 ```
 
-Available `--strategy` options: `supertrend` (default, `1h/4h` `SupertrendADX`), `ensemble` (`SupertrendADX` trend + `BBMeanReversion` range), `mtf` (`MTFTrendBreakout`), `pullback` (`TrendPullback`), `starter` (`StarterDonchianATR`).
-Add `--maker` to place passive `PostOnly` limit orders at best bid/ask (`2.0 bps` maker vs `5.5 bps` taker) with automatic `MARKET` fallback on protective `reduce_only` exits.
+Available `--strategy` options: `supertrend` (default, `1h/4h` `SupertrendADX`), `ensemble` (`SupertrendADX` + `BBMeanReversion`), `microflow` (L2 OBI/CVD order flow), `mtf`, `pullback`, `starter`.
+Dynamic BBO-pegged `PostOnly` maker execution (`2.0 bps` maker vs `5.5 bps` taker), 50-level L2 order books, and the Binance cross-venue lead-lag guard are **enabled by default** (pass `--taker` to submit direct market orders).
 
-### Institutional Risk & Protection Features
-- **Server-Side Trailing SL Ratchet:** Automatically moves Bybit server-side stop-losses to breakeven (+0.10% fee buffer) at `+1.5R` and trails at `2.0x ATR` thereafter — strictly monotonic (never widens).
-- **Equity-Curve Drawdown Throttle:** Halves position sizing (`50%`) when peak-to-trough drawdown reaches `8%` (before the `-10%` hard daily kill switch) and restores `100%` sizing upon recovery to within `4%` of peak.
-- **Live Correlation Scaling & Microstructure Gate:** Scales correlated same-direction entries (`corr >= 0.75`) by `50%` and blocks entries when live bid-ask spread > `35 bps` or adverse 8h perp funding > `0.05%`.
-- **External Dead-Man's Switch:** Set `HEARTBEAT_PING_URL` in `.env` (e.g., Healthchecks.io) to receive external alerts if your host or bot ever goes silent.
+### Institutional Execution & Risk Protection Features
+- **Dynamic BBO-Pegged Maker + Lead-Lag Shield:** Amends resting `PostOnly` quotes in-place within `12 bps` of anchor price, and pulls quotes immediately on queue evaporation, VPIN toxicity (`>= 0.75`), or Binance cross-venue lead-lag shocks (`>= 8 bps`).
+- **L2 Sequence-Gap Protection:** Strict `update_id` / CRC32 validation pauses new entries on feed gaps and auto-resyncs via REST snapshot.
+- **Server-Side Trailing SL Ratchet:** Automatically moves Bybit server-side stop-losses to breakeven (+0.10% fee buffer) at `+1.5R` and trails at `2.0x ATR` thereafter — strictly monotonic (never widens), and preserved across restarts (`orderFilter="Order"`).
+- **Equity-Curve Drawdown Throttle & Directional Cap:** Halves sizing (`50%`) at `8%` peak-to-trough drawdown (before the `-10%` hard daily kill switch), caps same-direction positions at `2` of `3` slots, scales correlated entries (`corr >= 0.75`) by `50%`, and blocks entries when spread > `25 bps` or adverse 8h funding > `0.05%`.
+- **Real-Time Private WS + 5s Reconciliation & External Dead-Man's Switch:** Sub-second fill/position updates via authenticated private WebSocket, 5s REST drift checks, and optional `HEARTBEAT_PING_URL` (Healthchecks.io) uptime monitoring.
 
 ### Monitoring, Data & Emergency Controls
 ```powershell
 # Live auto-refreshing Rich terminal dashboard (run in a second terminal)
 .\.venv\Scripts\python.exe scripts\dashboard.py
+
+# Live read-only L2 orderbook.50, trade tape & Binance lead-lag verification
+.\.venv\Scripts\python.exe scripts\verify_l2.py SOLUSDT
+
+# Restore 2.5x ATR server-side stop-losses on any unprotected open positions
+.\.venv\Scripts\python.exe scripts\restore_sls.py
 
 # 24-hour performance telemetry & implementation shortfall digest
 .\.venv\Scripts\python.exe scripts\daily_digest.py --hours 24 --send-webhook
