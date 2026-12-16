@@ -5,6 +5,8 @@
 
 # Databases & market data artifacts
 data_store/
+logs/
+*.log
 *.db
 *.db-wal
 *.db-shm

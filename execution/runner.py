@@ -6,6 +6,7 @@ import asyncio
 import logging
 import signal
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from core.models import AssetClass, Bar, Instrument, OrderResult, OrderStatus, P
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
 from execution.state_db import StateDB
+from execution.telemetry import TelemetryAnalyzer
 from risk.manager import RiskManager
 from strategy.base import BaseStrategy
 
@@ -242,6 +244,7 @@ class LiveRunner:
             asyncio.create_task(self._reconciliation_loop(), name="reconciliation_loop"),
             asyncio.create_task(self._heartbeat_loop(), name="heartbeat_loop"),
             asyncio.create_task(self._watchdog_loop(), name="watchdog_loop"),
+            asyncio.create_task(self._daily_digest_loop(), name="daily_digest_loop"),
         ]
 
     async def stop(self) -> None:
@@ -414,11 +417,15 @@ class LiveRunner:
         if result.filled_qty > 0:
             if hasattr(self._db, "log_fill"):
                 await self._db.log_fill(broker=broker.name, result=result)
+            tag = "EXIT" if decision.order.reduce_only else "ENTRY"
+            notional = result.instrument.notional_value(result.filled_qty, result.avg_fill_price)
+            sl_str = f" | SL={decision.order.stop_loss}" if decision.order.stop_loss else ""
             await self._alerter.send(
                 "FILL",
                 (
-                    f"{broker.name.upper()} {result.side.value} {result.filled_qty} "
-                    f"{result.instrument.symbol} @ {result.avg_fill_price}"
+                    f"[{tag}] {broker.name.upper()} {result.side.value} {result.filled_qty} "
+                    f"{result.instrument.symbol} @ {result.avg_fill_price} "
+                    f"(notional=${notional:,.2f}{sl_str})"
                 ),
             )
         return result
@@ -522,3 +529,21 @@ class LiveRunner:
                         logger.info("Watchdog successfully restored broker '%s'.", name)
                 except Exception:
                     logger.exception("Watchdog reconnect failed for broker '%s'", name)
+
+    async def _daily_digest_loop(self) -> None:
+        """Automatically emits a 24h telemetry digest at 00:00 UTC each day."""
+        while self._running:
+            now = utc_now()
+            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+            wait_seconds = max(1.0, (next_midnight - now).total_seconds())
+            await asyncio.sleep(wait_seconds)
+            if not self._running:
+                break
+            try:
+                db_path = getattr(self._db, "db_path", self._settings.execution_sqlite_path)
+                report = await TelemetryAnalyzer(db_path).generate_report(window_hours=24)
+                digest = report.format_text()
+                logger.info("\n%s", digest)
+                await self._alerter.send("DAILY_DIGEST", digest)
+            except Exception:
+                logger.exception("Error generating scheduled daily digest")

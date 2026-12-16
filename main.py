@@ -19,6 +19,7 @@ from backtest.engine import BacktestConfig, BacktestEngine
 from brokers.base import BaseBroker
 from brokers.bybit_adapter import BybitAdapter
 from brokers.ibkr_adapter import IBKRAdapter
+from config.logging_setup import setup_logging
 from config.settings import Settings
 from data.store import ParquetBarStore
 from execution.maker_executor import MakerExecutionConfig, MakerOrderExecutor
@@ -266,10 +267,7 @@ def main(
     args = parser.parse_args(argv)
 
     cfg = settings or Settings()
-    logging.basicConfig(
-        level=getattr(logging, cfg.log_level.upper(), logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    setup_logging(level=cfg.log_level)
 
     watchlist_path = args.watchlist or cfg.watchlist_path
     entries = load_watchlist(watchlist_path)
