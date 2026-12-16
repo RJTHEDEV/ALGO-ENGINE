@@ -1,0 +1,101 @@
+"""Typed settings loader using pydantic-settings with strict paper-trading safety guards."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+IBKR_PAPER_PORTS: frozenset[int] = frozenset({7497, 4002})
+IBKR_LIVE_PORTS: frozenset[int] = frozenset({7496, 4001})
+
+
+class Settings(BaseSettings):
+    """Centralized, validated configuration for the trading engine.
+
+    Non-negotiable safety invariants:
+    - All credentials, account IDs, and ports are loaded from `.env` or environment variables.
+    - Paper trading / testnet is strictly the default.
+    - Live trading requires BOTH `LIVE_TRADING=true` AND `LIVE_TRADING_CONFIRMED=true`.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # --- Trading mode gate ---
+    live_trading: bool = Field(default=False, description="Master switch for live trading.")
+    live_trading_confirmed: bool = Field(
+        default=False,
+        description="Explicit second confirmation required when live_trading=True.",
+    )
+
+    # --- Interactive Brokers ---
+    ibkr_host: str = Field(default="127.0.0.1")
+    ibkr_port: int = Field(default=7497, ge=1, le=65535)
+    ibkr_client_id: int = Field(default=1, ge=0)
+    ibkr_account_id: str = Field(default="")
+
+    # --- Bybit ---
+    bybit_testnet: bool = Field(default=True)
+    bybit_api_key: SecretStr = Field(default=SecretStr(""))
+    bybit_api_secret: SecretStr = Field(default=SecretStr(""))
+
+    # --- Risk management ---
+    risk_max_risk_per_trade_pct: float = Field(default=0.01, gt=0.0, le=0.25)
+    risk_max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
+    risk_max_portfolio_leverage: float = Field(default=6.0, gt=0.0)
+    risk_max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
+    risk_max_open_positions: int = Field(default=5, ge=1)
+    risk_duplicate_order_window_seconds: int = Field(default=30, ge=0)
+
+    # --- Storage & execution ---
+    watchlist_path: Path = Field(default=Path("config/watchlist.yaml"))
+    data_parquet_dir: Path = Field(default=Path("data_store/parquet"))
+    execution_sqlite_path: Path = Field(default=Path("data_store/trades.db"))
+    reconciliation_interval_seconds: int = Field(default=60, ge=1)
+    heartbeat_interval_seconds: int = Field(default=15, ge=1)
+    log_level: str = Field(default="INFO")
+
+    # --- Optional Webhook Alerting ---
+    discord_webhook_url: SecretStr = Field(default=SecretStr(""))
+    telegram_webhook_url: SecretStr = Field(default=SecretStr(""))
+    telegram_bot_token: SecretStr = Field(default=SecretStr(""))
+    telegram_chat_id: str = Field(default="")
+
+    @property
+    def is_live(self) -> bool:
+        """True only when live trading is both enabled and explicitly confirmed."""
+        return self.live_trading and self.live_trading_confirmed
+
+    @model_validator(mode="after")
+    def _enforce_paper_trading_safety(self) -> "Settings":
+        if self.live_trading and not self.live_trading_confirmed:
+            raise ValueError(
+                "LIVE_TRADING=true requires explicit confirmation via "
+                "LIVE_TRADING_CONFIRMED=true."
+            )
+
+        if not self.is_live:
+            if self.ibkr_port in IBKR_LIVE_PORTS:
+                raise ValueError(
+                    f"IBKR port {self.ibkr_port} is a LIVE port. Use paper port "
+                    f"{sorted(IBKR_PAPER_PORTS)} or explicitly enable and confirm LIVE_TRADING."
+                )
+            if not self.bybit_testnet:
+                raise ValueError(
+                    "BYBIT_TESTNET=false is forbidden while LIVE_TRADING is not enabled "
+                    "and confirmed."
+                )
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings loaded from environment / `.env`."""
+    return Settings()

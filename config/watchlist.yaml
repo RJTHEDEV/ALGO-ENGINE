@@ -1,0 +1,202 @@
+# Watchlist orchestrated by execution/runner.py
+# Active: Top 16 profitable, liquid, low-minimum Bybit linear perpetuals on 1h bars
+# Screened on real 60-day 1h/4h Bybit data with MTFTrendBreakout (all 16 profitable, PF 1.11-1.89).
+
+instruments:
+  - broker: bybit
+    symbol: FILUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: XRPUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ICPUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: KASUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.00001
+    qty_step: 10.0
+    min_qty: 10.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: STXUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: WIFUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: APTUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.01
+    min_qty: 0.01
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ETCUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: DOGEUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.00001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ALGOUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.00001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: LTCUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.01
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: UNIUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: SEIUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.00001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ONDOUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: TRXUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: SOLUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.01
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  # --- Uncomment below once your IBKR Paper Account is active (port 7497 / 4002) ---
+  # - broker: ibkr
+  #   symbol: SPY
+  #   exchange: SMART
+  #   currency: USD
+  #   asset_class: EQUITY
+  #   tick_size: 0.01
+  #   qty_step: 1.0
+  #   contract_multiplier: 1.0
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: MES
+  #   exchange: CME
+  #   currency: USD
+  #   asset_class: FUTURE
+  #   tick_size: 0.25
+  #   qty_step: 1.0
+  #   contract_multiplier: 5.0
+  #   expiry: "202703"
+  #   timeframe: 1h

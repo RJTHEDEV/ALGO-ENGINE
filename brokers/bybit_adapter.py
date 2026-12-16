@@ -1,0 +1,499 @@
+"""Bybit v5 unified trading adapter built on pybit (crypto spot & linear perpetuals)."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from typing import Any, Optional
+
+from brokers.base import BarCallback, BaseBroker
+from config.settings import Settings
+from core.models import (
+    AssetClass,
+    Bar,
+    Instrument,
+    OrderRequest,
+    OrderResult,
+    OrderStatus,
+    OrderType,
+    Position,
+    Side,
+    ensure_utc,
+    utc_now,
+)
+
+logger = logging.getLogger(__name__)
+
+_TIMEFRAME_TO_BYBIT_INTERVAL: dict[str, str] = {
+    "1m": "1",
+    "5m": "5",
+    "15m": "15",
+    "30m": "30",
+    "1h": "60",
+    "4h": "240",
+    "1d": "D",
+}
+
+_BYBIT_KLINE_PAGE_LIMIT = 1000
+
+
+@dataclass(frozen=True)
+class BybitInstrumentFilter:
+    """Exchange-enforced price and lot size filters from ``get_instruments_info``."""
+
+    tick_size: Decimal
+    qty_step: Decimal
+    min_order_qty: Decimal
+
+    def round_price(self, price: float) -> float:
+        d_price = Decimal(str(price))
+        rounded = (d_price / self.tick_size).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * self.tick_size
+        return float(rounded)
+
+    def round_qty(self, qty: float) -> float:
+        if qty <= 0:
+            return 0.0
+        d_qty = Decimal(str(qty))
+        rounded = (d_qty / self.qty_step).quantize(Decimal("1"), rounding=ROUND_DOWN) * self.qty_step
+        return float(rounded)
+
+
+class BybitAdapter(BaseBroker):
+    """Concrete Bybit adapter for Spot (``spot``) and Linear Perpetuals (``linear``) via ``pybit``."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        http_client: Any | None = None,
+        ws_clients: dict[str, Any] | None = None,
+        *,
+        kline_page_limit: int = _BYBIT_KLINE_PAGE_LIMIT,
+    ) -> None:
+        if not settings.is_live and not settings.bybit_testnet:
+            raise ValueError(
+                "Refusing to initialize BybitAdapter with testnet=False "
+                "without LIVE_TRADING=true and LIVE_TRADING_CONFIRMED=true."
+            )
+        self._settings = settings
+        self._http = http_client
+        self._ws_clients: dict[str, Any] = ws_clients or {}
+        self._kline_page_limit = max(1, min(kline_page_limit, _BYBIT_KLINE_PAGE_LIMIT))
+        self._connected = False
+        self._filter_cache: dict[tuple[str, str], BybitInstrumentFilter] = {}
+
+    @property
+    def name(self) -> str:
+        return "bybit"
+
+    @property
+    def supported_asset_classes(self) -> frozenset[AssetClass]:
+        return frozenset({AssetClass.CRYPTO_SPOT, AssetClass.CRYPTO_PERP})
+
+    @staticmethod
+    def _category_for(asset_class: AssetClass) -> str:
+        if asset_class == AssetClass.CRYPTO_SPOT:
+            return "spot"
+        if asset_class == AssetClass.CRYPTO_PERP:
+            return "linear"
+        raise ValueError(f"Unsupported Bybit asset class: {asset_class.value}")
+
+    def _ensure_http(self) -> Any:
+        if self._http is None:
+            from pybit.unified_trading import HTTP
+
+            self._http = HTTP(
+                testnet=self._settings.bybit_testnet,
+                api_key=self._settings.bybit_api_key.get_secret_value() or None,
+                api_secret=self._settings.bybit_api_secret.get_secret_value() or None,
+            )
+        return self._http
+
+    async def get_instrument_filter(self, instrument: Instrument) -> BybitInstrumentFilter:
+        """Fetch and cache Bybit ``tickSize``, ``qtyStep``, and ``minOrderQty`` filters."""
+        self.validate_instrument(instrument)
+        category = self._category_for(instrument.asset_class)
+        key = (category, instrument.symbol)
+        if key in self._filter_cache:
+            return self._filter_cache[key]
+
+        http = self._ensure_http()
+        tick_size = Decimal(str(instrument.tick_size))
+        qty_step = Decimal(str(instrument.qty_step))
+        min_order_qty = Decimal(str(instrument.effective_min_qty))
+
+        if hasattr(http, "get_instruments_info"):
+            resp = await asyncio.to_thread(
+                http.get_instruments_info,
+                category=category,
+                symbol=instrument.symbol,
+            )
+            items = resp.get("result", {}).get("list", [])
+            if items:
+                info = items[0]
+                price_filter = info.get("priceFilter", {})
+                lot_filter = info.get("lotSizeFilter", {})
+                if price_filter.get("tickSize"):
+                    tick_size = Decimal(str(price_filter["tickSize"]))
+                raw_step = lot_filter.get("qtyStep") or lot_filter.get("basePrecision")
+                if raw_step:
+                    qty_step = Decimal(str(raw_step))
+                if lot_filter.get("minOrderQty"):
+                    min_order_qty = Decimal(str(lot_filter["minOrderQty"]))
+
+        flt = BybitInstrumentFilter(
+            tick_size=tick_size,
+            qty_step=qty_step,
+            min_order_qty=min_order_qty,
+        )
+        self._filter_cache[key] = flt
+        return flt
+
+    async def connect(self) -> None:
+        http = self._ensure_http()
+        logger.info("Connecting to Bybit (testnet=%s)", self._settings.bybit_testnet)
+        await asyncio.to_thread(http.get_server_time)
+        self._connected = True
+
+    async def disconnect(self) -> None:
+        for ws in self._ws_clients.values():
+            if hasattr(ws, "exit"):
+                ws.exit()
+        self._ws_clients.clear()
+        self._connected = False
+
+    async def health_check(self) -> bool:
+        if not self._connected:
+            return False
+        try:
+            http = self._ensure_http()
+            resp = await asyncio.to_thread(http.get_server_time)
+            return resp.get("retCode", -1) == 0
+        except Exception:
+            return False
+
+    async def fetch_historical_bars(
+        self,
+        instrument: Instrument,
+        timeframe: str,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> list[Bar]:
+        """Fetch historical klines with backwards pagination across large date ranges."""
+        self.validate_instrument(instrument)
+        interval = _TIMEFRAME_TO_BYBIT_INTERVAL.get(timeframe)
+        if not interval:
+            raise ValueError(f"Unsupported Bybit timeframe: {timeframe!r}")
+
+        start_dt = ensure_utc(start_utc)
+        end_dt = ensure_utc(end_utc)
+        if end_dt < start_dt:
+            return []
+
+        start_ms = int(start_dt.timestamp() * 1000)
+        cursor_end_ms = int(end_dt.timestamp() * 1000)
+        category = self._category_for(instrument.asset_class)
+        http = self._ensure_http()
+
+        bars_by_ts: dict[datetime, Bar] = {}
+        while cursor_end_ms >= start_ms:
+            resp = None
+            last_err: Exception | None = None
+            for attempt in range(1, 4):
+                try:
+                    resp = await asyncio.to_thread(
+                        http.get_kline,
+                        category=category,
+                        symbol=instrument.symbol,
+                        interval=interval,
+                        start=start_ms,
+                        end=cursor_end_ms,
+                        limit=self._kline_page_limit,
+                    )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < 3:
+                        await asyncio.sleep(attempt)
+            if resp is None:
+                assert last_err is not None
+                raise last_err
+            rows_raw = resp.get("result", {}).get("list", [])
+            if not rows_raw:
+                break
+
+            earliest_ms = cursor_end_ms
+            for item in rows_raw:
+                ts_ms = int(item[0])
+                if ts_ms < earliest_ms:
+                    earliest_ms = ts_ms
+                ts = ensure_utc(ts_ms)
+                if start_dt <= ts <= end_dt:
+                    bars_by_ts[ts] = Bar(
+                        timestamp=ts,
+                        open=float(item[1]),
+                        high=float(item[2]),
+                        low=float(item[3]),
+                        close=float(item[4]),
+                        volume=float(item[5]),
+                        instrument=instrument,
+                        timeframe=timeframe,
+                    )
+
+            if len(rows_raw) < self._kline_page_limit or earliest_ms <= start_ms:
+                break
+            cursor_end_ms = earliest_ms - 1
+            await asyncio.sleep(0.1)
+
+        return sorted(bars_by_ts.values(), key=lambda b: b.timestamp)
+
+    async def subscribe_bars(
+        self,
+        instrument: Instrument,
+        timeframe: str,
+        callback: BarCallback,
+    ) -> None:
+        self.validate_instrument(instrument)
+        interval = _TIMEFRAME_TO_BYBIT_INTERVAL.get(timeframe)
+        if not interval:
+            raise ValueError(f"Unsupported Bybit timeframe: {timeframe!r}")
+
+        channel_type = self._category_for(instrument.asset_class)
+        if channel_type not in self._ws_clients:
+            from pybit.unified_trading import WebSocket
+
+            self._ws_clients[channel_type] = WebSocket(
+                testnet=self._settings.bybit_testnet,
+                channel_type=channel_type,
+            )
+
+        loop = asyncio.get_running_loop()
+
+        def _handle_kline(message: dict[str, Any]) -> None:
+            for item in message.get("data", []):
+                if not item.get("confirm", False):
+                    continue
+                bar = Bar(
+                    timestamp=ensure_utc(int(item["start"])),
+                    open=float(item["open"]),
+                    high=float(item["high"]),
+                    low=float(item["low"]),
+                    close=float(item["close"]),
+                    volume=float(item["volume"]),
+                    instrument=instrument,
+                    timeframe=timeframe,
+                )
+                result = callback(bar)
+                if inspect.isawaitable(result):
+                    asyncio.run_coroutine_threadsafe(result, loop)
+
+        self._ws_clients[channel_type].kline_stream(
+            interval=interval,
+            symbol=instrument.symbol,
+            callback=_handle_kline,
+        )
+
+    async def place_order(self, order: OrderRequest) -> OrderResult:
+        """Enforce Bybit tickSize / qtyStep / minOrderQty filters before placing an order."""
+        self.validate_instrument(order.instrument)
+        flt = await self.get_instrument_filter(order.instrument)
+
+        rounded_qty = flt.round_qty(order.quantity)
+        if Decimal(str(rounded_qty)) < flt.min_order_qty:
+            raise ValueError(
+                f"Rounded quantity {rounded_qty} is below Bybit minOrderQty {flt.min_order_qty} "
+                f"for {order.instrument.symbol}."
+            )
+
+        rounded_limit = (
+            flt.round_price(order.limit_price) if order.limit_price is not None else None
+        )
+        rounded_stop = (
+            flt.round_price(order.stop_price) if order.stop_price is not None else None
+        )
+
+        http = self._ensure_http()
+        params: dict[str, Any] = {
+            "category": self._category_for(order.instrument.asset_class),
+            "symbol": order.instrument.symbol,
+            "side": "Buy" if order.side == Side.BUY else "Sell",
+            "orderType": "Market" if order.order_type == OrderType.MARKET else "Limit",
+            "qty": f"{Decimal(str(rounded_qty)):f}".rstrip("0").rstrip(".") or "0",
+            "orderLinkId": order.client_order_id[:36],
+            "timeInForce": order.time_in_force.value,
+        }
+        if rounded_limit is not None:
+            params["price"] = f"{Decimal(str(rounded_limit)):f}".rstrip("0").rstrip(".")
+        if rounded_stop is not None:
+            params["triggerPrice"] = f"{Decimal(str(rounded_stop)):f}".rstrip("0").rstrip(".")
+        if order.reduce_only and order.instrument.asset_class == AssetClass.CRYPTO_PERP:
+            params["reduceOnly"] = True
+
+        resp = await asyncio.to_thread(http.place_order, **params)
+        result = resp.get("result", {})
+        ret_code = int(resp.get("retCode", 0) or 0)
+        status = OrderStatus.SUBMITTED if ret_code == 0 else OrderStatus.REJECTED
+        return OrderResult(
+            client_order_id=order.client_order_id,
+            broker_order_id=str(result.get("orderId", "")),
+            instrument=order.instrument,
+            side=order.side,
+            order_type=order.order_type,
+            quantity=rounded_qty,
+            limit_price=rounded_limit,
+            stop_price=rounded_stop,
+            status=status,
+            timestamp=utc_now(),
+            raw=resp,
+        )
+
+    async def get_best_bid_ask(self, instrument: Instrument) -> tuple[float, float]:
+        """Fetch current best bid and best ask prices from Bybit v5 ticker endpoint."""
+        self.validate_instrument(instrument)
+        http = self._ensure_http()
+        resp = await asyncio.to_thread(
+            http.get_tickers,
+            category=self._category_for(instrument.asset_class),
+            symbol=instrument.symbol,
+        )
+        items = resp.get("result", {}).get("list", [])
+        if not items:
+            raise ValueError(f"No ticker data returned by Bybit for {instrument.symbol}.")
+        item = items[0]
+        bid = float(item.get("bid1Price") or item.get("lastPrice") or 0.0)
+        ask = float(item.get("ask1Price") or item.get("lastPrice") or 0.0)
+        if bid <= 0 or ask <= 0:
+            raise ValueError(f"Invalid bid/ask ({bid}, {ask}) returned for {instrument.symbol}.")
+        return bid, ask
+
+    async def get_order_status(self, broker_order_id: str, instrument: Instrument) -> OrderResult:
+        """Query current execution status and filled quantity for a Bybit order."""
+        self.validate_instrument(instrument)
+        http = self._ensure_http()
+        category = self._category_for(instrument.asset_class)
+        resp = await asyncio.to_thread(
+            http.get_open_orders,
+            category=category,
+            symbol=instrument.symbol,
+            orderId=broker_order_id,
+        )
+        items = resp.get("result", {}).get("list", [])
+        if not items and hasattr(http, "get_order_history"):
+            hist = await asyncio.to_thread(
+                http.get_order_history,
+                category=category,
+                symbol=instrument.symbol,
+                orderId=broker_order_id,
+            )
+            items = hist.get("result", {}).get("list", [])
+        if not items:
+            return OrderResult(
+                client_order_id=broker_order_id,
+                broker_order_id=broker_order_id,
+                instrument=instrument,
+                side=Side.BUY,
+                status=OrderStatus.SUBMITTED,
+                timestamp=utc_now(),
+            )
+        item = items[0]
+        raw_status = str(item.get("orderStatus", "")).lower()
+        status_map = {
+            "new": OrderStatus.SUBMITTED,
+            "partiallyfilled": OrderStatus.PARTIALLY_FILLED,
+            "filled": OrderStatus.FILLED,
+            "cancelled": OrderStatus.CANCELLED,
+            "rejected": OrderStatus.REJECTED,
+        }
+        return OrderResult(
+            client_order_id=str(item.get("orderLinkId") or broker_order_id),
+            broker_order_id=str(item.get("orderId") or broker_order_id),
+            instrument=instrument,
+            side=Side.BUY if str(item.get("side", "")).lower() == "buy" else Side.SELL,
+            order_type=OrderType.LIMIT if str(item.get("orderType", "")).lower() == "limit" else OrderType.MARKET,
+            quantity=float(item.get("qty") or 0.0),
+            limit_price=float(item["price"]) if item.get("price") and float(item["price"]) > 0 else None,
+            status=status_map.get(raw_status, OrderStatus.SUBMITTED),
+            filled_qty=float(item.get("cumExecQty") or 0.0),
+            avg_fill_price=float(item.get("avgPrice") or 0.0),
+            commission=float(item.get("cumExecFee") or 0.0),
+            timestamp=utc_now(),
+            raw=item,
+        )
+
+    async def cancel_order(self, broker_order_id: str, instrument: Instrument) -> bool:
+        """Cancel a single open order on Bybit."""
+        self.validate_instrument(instrument)
+        http = self._ensure_http()
+        resp = await asyncio.to_thread(
+            http.cancel_order,
+            category=self._category_for(instrument.asset_class),
+            symbol=instrument.symbol,
+            orderId=broker_order_id,
+        )
+        return resp.get("retCode", -1) == 0
+
+    async def cancel_all_orders(self, instrument: Optional[Instrument] = None) -> int:
+        http = self._ensure_http()
+        if instrument is not None:
+            self.validate_instrument(instrument)
+            resp = await asyncio.to_thread(
+                http.cancel_all_orders,
+                category=self._category_for(instrument.asset_class),
+                symbol=instrument.symbol,
+            )
+            return len(resp.get("result", {}).get("list", []))
+
+        cancelled = 0
+        for category in ("linear", "spot"):
+            kwargs: dict[str, Any] = {"category": category}
+            if category == "linear":
+                kwargs["settleCoin"] = "USDT"
+            resp = await asyncio.to_thread(http.cancel_all_orders, **kwargs)
+            cancelled += len(resp.get("result", {}).get("list", []))
+        return cancelled
+
+    async def get_positions(self) -> list[Position]:
+        http = self._ensure_http()
+        resp = await asyncio.to_thread(http.get_positions, category="linear", settleCoin="USDT")
+        positions: list[Position] = []
+        for item in resp.get("result", {}).get("list", []):
+            size = float(item.get("size", 0.0) or 0.0)
+            if size == 0.0:
+                continue
+            signed_qty = size if item.get("side", "").lower() == "buy" else -size
+            inst = Instrument(
+                symbol=str(item["symbol"]),
+                exchange="BYBIT",
+                currency="USDT",
+                asset_class=AssetClass.CRYPTO_PERP,
+            )
+            positions.append(
+                Position(
+                    instrument=inst,
+                    quantity=signed_qty,
+                    avg_entry_price=float(item.get("avgPrice", 0.0) or 0.0),
+                    market_price=float(item.get("markPrice", 0.0) or 0.0),
+                    unrealized_pnl=float(item.get("unrealisedPnl", 0.0) or 0.0),
+                    updated_at=utc_now(),
+                )
+            )
+        return positions
+
+    async def get_account_balance(self) -> dict[str, Any]:
+        http = self._ensure_http()
+        resp = await asyncio.to_thread(http.get_wallet_balance, accountType="UNIFIED")
+        accounts = resp.get("result", {}).get("list", [])
+        acct = accounts[0] if accounts else {}
+        return {
+            "broker": self.name,
+            "account_id": "BYBIT_TESTNET" if self._settings.bybit_testnet else "BYBIT_LIVE",
+            "currency": "USDT",
+            "equity": float(acct.get("totalEquity", 0.0) or 0.0),
+            "cash": float(acct.get("totalWalletBalance", 0.0) or 0.0),
+            "buying_power": float(acct.get("totalAvailableBalance", 0.0) or 0.0),
+            "unrealized_pnl": float(acct.get("totalPerpUPL", 0.0) or 0.0),
+            "timestamp": utc_now(),
+        }

@@ -1,0 +1,457 @@
+"""Mandatory RiskManager gate that every order must pass before reaching any broker."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
+
+from config.settings import Settings
+from core.models import (
+    AssetClass,
+    Instrument,
+    OrderRequest,
+    OrderResult,
+    OrderType,
+    Position,
+    Side,
+    Signal,
+    SignalAction,
+    ensure_utc,
+    utc_now,
+)
+
+
+class RiskRejectionError(RuntimeError):
+    """Raised when an order fails a mandatory RiskManager gate check."""
+
+
+class RiskConfig(BaseModel):
+    """Configurable risk limits for both backtesting and live/paper execution."""
+
+    max_risk_per_trade_pct: float = Field(default=0.01, gt=0.0, le=0.25)
+    max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
+    max_portfolio_leverage: float = Field(default=6.0, gt=0.0)
+    max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
+    max_open_positions: int = Field(default=5, ge=1)
+    duplicate_order_window_seconds: int = Field(default=30, ge=0)
+
+    @property
+    def max_daily_loss_pct(self) -> float:
+        return self.max_daily_drawdown_pct
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_max_daily_loss_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "max_daily_loss_pct" in data and "max_daily_drawdown_pct" not in data:
+            copied = dict(data)
+            copied["max_daily_drawdown_pct"] = copied.pop("max_daily_loss_pct")
+            return copied
+        return data
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "RiskConfig":
+        return cls(
+            max_risk_per_trade_pct=settings.risk_max_risk_per_trade_pct,
+            max_position_notional_usd=settings.risk_max_position_notional_usd,
+            max_portfolio_leverage=settings.risk_max_portfolio_leverage,
+            max_daily_drawdown_pct=settings.risk_max_daily_drawdown_pct,
+            max_open_positions=settings.risk_max_open_positions,
+            duplicate_order_window_seconds=settings.risk_duplicate_order_window_seconds,
+        )
+
+
+class RiskDecision(BaseModel):
+    """Outcome of a RiskManager evaluation."""
+
+    approved: bool
+    reason: str
+    order: OrderRequest | None = None
+
+
+class RiskManager:
+    """Central pre-trade risk gate.
+
+    Enforces:
+    1. Position sizing from equity, risk_per_trade_pct, and stop-loss distance (floored to qty_step).
+    2. Per-symbol notional exposure cap and total portfolio leverage cap.
+    3. Daily loss kill switch tracking realized + unrealized PnL (blocks new entries and can
+       cancel all open orders + flatten open positions via ``enforce_kill_switch``).
+    4. Idempotency guard blocking duplicate ``client_order_id``, duplicate signals within the
+       same bar timestamp, and identical orders within ``duplicate_order_window_seconds``.
+    """
+
+    def __init__(self, config: RiskConfig) -> None:
+        self._config = config
+        self._current_utc_day: date | None = None
+        self._daily_start_equity: float | None = None
+        self._daily_realized_pnl: float = 0.0
+        self._daily_unrealized_pnl: float = 0.0
+        self._kill_switch_active: bool = False
+        self._kill_switch_reason: str = ""
+
+        self._seen_client_order_ids: set[str] = set()
+        self._seen_bar_keys: set[tuple[str, AssetClass, Side, bool, datetime]] = set()
+        self._recent_fingerprints: dict[tuple[str, AssetClass, Side, float, bool], datetime] = {}
+
+    @property
+    def config(self) -> RiskConfig:
+        return self._config
+
+    @property
+    def kill_switch_active(self) -> bool:
+        return self._kill_switch_active
+
+    @property
+    def kill_switch_reason(self) -> str:
+        return self._kill_switch_reason
+
+    @property
+    def daily_total_pnl(self) -> float:
+        return self._daily_realized_pnl + self._daily_unrealized_pnl
+
+    def update_equity(self, equity: float, now: datetime | None = None) -> bool:
+        """Update equity tracking for the current UTC day and evaluate the daily loss kill switch."""
+        ts = ensure_utc(now) if now is not None else utc_now()
+        today = ts.date()
+
+        if self._current_utc_day != today:
+            self._current_utc_day = today
+            self._daily_start_equity = equity
+            self._daily_realized_pnl = 0.0
+            self._daily_unrealized_pnl = 0.0
+            self._kill_switch_active = False
+            self._kill_switch_reason = ""
+            return False
+
+        if self._daily_start_equity is None or self._daily_start_equity <= 0:
+            self._daily_start_equity = equity
+            return self._kill_switch_active
+
+        drawdown = (self._daily_start_equity - equity) / self._daily_start_equity
+        if drawdown >= self._config.max_daily_drawdown_pct and not self._kill_switch_active:
+            self._kill_switch_active = True
+            self._kill_switch_reason = (
+                f"Daily drawdown {drawdown:.2%} >= limit {self._config.max_daily_drawdown_pct:.2%} "
+                f"(start={self._daily_start_equity:.2f}, current={equity:.2f})"
+            )
+        return self._kill_switch_active
+
+    def update_daily_pnl(
+        self,
+        *,
+        daily_start_equity: float,
+        realized_pnl: float,
+        unrealized_pnl: float,
+        now: datetime | None = None,
+    ) -> bool:
+        """Track realized + unrealized daily PnL and trip kill switch if loss breaches limit."""
+        ts = ensure_utc(now) if now is not None else utc_now()
+        today = ts.date()
+        if self._current_utc_day != today:
+            self._current_utc_day = today
+            self._daily_start_equity = daily_start_equity
+            self._kill_switch_active = False
+            self._kill_switch_reason = ""
+        elif self._daily_start_equity is None or self._daily_start_equity <= 0:
+            self._daily_start_equity = daily_start_equity
+
+        self._daily_realized_pnl = realized_pnl
+        self._daily_unrealized_pnl = unrealized_pnl
+        current_equity = self._daily_start_equity + realized_pnl + unrealized_pnl
+        return self.update_equity(current_equity, now=ts)
+
+    def trip_kill_switch(self, reason: str) -> None:
+        self._kill_switch_active = True
+        self._kill_switch_reason = reason
+
+    def reset_kill_switch(self, new_start_equity: float | None = None) -> None:
+        self._kill_switch_active = False
+        self._kill_switch_reason = ""
+        self._daily_realized_pnl = 0.0
+        self._daily_unrealized_pnl = 0.0
+        if new_start_equity is not None:
+            self._daily_start_equity = new_start_equity
+
+    @staticmethod
+    def build_flatten_orders(
+        open_positions: list[Position],
+        *,
+        now: datetime | None = None,
+    ) -> list[OrderRequest]:
+        """Generate ``reduce_only=True`` market orders to flatten all non-flat open positions."""
+        ts = ensure_utc(now) if now is not None else utc_now()
+        orders: list[OrderRequest] = []
+        for pos in open_positions:
+            if pos.is_flat:
+                continue
+            qty = pos.instrument.round_qty(abs(pos.quantity))
+            if qty <= 0:
+                continue
+            side = Side.SELL if pos.quantity > 0 else Side.BUY
+            orders.append(
+                OrderRequest(
+                    instrument=pos.instrument,
+                    side=side,
+                    order_type=OrderType.MARKET,
+                    quantity=qty,
+                    reduce_only=True,
+                    strategy_id="risk_kill_switch",
+                    timestamp=ts,
+                    metadata={"reason": "kill_switch_flatten"},
+                )
+            )
+        return orders
+
+    async def enforce_kill_switch(
+        self,
+        broker: Any,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Cancel all open orders and flatten all open positions on ``broker`` when kill switch trips."""
+        if not self._kill_switch_active:
+            return {"kill_switch_active": False, "cancelled_orders": 0, "flattened_orders": []}
+
+        cancelled = await broker.cancel_all_orders(None)
+        positions = await broker.get_positions()
+        flatten_orders = self.build_flatten_orders(positions, now=now)
+
+        results: list[OrderResult] = []
+        for order in flatten_orders:
+            res = await broker.place_order(order)
+            results.append(res)
+
+        return {
+            "kill_switch_active": True,
+            "reason": self._kill_switch_reason,
+            "cancelled_orders": cancelled,
+            "flattened_orders": results,
+        }
+
+    def calculate_position_size(
+        self,
+        *,
+        equity: float,
+        entry_price: float,
+        stop_loss: float | None,
+        instrument: Instrument,
+        risk_per_trade_pct: float | None = None,
+    ) -> float:
+        """Compute rounded order quantity bounded by risk-per-trade and per-symbol notional cap.
+
+        Returns ``0.0`` if the computed quantity falls below ``instrument.effective_min_qty``.
+        """
+        if equity <= 0 or entry_price <= 0:
+            return 0.0
+
+        eff_risk_pct = (
+            min(risk_per_trade_pct, self._config.max_risk_per_trade_pct)
+            if risk_per_trade_pct is not None
+            else self._config.max_risk_per_trade_pct
+        )
+        notional_cap_qty = self._config.max_position_notional_usd / (
+            entry_price * instrument.contract_multiplier
+        )
+
+        if stop_loss is not None and stop_loss > 0 and abs(entry_price - stop_loss) > 0:
+            risk_dollars = equity * eff_risk_pct
+            risk_per_unit = abs(entry_price - stop_loss) * instrument.contract_multiplier
+            risk_based_qty = risk_dollars / risk_per_unit
+            raw_qty = min(risk_based_qty, notional_cap_qty)
+        else:
+            raw_qty = notional_cap_qty
+
+        return instrument.round_qty(raw_qty)
+
+    def build_order_from_signal(
+        self,
+        signal: Signal,
+        *,
+        equity: float,
+        mark_price: float,
+        current_position: Position | None = None,
+    ) -> OrderRequest | None:
+        """Translate a pure strategy ``Signal`` into a sized ``OrderRequest``."""
+        instrument = signal.instrument
+        price = signal.entry_price or mark_price
+
+        if signal.action in {SignalAction.EXIT, SignalAction.FLAT}:
+            if current_position is None or current_position.is_flat:
+                return None
+            side = Side.SELL if current_position.quantity > 0 else Side.BUY
+            qty = instrument.round_qty(abs(current_position.quantity))
+            if qty <= 0:
+                return None
+            return OrderRequest(
+                instrument=instrument,
+                side=side,
+                quantity=qty,
+                order_type=OrderType.MARKET,
+                reduce_only=True,
+                strategy_id=signal.strategy_id,
+                timestamp=signal.timestamp,
+                metadata={"signal_action": signal.action.value, **signal.metadata},
+            )
+
+        if signal.action in {SignalAction.LONG, SignalAction.SHORT}:
+            qty = self.calculate_position_size(
+                equity=equity,
+                entry_price=price,
+                stop_loss=signal.stop_loss_price,
+                instrument=instrument,
+                risk_per_trade_pct=signal.target_risk_pct,
+            )
+            if qty <= 0:
+                return None
+            side = Side.BUY if signal.action == SignalAction.LONG else Side.SELL
+            return OrderRequest(
+                instrument=instrument,
+                side=side,
+                quantity=qty,
+                order_type=OrderType.MARKET,
+                reduce_only=False,
+                strategy_id=signal.strategy_id,
+                timestamp=signal.timestamp,
+                metadata={
+                    "signal_action": signal.action.value,
+                    "stop_loss": signal.stop_loss_price,
+                    "take_profit": signal.take_profit,
+                    **signal.metadata,
+                },
+            )
+
+        return None
+
+    def _prune_recent_orders(self, now: datetime) -> None:
+        cutoff = now - timedelta(seconds=self._config.duplicate_order_window_seconds)
+        expired = [k for k, ts in self._recent_fingerprints.items() if ts < cutoff]
+        for key in expired:
+            self._recent_fingerprints.pop(key, None)
+
+    def evaluate(
+        self,
+        order: OrderRequest,
+        *,
+        equity: float,
+        open_positions: list[Position],
+        mark_price: float,
+        now: datetime | None = None,
+    ) -> RiskDecision:
+        """Validate an order against all risk rules. Every order must pass this gate."""
+        ts = ensure_utc(now) if now is not None else ensure_utc(order.timestamp)
+        bar_ts = ensure_utc(order.timestamp)
+        self.update_equity(equity, now=ts)
+
+        # 1. Minimum tradable quantity check
+        rounded_qty = order.instrument.round_qty(order.quantity)
+        if rounded_qty < order.instrument.effective_min_qty:
+            return RiskDecision(
+                approved=False,
+                reason=(
+                    f"BELOW_MIN_QTY: quantity={order.quantity} rounds to {rounded_qty} "
+                    f"< min_qty={order.instrument.effective_min_qty}"
+                ),
+            )
+
+        # 2. Kill switch check (reduce-only exits remain permitted to flatten risk)
+        if self._kill_switch_active and not order.reduce_only:
+            return RiskDecision(
+                approved=False,
+                reason=f"KILL_SWITCH_ACTIVE: {self._kill_switch_reason}",
+            )
+
+        # 3. Idempotency guard: client_order_id + same-bar duplicate + rolling cooldown window
+        if order.client_order_id in self._seen_client_order_ids:
+            return RiskDecision(
+                approved=False,
+                reason=f"DUPLICATE_CLIENT_ORDER_ID: {order.client_order_id}",
+            )
+
+        bar_key = (
+            order.instrument.symbol,
+            order.instrument.asset_class,
+            order.side,
+            order.reduce_only,
+            bar_ts,
+        )
+        if bar_key in self._seen_bar_keys:
+            return RiskDecision(
+                approved=False,
+                reason=(
+                    f"DUPLICATE_BAR_SIGNAL: duplicate order for {order.instrument.symbol} "
+                    f"at bar timestamp {bar_ts.isoformat()}"
+                ),
+            )
+
+        self._prune_recent_orders(ts)
+        fingerprint = (
+            order.instrument.symbol,
+            order.instrument.asset_class,
+            order.side,
+            round(order.quantity, 8),
+            order.reduce_only,
+        )
+        if self._config.duplicate_order_window_seconds > 0 and fingerprint in self._recent_fingerprints:
+            return RiskDecision(
+                approved=False,
+                reason=(
+                    f"DUPLICATE_ORDER_WINDOW: identical order for {order.instrument.symbol} "
+                    f"submitted within {self._config.duplicate_order_window_seconds}s"
+                ),
+            )
+
+        # 4. Open positions count limit (for new non-reduce-only symbols)
+        active_positions = [p for p in open_positions if not p.is_flat]
+        active_symbols = {p.instrument.symbol for p in active_positions}
+        if not order.reduce_only and order.instrument.symbol not in active_symbols:
+            if len(active_symbols) >= self._config.max_open_positions:
+                return RiskDecision(
+                    approved=False,
+                    reason=(
+                        f"MAX_OPEN_POSITIONS: {len(active_symbols)} >= "
+                        f"{self._config.max_open_positions}"
+                    ),
+                )
+
+        # 5. Per-symbol notional exposure cap
+        ref_price = order.limit_price or mark_price
+        proposed_notional = order.instrument.notional_value(order.quantity, ref_price)
+        if not order.reduce_only:
+            existing_symbol_notional = sum(
+                p.notional_value
+                for p in active_positions
+                if p.instrument.symbol == order.instrument.symbol
+            )
+            total_symbol_notional = existing_symbol_notional + proposed_notional
+            if total_symbol_notional > self._config.max_position_notional_usd * 1.0001:
+                return RiskDecision(
+                    approved=False,
+                    reason=(
+                        f"MAX_NOTIONAL_EXCEEDED: symbol_notional={total_symbol_notional:.2f} > "
+                        f"limit={self._config.max_position_notional_usd:.2f}"
+                    ),
+                )
+
+            # 6. Total portfolio leverage cap
+            if equity <= 0:
+                return RiskDecision(approved=False, reason="INVALID_EQUITY: equity <= 0")
+            total_portfolio_notional = sum(p.notional_value for p in active_positions) + proposed_notional
+            resulting_leverage = total_portfolio_notional / equity
+            if resulting_leverage > self._config.max_portfolio_leverage * 1.0001:
+                return RiskDecision(
+                    approved=False,
+                    reason=(
+                        f"MAX_PORTFOLIO_LEVERAGE_EXCEEDED: leverage={resulting_leverage:.2f}x > "
+                        f"limit={self._config.max_portfolio_leverage:.2f}x"
+                    ),
+                )
+
+        # Approved: register in idempotency stores
+        self._seen_client_order_ids.add(order.client_order_id)
+        self._seen_bar_keys.add(bar_key)
+        if self._config.duplicate_order_window_seconds > 0:
+            self._recent_fingerprints[fingerprint] = ts
+
+        return RiskDecision(approved=True, reason="APPROVED", order=order)
