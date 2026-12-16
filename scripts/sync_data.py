@@ -61,15 +61,31 @@ async def _sync(days: int) -> int:
             brk = brokers[entry.broker]
 
             existing = store.load_dataframe(inst, tf)
-            if not existing.empty:
-                start_utc = existing["timestamp"].iloc[-1].to_pydatetime() - timedelta(hours=2)
-            else:
-                start_utc = end_utc - timedelta(days=days)
+            target_start = end_utc - timedelta(days=days)
 
             try:
-                new_bars = await brk.fetch_historical_bars(inst, tf, start_utc, end_utc)
-                if new_bars:
-                    store.save_bars(inst, tf, bars_to_dataframe(new_bars), merge=True)
+                if existing.empty:
+                    new_bars = await brk.fetch_historical_bars(inst, tf, target_start, end_utc)
+                    if new_bars:
+                        store.save_bars(inst, tf, bars_to_dataframe(new_bars), merge=True)
+                else:
+                    # 1. Backfill earlier history if requested --days reaches before cached start
+                    existing_start = existing["timestamp"].iloc[0].to_pydatetime()
+                    if target_start < existing_start - timedelta(hours=2):
+                        older_bars = await brk.fetch_historical_bars(
+                            inst, tf, target_start, existing_start + timedelta(hours=1)
+                        )
+                        if older_bars:
+                            store.save_bars(inst, tf, bars_to_dataframe(older_bars), merge=True)
+
+                    # 2. Forward-sync latest candles up to now
+                    existing_end = existing["timestamp"].iloc[-1].to_pydatetime()
+                    newer_bars = await brk.fetch_historical_bars(
+                        inst, tf, existing_end - timedelta(hours=2), end_utc
+                    )
+                    if newer_bars:
+                        store.save_bars(inst, tf, bars_to_dataframe(newer_bars), merge=True)
+
                 full_df = store.load_dataframe(inst, tf)
                 report = detect_gaps(full_df, tf)
                 start_s = str(full_df["timestamp"].iloc[0])[:16] if not full_df.empty else "-"
