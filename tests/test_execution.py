@@ -316,8 +316,8 @@ async def test_concurrent_top_of_hour_bars_never_exceed_max_open_positions(tmp_p
     ts = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     tasks = []
     for inst in insts:
-        bar = Bar(timestamp=ts, open=10.0, high=10.2, low=9.8, close=10.0, volume=100.0, instrument=inst, timeframe="1h")
-        df = standardize_ohlcv_df(pd.DataFrame([{"timestamp": ts, "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 100.0}]))
+        bar = Bar(timestamp=ts, open=150.0, high=151.0, low=149.0, close=150.0, volume=100.0, instrument=inst, timeframe="1h")
+        df = standardize_ohlcv_df(pd.DataFrame([{"timestamp": ts, "open": 150.0, "high": 151.0, "low": 149.0, "close": 150.0, "volume": 100.0}]))
         tasks.append(runner.handle_bar(bar, df))
 
     results = await asyncio.gather(*tasks)
