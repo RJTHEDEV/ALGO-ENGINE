@@ -111,6 +111,12 @@ class StateDB:
                     timestamp TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals (symbol, timestamp);
                 CREATE INDEX IF NOT EXISTS idx_orders_client_id ON orders (client_order_id);
                 CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts ON fills (symbol, timestamp);
@@ -292,6 +298,29 @@ class StateDB:
                 (broker, len(discrepancies), json.dumps(discrepancies), ts.isoformat()),
             )
             await db.commit()
+
+    async def save_state(self, key: str, value: Any, *, timestamp: datetime | None = None) -> None:
+        """Persist arbitrary JSON-serializable bot state (e.g., active trailing stops) across restarts."""
+        ts = ensure_utc(timestamp) if timestamp is not None else utc_now()
+        async with aiosqlite.connect(self._db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO bot_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, default=str), ts.isoformat()),
+            )
+            await db.commit()
+
+    async def load_state(self, key: str, default: Any = None) -> Any:
+        """Load persisted JSON state by key, returning ``default`` if absent."""
+        rows = await self._fetch_rows("SELECT value_json FROM bot_state WHERE key = ?", (key,))
+        if not rows:
+            return default
+        return json.loads(rows[0]["value_json"])
 
     async def get_signals(self, limit: int = 50) -> list[dict[str, Any]]:
         return await self._fetch_rows("SELECT * FROM signals ORDER BY id DESC LIMIT ?", (limit,))

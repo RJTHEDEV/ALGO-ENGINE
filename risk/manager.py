@@ -32,6 +32,12 @@ class RiskConfig(BaseModel):
 
     max_risk_per_trade_pct: float = Field(default=0.01, gt=0.0, le=0.25)
     max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
+    max_position_equity_pct: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=5.0,
+        description="Dynamic equity-based cap per symbol (auto-compounds with account balance).",
+    )
     max_portfolio_leverage: float = Field(default=6.0, gt=0.0)
     max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
     max_open_positions: int = Field(default=5, ge=1)
@@ -55,6 +61,7 @@ class RiskConfig(BaseModel):
         return cls(
             max_risk_per_trade_pct=settings.risk_max_risk_per_trade_pct,
             max_position_notional_usd=settings.risk_max_position_notional_usd,
+            max_position_equity_pct=settings.risk_max_position_equity_pct,
             max_portfolio_leverage=settings.risk_max_portfolio_leverage,
             max_daily_drawdown_pct=settings.risk_max_daily_drawdown_pct,
             max_open_positions=settings.risk_max_open_positions,
@@ -230,6 +237,13 @@ class RiskManager:
             "flattened_orders": results,
         }
 
+    def effective_max_position_notional(self, equity: float) -> float:
+        """Compute dynamic per-symbol notional cap (auto-compounds with equity when configured)."""
+        cap = self._config.max_position_notional_usd
+        if self._config.max_position_equity_pct is not None and equity > 0:
+            cap = min(cap, equity * self._config.max_position_equity_pct)
+        return cap
+
     def calculate_position_size(
         self,
         *,
@@ -251,9 +265,8 @@ class RiskManager:
             if risk_per_trade_pct is not None
             else self._config.max_risk_per_trade_pct
         )
-        notional_cap_qty = self._config.max_position_notional_usd / (
-            entry_price * instrument.contract_multiplier
-        )
+        notional_cap = self.effective_max_position_notional(equity)
+        notional_cap_qty = notional_cap / (entry_price * instrument.contract_multiplier)
 
         if stop_loss is not None and stop_loss > 0 and abs(entry_price - stop_loss) > 0:
             risk_dollars = equity * eff_risk_pct
@@ -311,6 +324,8 @@ class RiskManager:
                 side=side,
                 quantity=qty,
                 order_type=OrderType.MARKET,
+                stop_loss=signal.stop_loss_price,
+                take_profit=signal.take_profit,
                 reduce_only=False,
                 strategy_id=signal.strategy_id,
                 timestamp=signal.timestamp,
@@ -425,12 +440,13 @@ class RiskManager:
                 if p.instrument.symbol == order.instrument.symbol
             )
             total_symbol_notional = existing_symbol_notional + proposed_notional
-            if total_symbol_notional > self._config.max_position_notional_usd * 1.0001:
+            notional_limit = self.effective_max_position_notional(equity)
+            if total_symbol_notional > notional_limit * 1.0001:
                 return RiskDecision(
                     approved=False,
                     reason=(
                         f"MAX_NOTIONAL_EXCEEDED: symbol_notional={total_symbol_notional:.2f} > "
-                        f"limit={self._config.max_position_notional_usd:.2f}"
+                        f"limit={notional_limit:.2f}"
                     ),
                 )
 

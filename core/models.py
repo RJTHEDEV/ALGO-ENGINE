@@ -311,6 +311,8 @@ class OrderRequest(BaseModel):
     quantity: float = Field(gt=0.0)
     limit_price: float | None = Field(default=None, gt=0.0)
     stop_price: float | None = Field(default=None, gt=0.0)
+    stop_loss: float | None = Field(default=None, gt=0.0)
+    take_profit: float | None = Field(default=None, gt=0.0)
     time_in_force: TimeInForce = TimeInForce.GTC
     reduce_only: bool = False
     strategy_id: str = ""

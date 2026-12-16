@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     # --- Risk management ---
     risk_max_risk_per_trade_pct: float = Field(default=0.01, gt=0.0, le=0.25)
     risk_max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
+    risk_max_position_equity_pct: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=5.0,
+        description="Optional percentage of live equity per position slot for auto-compounding.",
+    )
     risk_max_portfolio_leverage: float = Field(default=6.0, gt=0.0)
     risk_max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
     risk_max_open_positions: int = Field(default=5, ge=1)

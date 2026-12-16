@@ -1,0 +1,18 @@
+services:
+  algo-engine:
+    build: .
+    container_name: algo-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data_store:/app/data_store
+      - ./config/watchlist.yaml:/app/config/watchlist.yaml:ro
+    # Default runs paper mode. For unattended live VPS runs, switch to --mode live
+    # and set LIVE_TRADING=true, LIVE_TRADING_CONFIRMED=true in .env.
+    command: ["python", "main.py", "--mode", "paper", "--strategy", "supertrend", "--maker"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

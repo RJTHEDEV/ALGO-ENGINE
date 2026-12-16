@@ -331,6 +331,17 @@ class BybitAdapter(BaseBroker):
             params["triggerPrice"] = f"{Decimal(str(rounded_stop)):f}".rstrip("0").rstrip(".")
         if order.reduce_only and order.instrument.asset_class == AssetClass.CRYPTO_PERP:
             params["reduceOnly"] = True
+        elif not order.reduce_only and order.instrument.asset_class == AssetClass.CRYPTO_PERP:
+            if order.stop_loss is not None:
+                rounded_sl = flt.round_price(order.stop_loss)
+                params["stopLoss"] = f"{Decimal(str(rounded_sl)):f}".rstrip("0").rstrip(".")
+                params["tpslMode"] = "Full"
+                params["slOrderType"] = "Market"
+            if order.take_profit is not None:
+                rounded_tp = flt.round_price(order.take_profit)
+                params["takeProfit"] = f"{Decimal(str(rounded_tp)):f}".rstrip("0").rstrip(".")
+                params["tpslMode"] = "Full"
+                params["tpOrderType"] = "Market"
 
         resp = await asyncio.to_thread(http.place_order, **params)
         result = resp.get("result", {})

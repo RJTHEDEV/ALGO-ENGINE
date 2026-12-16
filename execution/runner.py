@@ -241,6 +241,7 @@ class LiveRunner:
         self._tasks = [
             asyncio.create_task(self._reconciliation_loop(), name="reconciliation_loop"),
             asyncio.create_task(self._heartbeat_loop(), name="heartbeat_loop"),
+            asyncio.create_task(self._watchdog_loop(), name="watchdog_loop"),
         ]
 
     async def stop(self) -> None:
@@ -502,3 +503,22 @@ class LiveRunner:
                 await self.emit_heartbeat()
             except Exception:
                 logger.exception("Error emitting heartbeat")
+
+    async def _watchdog_loop(self) -> None:
+        """Periodically checks broker health and auto-reconnects + re-subscribes if dropped."""
+        check_interval = max(30, self._settings.heartbeat_interval_seconds * 2)
+        while self._running:
+            await asyncio.sleep(check_interval)
+            for name, brk in self._brokers.items():
+                try:
+                    if not await brk.health_check():
+                        logger.warning("Watchdog detected unhealthy broker '%s'; reconnecting...", name)
+                        await self._alerter.send("DISCONNECT", f"Watchdog reconnecting broker '{name}'...")
+                        await brk.connect()
+                        for entry in self._entries:
+                            if entry.broker == name:
+                                await self._streams[name].subscribe(entry.instrument, entry.timeframe, self.handle_bar)
+                        await self.reconcile_once()
+                        logger.info("Watchdog successfully restored broker '%s'.", name)
+                except Exception:
+                    logger.exception("Watchdog reconnect failed for broker '%s'", name)

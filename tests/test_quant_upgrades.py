@@ -298,3 +298,76 @@ async def test_telemetry_analyzer_computes_slippage_rejections_and_uptime(tmp_pa
     assert report.equity_change_pct == pytest.approx(2.5, abs=0.01)
     assert report.uptime_pct == 100.0
     assert "Algo-Engine Live Telemetry Digest" in report.format_text()
+
+
+# ---------------------------------------------------------------------------
+# Set-and-Forget Upgrades: Auto-Compounding, Server-Side SL/TP, StateDB KV
+# ---------------------------------------------------------------------------
+
+
+def test_percentage_auto_compounding_scales_position_size_with_equity() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            max_risk_per_trade_pct=0.05,
+            max_position_equity_pct=0.90,
+            max_position_notional_usd=10_000.0,
+            max_portfolio_leverage=3.0,
+        )
+    )
+    sol = Instrument(symbol="SOLUSDT", exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.01, qty_step=0.1)
+
+    # At $20 equity -> 90% = $18 cap -> 0.3 SOL at $50 ($15 notional)
+    assert rm.effective_max_position_notional(20.0) == pytest.approx(18.0)
+    qty_20 = rm.calculate_position_size(equity=20.0, entry_price=50.0, stop_loss=49.0, instrument=sol)
+    assert qty_20 == pytest.approx(0.3)
+
+    # At $200 equity -> 90% = $180 cap -> 3.6 SOL at $50 ($180 notional, 10x larger automatically!)
+    assert rm.effective_max_position_notional(200.0) == pytest.approx(180.0)
+    qty_200 = rm.calculate_position_size(equity=200.0, entry_price=50.0, stop_loss=49.0, instrument=sol)
+    assert qty_200 == pytest.approx(3.6)
+
+    # At $50,000 equity -> capped by hard $10,000 ceiling
+    assert rm.effective_max_position_notional(50_000.0) == pytest.approx(10_000.0)
+
+
+async def test_bybit_adapter_attaches_server_side_stop_loss_and_take_profit() -> None:
+    from brokers.bybit_adapter import BybitAdapter
+
+    class _SLTPMockHTTP:
+        def __init__(self) -> None:
+            self.placed: list[dict[str, Any]] = []
+
+        def get_instruments_info(self, category: str, symbol: str) -> dict[str, Any]:
+            return {
+                "retCode": 0,
+                "result": {"list": [{"priceFilter": {"tickSize": "0.01"}, "lotSizeFilter": {"qtyStep": "0.1", "minOrderQty": "0.1"}}]},
+            }
+
+        def place_order(self, **kwargs: Any) -> dict[str, Any]:
+            self.placed.append(kwargs)
+            return {"retCode": 0, "result": {"orderId": "SLTP-1"}}
+
+    http = _SLTPMockHTTP()
+    adapter = BybitAdapter(Settings(_env_file=None), http_client=http)
+    sol = Instrument(symbol="SOLUSDT", exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.01, qty_step=0.1)
+
+    entry = OrderRequest(instrument=sol, side=Side.BUY, quantity=0.3, stop_loss=48.123, take_profit=54.987)
+    await adapter.place_order(entry)
+    assert http.placed[0]["stopLoss"] == "48.12"
+    assert http.placed[0]["takeProfit"] == "54.99"
+    assert http.placed[0]["tpslMode"] == "Full"
+    assert http.placed[0]["slOrderType"] == "Market"
+
+    # Reduce-only exit must NOT attach stopLoss/takeProfit
+    exit_ord = OrderRequest(instrument=sol, side=Side.SELL, quantity=0.3, reduce_only=True, stop_loss=48.12)
+    await adapter.place_order(exit_ord)
+    assert "stopLoss" not in http.placed[1]
+    assert http.placed[1]["reduceOnly"] is True
+
+
+async def test_state_db_kv_persistence_roundtrip(tmp_path: Path) -> None:
+    db = StateDB(tmp_path / "kv.db")
+    await db.initialize()
+    assert await db.load_state("trailing_stops", default={}) == {}
+    await db.save_state("trailing_stops", {"SOLUSDT": 51.25, "XRPUSDT": 0.71})
+    assert await db.load_state("trailing_stops") == {"SOLUSDT": 51.25, "XRPUSDT": 0.71}
