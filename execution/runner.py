@@ -760,9 +760,10 @@ class LiveRunner:
         if self._broker_equities:
             self._risk.update_equity(sum(self._broker_equities.values()))
 
-        if hasattr(self._db, "set_state"):
+        save_fn = getattr(self._db, "save_state", None) or getattr(self._db, "set_state", None)
+        if save_fn is not None:
             try:
-                await self._db.set_state(
+                await save_fn(
                     "risk_throttle",
                     f"{'THROTTLED' if self._risk.throttle_active else 'FULL'}|"
                     f"{self._risk.current_risk_scale:.2f}|"
@@ -790,19 +791,17 @@ class LiveRunner:
                         lls.append(micro.lead_lag_dislocation_bps)
                         per_sym_obi[e.instrument.symbol] = round(micro.obi, 3)
 
-                await self._db.set_state(
+                await save_fn(
                     "l2_telemetry",
-                    json.dumps(
-                        {
-                            "live": live_l2,
-                            "total": len(self._entries),
-                            "stale": stale_l2,
-                            "avg_obi": round(sum(obis) / len(obis), 3) if obis else 0.0,
-                            "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
-                            "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
-                            "per_sym_obi": per_sym_obi,
-                        }
-                    ),
+                    {
+                        "live": live_l2,
+                        "total": len(self._entries),
+                        "stale": stale_l2,
+                        "avg_obi": round(sum(obis) / len(obis), 3) if obis else 0.0,
+                        "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
+                        "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
+                        "per_sym_obi": per_sym_obi,
+                    },
                 )
 
                 # Persist execution latency, maker fill ratio, amends, pulls & markouts
@@ -815,7 +814,7 @@ class LiveRunner:
                 else:
                     m_sum["amends"] = 0
                     m_sum["pulls"] = 0
-                await self._db.set_state("exec_metrics", json.dumps(m_sum))
+                await save_fn("exec_metrics", m_sum)
 
                 # Classify live market regime from first active watchlist symbol
                 if self._entries:
@@ -826,12 +825,12 @@ class LiveRunner:
                         micro = sm.get_microstructure(first_e.instrument.symbol)
                         spread = micro.spread_bps if micro is not None else 2.0
                         reg = self._regime_allocator.classify(bars_df=df, current_spread_bps=spread)
-                        await self._db.set_state("market_regime", reg.regime.value)
+                        await save_fn("market_regime", reg.regime.value)
 
                 if self._recent_events:
-                    await self._db.set_state("recent_events", json.dumps(list(self._recent_events)))
-            except Exception:
-                pass
+                    await save_fn("recent_events", list(self._recent_events))
+            except Exception as exc:
+                logger.debug("Failed to persist bot_state telemetry: %s", exc)
 
         if (
             self._heartbeat_ping_url

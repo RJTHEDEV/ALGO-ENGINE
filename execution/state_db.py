@@ -315,6 +315,10 @@ class StateDB:
             )
             await db.commit()
 
+    async def set_state(self, key: str, value: Any, *, timestamp: datetime | None = None) -> None:
+        """Alias for ``save_state``."""
+        await self.save_state(key, value, timestamp=timestamp)
+
     async def load_state(self, key: str, default: Any = None) -> Any:
         """Load persisted JSON state by key, returning ``default`` if absent."""
         rows = await self._fetch_rows("SELECT value_json FROM bot_state WHERE key = ?", (key,))

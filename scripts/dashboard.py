@@ -156,28 +156,29 @@ async def _fetch_dashboard_data(
             await bybit.disconnect()
 
     # Read live institutional telemetry persisted by LiveRunner in bot_state
-    bot_kv: dict[str, str] = {}
+    bot_kv: dict[str, Any] = {}
     if db_path.exists():
         try:
             async with aiosqlite.connect(db_path) as conn:
                 cur = await conn.execute(
-                    "SELECT key, value FROM bot_state WHERE key IN "
+                    "SELECT key, value_json FROM bot_state WHERE key IN "
                     "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', 'recent_events')"
                 )
-                for k, v in await cur.fetchall():
-                    if k and v is not None:
-                        bot_kv[str(k)] = str(v)
+                for k, raw_val in await cur.fetchall():
+                    if k and raw_val is not None:
+                        try:
+                            val = json.loads(raw_val)
+                        except Exception:
+                            val = raw_val
+                        # Unwrap if value was JSON-encoded string passed to set_state()
+                        if isinstance(val, str) and val.startswith(("{", "[")):
+                            try:
+                                val = json.loads(val)
+                            except Exception:
+                                pass
+                        bot_kv[str(k)] = val
         except Exception:
             pass
-
-    def _parse_json(key: str, default: Any) -> Any:
-        raw = bot_kv.get(key)
-        if not raw:
-            return default
-        try:
-            return json.loads(raw)
-        except Exception:
-            return default
 
     return {
         "report": report,
@@ -190,11 +191,11 @@ async def _fetch_dashboard_data(
         "btc_macro": btc_macro,
         "watchlist_count": watchlist_count,
         "live_pos_error": live_pos_error,
-        "risk_throttle": bot_kv.get("risk_throttle", "FULL|1.00|0.0000"),
-        "l2_telemetry": _parse_json("l2_telemetry", {}),
-        "exec_metrics": _parse_json("exec_metrics", {}),
-        "market_regime": bot_kv.get("market_regime", ""),
-        "recent_events": _parse_json("recent_events", []),
+        "risk_throttle": str(bot_kv.get("risk_throttle") or "FULL|1.00|0.0000"),
+        "l2_telemetry": bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {},
+        "exec_metrics": bot_kv.get("exec_metrics") if isinstance(bot_kv.get("exec_metrics"), dict) else {},
+        "market_regime": str(bot_kv.get("market_regime") or ""),
+        "recent_events": bot_kv.get("recent_events") if isinstance(bot_kv.get("recent_events"), list) else [],
     }
 
 
