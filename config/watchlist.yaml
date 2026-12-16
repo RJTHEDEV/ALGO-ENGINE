@@ -1,8 +1,63 @@
 # Watchlist orchestrated by execution/runner.py
-# Active: Top 16 profitable, liquid, low-minimum Bybit linear perpetuals on 1h bars
-# Screened on real 60-day 1h/4h Bybit data with MTFTrendBreakout (all 16 profitable, PF 1.11-1.89).
+# Active: Top 25 profitable, liquid, low-minimum Bybit linear perpetuals on 1h bars
+# Screened on real 60-day 1h/4h Bybit data with SupertrendADX (Maker 2bps): all 25 profitable (+5.7% to +39.9%, PF 1.33-10.0).
 
 instruments:
+  - broker: bybit
+    symbol: UNIUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: WLDUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: APTUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.01
+    min_qty: 0.01
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: LDOUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: FLOWUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
   - broker: bybit
     symbol: FILUSDT
     exchange: BYBIT
@@ -26,62 +81,7 @@ instruments:
     timeframe: 1h
 
   - broker: bybit
-    symbol: ICPUSDT
-    exchange: BYBIT
-    currency: USDT
-    asset_class: CRYPTO_PERP
-    tick_size: 0.001
-    qty_step: 0.1
-    min_qty: 0.1
-    contract_multiplier: 1.0
-    timeframe: 1h
-
-  - broker: bybit
-    symbol: KASUSDT
-    exchange: BYBIT
-    currency: USDT
-    asset_class: CRYPTO_PERP
-    tick_size: 0.00001
-    qty_step: 10.0
-    min_qty: 10.0
-    contract_multiplier: 1.0
-    timeframe: 1h
-
-  - broker: bybit
-    symbol: STXUSDT
-    exchange: BYBIT
-    currency: USDT
-    asset_class: CRYPTO_PERP
-    tick_size: 0.0001
-    qty_step: 0.1
-    min_qty: 0.1
-    contract_multiplier: 1.0
-    timeframe: 1h
-
-  - broker: bybit
-    symbol: WIFUSDT
-    exchange: BYBIT
-    currency: USDT
-    asset_class: CRYPTO_PERP
-    tick_size: 0.0001
-    qty_step: 1.0
-    min_qty: 1.0
-    contract_multiplier: 1.0
-    timeframe: 1h
-
-  - broker: bybit
-    symbol: APTUSDT
-    exchange: BYBIT
-    currency: USDT
-    asset_class: CRYPTO_PERP
-    tick_size: 0.0001
-    qty_step: 0.01
-    min_qty: 0.01
-    contract_multiplier: 1.0
-    timeframe: 1h
-
-  - broker: bybit
-    symbol: ETCUSDT
+    symbol: LINKUSDT
     exchange: BYBIT
     currency: USDT
     asset_class: CRYPTO_PERP
@@ -96,18 +96,29 @@ instruments:
     exchange: BYBIT
     currency: USDT
     asset_class: CRYPTO_PERP
-    tick_size: 0.00001
+    tick_size: 1e-05
     qty_step: 1.0
     min_qty: 1.0
     contract_multiplier: 1.0
     timeframe: 1h
 
   - broker: bybit
-    symbol: ALGOUSDT
+    symbol: SOLUSDT
     exchange: BYBIT
     currency: USDT
     asset_class: CRYPTO_PERP
-    tick_size: 0.00001
+    tick_size: 0.01
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: TIAUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
     qty_step: 0.1
     min_qty: 0.1
     contract_multiplier: 1.0
@@ -125,7 +136,62 @@ instruments:
     timeframe: 1h
 
   - broker: bybit
-    symbol: UNIUSDT
+    symbol: TRXUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ETCUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: PENDLEUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: SANDUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: CRVUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ATOMUSDT
     exchange: BYBIT
     currency: USDT
     asset_class: CRYPTO_PERP
@@ -140,9 +206,53 @@ instruments:
     exchange: BYBIT
     currency: USDT
     asset_class: CRYPTO_PERP
-    tick_size: 0.00001
+    tick_size: 1e-05
     qty_step: 1.0
     min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: MANAUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ALGOUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: GALAUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-06
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: STRKUSDT
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 0.1
+    min_qty: 0.1
     contract_multiplier: 1.0
     timeframe: 1h
 
@@ -158,24 +268,13 @@ instruments:
     timeframe: 1h
 
   - broker: bybit
-    symbol: TRXUSDT
+    symbol: KASUSDT
     exchange: BYBIT
     currency: USDT
     asset_class: CRYPTO_PERP
-    tick_size: 0.0001
-    qty_step: 1.0
-    min_qty: 1.0
-    contract_multiplier: 1.0
-    timeframe: 1h
-
-  - broker: bybit
-    symbol: SOLUSDT
-    exchange: BYBIT
-    currency: USDT
-    asset_class: CRYPTO_PERP
-    tick_size: 0.01
-    qty_step: 0.1
-    min_qty: 0.1
+    tick_size: 1e-05
+    qty_step: 10.0
+    min_qty: 10.0
     contract_multiplier: 1.0
     timeframe: 1h
 
