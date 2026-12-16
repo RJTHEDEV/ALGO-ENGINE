@@ -35,6 +35,7 @@ from strategy.crypto_algos import (
     TrendPullbackConfig,
     TrendPullbackStrategy,
 )
+from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
@@ -58,6 +59,17 @@ def _build_strategy(name: str, timeframe: str, settings: Settings) -> BaseStrate
             StarterDonchianATRConfig(
                 timeframe=timeframe,
                 target_risk_pct=settings.risk_max_risk_per_trade_pct,
+            )
+        )
+    if name == "chandelier":
+        return ChandelierTrendStrategy(
+            ChandelierTrendConfig(
+                entry_timeframe=timeframe,
+                trend_timeframe=trend_tf,
+                ema_period=20,
+                atr_period=22,
+                entry_atr_mult=1.5,
+                chandelier_mult=3.0,
             )
         )
     if name == "supertrend":
@@ -121,9 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy",
-        choices=["supertrend", "ensemble", "microflow", "mtf", "pullback", "starter"],
+        choices=["chandelier", "supertrend", "ensemble", "microflow", "mtf", "pullback", "starter"],
         default="supertrend",
-        help="Strategy: 'supertrend' (default), 'ensemble', 'microflow', 'mtf', 'pullback', or 'starter'.",
+        help="Strategy: 'chandelier', 'supertrend' (default), 'ensemble', 'microflow', 'mtf', 'pullback', or 'starter'.",
     )
     parser.add_argument(
         "--maker",

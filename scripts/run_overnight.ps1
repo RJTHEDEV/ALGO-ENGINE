@@ -8,7 +8,7 @@
 param(
     [ValidateSet("live", "paper")]
     [string]$Mode = "live",
-    [ValidateSet("supertrend", "ensemble", "microflow", "mtf", "pullback", "starter")]
+    [ValidateSet("chandelier", "supertrend", "ensemble", "microflow", "mtf", "pullback", "starter")]
     [string]$Strategy = "supertrend",
     [switch]$NoMaker
 )
