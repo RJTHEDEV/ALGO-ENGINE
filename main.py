@@ -273,6 +273,12 @@ async def run_live_or_paper_mode(
         else None
     )
 
+    # Auto-enable L2 orderbook + trade tape + lead-lag guard when running --maker or --strategy microflow
+    if use_maker or strategy_name == "microflow":
+        settings = settings.model_copy(
+            update={"enable_l2_streams": True, "enable_lead_lag_guard": True}
+        )
+
     runner = LiveRunner(
         settings=settings,
         brokers=brokers,

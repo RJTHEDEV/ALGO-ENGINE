@@ -131,6 +131,16 @@ class BybitAdapter(BaseBroker):
             )
         return self._http
 
+    def _ensure_ws(self, channel_type: str) -> Any:
+        if channel_type not in self._ws_clients:
+            from pybit.unified_trading import WebSocket
+
+            self._ws_clients[channel_type] = WebSocket(
+                testnet=self._settings.bybit_testnet,
+                channel_type=channel_type,
+            )
+        return self._ws_clients[channel_type]
+
     async def get_instrument_filter(self, instrument: Instrument) -> BybitInstrumentFilter:
         """Fetch and cache Bybit ``tickSize``, ``qtyStep``, and ``minOrderQty`` filters."""
         self.validate_instrument(instrument)
@@ -419,7 +429,7 @@ class BybitAdapter(BaseBroker):
         self.validate_instrument(instrument)
         if instrument.asset_class != AssetClass.CRYPTO_PERP:
             return False
-        flt = await self.get_instrument_filters(instrument)
+        flt = await self.get_instrument_filter(instrument)
         rounded_sl = flt.round_price(stop_loss)
         if rounded_sl <= 0:
             return False
@@ -446,7 +456,7 @@ class BybitAdapter(BaseBroker):
     ) -> OrderResult:
         """Amend price and/or quantity of an open Bybit order in-place via v5 ``amend_order``."""
         self.validate_instrument(instrument)
-        flt = await self.get_instrument_filters(instrument)
+        flt = await self.get_instrument_filter(instrument)
         http = self._ensure_http()
         params: dict[str, Any] = {
             "category": self._category_for(instrument.asset_class),

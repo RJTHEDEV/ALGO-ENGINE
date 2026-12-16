@@ -353,6 +353,7 @@ class LiveStreamManager:
         # Phase 1: L2 order-book & microstructure state per symbol
         self._orderbooks: dict[str, LocalOrderBook] = {}
         self._trackers: dict[str, MicrostructureTracker] = {}
+        self._trade_subscribed: set[str] = set()
         self._book_listeners: dict[str, list[OrderBookListener]] = defaultdict(list)
         self._trade_listeners: dict[str, list[TradeTickListener]] = defaultdict(list)
         self._resync_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -440,11 +441,12 @@ class LiveStreamManager:
     ) -> None:
         """Subscribe to public trade tape ticks and update rolling CVD / VPIN state."""
         sym = instrument.symbol
-        first = len(self._trade_listeners[sym]) == 0 and sym not in self._trackers
+        first = sym not in self._trade_subscribed
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
         if listener is not None:
             self._trade_listeners[sym].append(listener)
         if first and hasattr(self._broker, "subscribe_trades"):
+            self._trade_subscribed.add(sym)
             await self._broker.subscribe_trades(instrument, self._handle_trade_tick)
 
     async def _handle_orderbook_frame(self, instrument: Instrument, frame: dict[str, Any]) -> None:
