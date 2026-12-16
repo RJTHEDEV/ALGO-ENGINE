@@ -421,13 +421,15 @@ class LiveStreamManager:
         depth: int = 50,
     ) -> None:
         """Subscribe to L2 order book updates with automatic sequence-gap REST resync."""
+        if not hasattr(self._broker, "subscribe_orderbook"):
+            return
         sym = instrument.symbol
         first = sym not in self._orderbooks
         self._orderbooks.setdefault(sym, LocalOrderBook(sym, depth=depth))
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
         if listener is not None:
             self._book_listeners[sym].append(listener)
-        if first and hasattr(self._broker, "subscribe_orderbook"):
+        if first:
             await self._broker.subscribe_orderbook(
                 instrument,
                 lambda msg: self._handle_orderbook_frame(instrument, msg),

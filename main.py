@@ -128,7 +128,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--maker",
         action="store_true",
-        help="Use passive PostOnly limit orders at best bid/ask to capture maker fees (2 bps vs 5.5 bps taker).",
+        default=True,
+        help="Use Dynamic BBO-pegged PostOnly maker orders (enabled by default; captures 2 bps maker fees).",
+    )
+    parser.add_argument(
+        "--taker",
+        action="store_true",
+        help="Disable maker pegging and submit direct market/taker orders instead.",
     )
     parser.add_argument(
         "--watchlist",
@@ -339,12 +345,14 @@ def main(
                 "Refusing to start --mode paper while LIVE_TRADING=true is enabled in .env."
             )
             return 1
-        return asyncio.run(run_live_or_paper_mode(cfg, entries, strategy_name=args.strategy, use_maker=args.maker))
+        use_maker = bool(args.maker and not args.taker)
+        return asyncio.run(run_live_or_paper_mode(cfg, entries, strategy_name=args.strategy, use_maker=use_maker))
 
     if args.mode == "live":
         if not confirm_live_mode(cfg, input_fn=input_fn):
             return 1
-        return asyncio.run(run_live_or_paper_mode(cfg, entries, strategy_name=args.strategy, use_maker=args.maker))
+        use_maker = bool(args.maker and not args.taker)
+        return asyncio.run(run_live_or_paper_mode(cfg, entries, strategy_name=args.strategy, use_maker=use_maker))
 
     return 1
 

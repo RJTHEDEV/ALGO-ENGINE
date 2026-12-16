@@ -278,7 +278,11 @@ class LiveRunner:
                 except Exception as exc:
                     logger.warning("L2/trade stream subscription failed for %s: %s", entry.instrument.symbol, exc)
 
-        if self._settings.enable_lead_lag_guard and "bybit" in self._streams:
+        if (
+            self._settings.enable_lead_lag_guard
+            and "bybit" in self._streams
+            and hasattr(self._brokers["bybit"], "subscribe_orderbook")
+        ):
             bybit_syms = [e.instrument.symbol for e in self._entries if e.broker == "bybit"]
             if bybit_syms:
                 bybit_stream = self._streams["bybit"]

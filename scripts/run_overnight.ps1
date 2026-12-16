@@ -8,7 +8,7 @@
 param(
     [ValidateSet("live", "paper")]
     [string]$Mode = "live",
-    [ValidateSet("supertrend", "mtf", "pullback", "starter")]
+    [ValidateSet("supertrend", "ensemble", "microflow", "mtf", "pullback", "starter")]
     [string]$Strategy = "supertrend",
     [switch]$NoMaker
 )
@@ -38,8 +38,8 @@ Write-Host "================================================================" -F
 
 try {
     $argsList = @("main.py", "--mode", $Mode, "--strategy", $Strategy)
-    if (-not $NoMaker) {
-        $argsList += "--maker"
+    if ($NoMaker) {
+        $argsList += "--taker"
     }
     & ".\.venv\Scripts\python.exe" @argsList
 }

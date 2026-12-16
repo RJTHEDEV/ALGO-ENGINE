@@ -46,18 +46,18 @@ class Settings(BaseSettings):
     bybit_api_key: SecretStr = Field(default=SecretStr(""))
     bybit_api_secret: SecretStr = Field(default=SecretStr(""))
 
-    # --- Risk management ---
-    risk_max_risk_per_trade_pct: float = Field(default=0.01, gt=0.0, le=0.25)
+    # --- Risk management (quantitatively tuned optimal defaults) ---
+    risk_max_risk_per_trade_pct: float = Field(default=0.045, gt=0.0, le=0.25)
     risk_max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
     risk_max_position_equity_pct: float | None = Field(
-        default=None,
+        default=0.90,
         gt=0.0,
         le=5.0,
-        description="Optional percentage of live equity per position slot for auto-compounding.",
+        description="Percentage of live equity per position slot for auto-compounding.",
     )
-    risk_max_portfolio_leverage: float = Field(default=6.0, gt=0.0)
-    risk_max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
-    risk_max_open_positions: int = Field(default=5, ge=1)
+    risk_max_portfolio_leverage: float = Field(default=3.0, gt=0.0)
+    risk_max_daily_drawdown_pct: float = Field(default=0.10, gt=0.0, le=0.50)
+    risk_max_open_positions: int = Field(default=3, ge=1)
     risk_duplicate_order_window_seconds: int = Field(default=30, ge=0)
     risk_soft_drawdown_throttle_pct: float = Field(
         default=0.08,
@@ -74,12 +74,12 @@ class Settings(BaseSettings):
     )
     risk_correlation_scale: float = Field(default=0.5, gt=0.0, le=1.0)
     risk_max_same_direction_positions: int | None = Field(
-        default=None,
+        default=2,
         ge=1,
-        description="Optional cap on concurrent positions in the same direction (LONG or SHORT).",
+        description="Cap on concurrent positions in the same direction (LONG or SHORT) to prevent beta concentration.",
     )
     risk_max_spread_bps: float = Field(
-        default=35.0,
+        default=25.0,
         gt=0.0,
         description="Reject new entries when live bid-ask spread exceeds this basis-point limit.",
     )
@@ -107,11 +107,11 @@ class Settings(BaseSettings):
 
     # --- Microstructure, Dynamic Maker & Lead-Lag ---
     enable_l2_streams: bool = Field(
-        default=False,
+        default=True,
         description="Subscribe to L2 orderbook.50 and publicTrade streams for live microstructure tracking.",
     )
     enable_lead_lag_guard: bool = Field(
-        default=False,
+        default=True,
         description="Watch external reference venue (Binance BBO) for cross-venue lead-lag quote pulling.",
     )
     maker_max_chase_bps: float = Field(default=12.0, ge=0.0)
