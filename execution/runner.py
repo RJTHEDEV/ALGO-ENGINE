@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import signal
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -40,6 +42,7 @@ from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.manager import RiskDecision, RiskManager
 from strategy.base import BaseStrategy
+from strategy.regime_allocator import RegimeAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +177,8 @@ class LiveRunner:
         )
         self._heartbeat_ping_url = settings.heartbeat_ping_url.get_secret_value().strip()
         self._metrics = ExecutionMetricsTracker()
+        self._regime_allocator = RegimeAllocator()
+        self._recent_events: deque[dict[str, str]] = deque(maxlen=8)
         self._lead_lag_watcher: CrossVenueLeadLagWatcher | None = None
 
         self._entries: list[WatchlistEntry] = []
@@ -467,6 +472,14 @@ class LiveRunner:
                             "TRAILING_SL",
                             f"{broker.name.upper()} {symbol} SL tightened: {prev_sl} -> {new_sl} ({sl_reason})",
                         )
+                        self._recent_events.appendleft(
+                            {
+                                "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                                "type": "TRAILING_SL",
+                                "symbol": symbol,
+                                "detail": f"{prev_sl} -> {new_sl} ({sl_reason})",
+                            }
+                        )
                 except Exception as exc:
                     logger.warning("Failed to update trailing SL for %s: %s", symbol, exc)
 
@@ -700,6 +713,15 @@ class LiveRunner:
                     "STATE_DRIFT",
                     f"Broker '{name}' reconciliation drift detected: {broker_discrepancies}",
                 )
+                for disc in broker_discrepancies[:4]:
+                    self._recent_events.appendleft(
+                        {
+                            "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                            "type": "STATE_DRIFT",
+                            "symbol": str(disc.get("symbol", "")),
+                            "detail": f"local={disc.get('local_qty')} vs broker={disc.get('broker_qty')}",
+                        }
+                    )
 
         self._positions = new_positions
         return all_discrepancies
@@ -746,6 +768,68 @@ class LiveRunner:
                     f"{self._risk.current_risk_scale:.2f}|"
                     f"{self._risk.current_peak_drawdown:.4f}",
                 )
+                # Persist L2 microstructure, lead-lag & feed health snapshot
+                live_l2 = 0
+                stale_l2 = 0
+                obis: list[float] = []
+                toxs: list[float] = []
+                lls: list[float] = []
+                per_sym_obi: dict[str, float] = {}
+                for e in self._entries:
+                    sm = self._streams.get(e.broker)
+                    if sm is None:
+                        continue
+                    micro = sm.get_microstructure(e.instrument.symbol)
+                    if micro is not None:
+                        if micro.is_feed_stale:
+                            stale_l2 += 1
+                        else:
+                            live_l2 += 1
+                        obis.append(micro.obi)
+                        toxs.append(micro.toxicity_score)
+                        lls.append(micro.lead_lag_dislocation_bps)
+                        per_sym_obi[e.instrument.symbol] = round(micro.obi, 3)
+
+                await self._db.set_state(
+                    "l2_telemetry",
+                    json.dumps(
+                        {
+                            "live": live_l2,
+                            "total": len(self._entries),
+                            "stale": stale_l2,
+                            "avg_obi": round(sum(obis) / len(obis), 3) if obis else 0.0,
+                            "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
+                            "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
+                            "per_sym_obi": per_sym_obi,
+                        }
+                    ),
+                )
+
+                # Persist execution latency, maker fill ratio, amends, pulls & markouts
+                m_sum = dict(self._metrics.summary())
+                if self._maker_executor is not None:
+                    m_sum["amends"] = getattr(self._maker_executor, "_total_amends", 0)
+                    m_sum["pulls"] = getattr(self._maker_executor, "_total_toxicity_pulls", 0)
+                    if getattr(self._maker_executor, "_total_maker_attempts", 0) > 0:
+                        m_sum["maker_fill_ratio"] = round(self._maker_executor.maker_fill_ratio, 4)
+                else:
+                    m_sum["amends"] = 0
+                    m_sum["pulls"] = 0
+                await self._db.set_state("exec_metrics", json.dumps(m_sum))
+
+                # Classify live market regime from first active watchlist symbol
+                if self._entries:
+                    first_e = self._entries[0]
+                    sm = self._streams.get(first_e.broker)
+                    if sm is not None:
+                        df = sm.get_dataframe(first_e.instrument, first_e.timeframe)
+                        micro = sm.get_microstructure(first_e.instrument.symbol)
+                        spread = micro.spread_bps if micro is not None else 2.0
+                        reg = self._regime_allocator.classify(bars_df=df, current_spread_bps=spread)
+                        await self._db.set_state("market_regime", reg.regime.value)
+
+                if self._recent_events:
+                    await self._db.set_state("recent_events", json.dumps(list(self._recent_events)))
             except Exception:
                 pass
 

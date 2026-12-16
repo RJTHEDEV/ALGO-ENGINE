@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -154,17 +155,29 @@ async def _fetch_dashboard_data(
         finally:
             await bybit.disconnect()
 
-    # Read live risk throttle state persisted by LiveRunner (if available)
-    risk_throttle = "FULL|1.00|0.0000"
+    # Read live institutional telemetry persisted by LiveRunner in bot_state
+    bot_kv: dict[str, str] = {}
     if db_path.exists():
         try:
             async with aiosqlite.connect(db_path) as conn:
-                cur = await conn.execute("SELECT value FROM bot_state WHERE key = 'risk_throttle'")
-                row = await cur.fetchone()
-                if row and row[0]:
-                    risk_throttle = str(row[0])
+                cur = await conn.execute(
+                    "SELECT key, value FROM bot_state WHERE key IN "
+                    "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', 'recent_events')"
+                )
+                for k, v in await cur.fetchall():
+                    if k and v is not None:
+                        bot_kv[str(k)] = str(v)
         except Exception:
             pass
+
+    def _parse_json(key: str, default: Any) -> Any:
+        raw = bot_kv.get(key)
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except Exception:
+            return default
 
     return {
         "report": report,
@@ -177,7 +190,11 @@ async def _fetch_dashboard_data(
         "btc_macro": btc_macro,
         "watchlist_count": watchlist_count,
         "live_pos_error": live_pos_error,
-        "risk_throttle": risk_throttle,
+        "risk_throttle": bot_kv.get("risk_throttle", "FULL|1.00|0.0000"),
+        "l2_telemetry": _parse_json("l2_telemetry", {}),
+        "exec_metrics": _parse_json("exec_metrics", {}),
+        "market_regime": bot_kv.get("market_regime", ""),
+        "recent_events": _parse_json("recent_events", []),
     }
 
 
@@ -229,27 +246,63 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
     header.append(f"({report.equity_change_pct:+.2f}% / 24h)  ", style=eq_color)
     header.append("Open UPL: ", style="dim")
     header.append(f"${total_upl:+.2f}  ", style=f"bold {upl_color}")
-    header.append(f"| Open Pos: {open_count}/{settings.risk_max_open_positions}  ", style="white")
+    long_cnt = sum(1 for p in positions if p.quantity > 0)
+    short_cnt = sum(1 for p in positions if p.quantity < 0)
+    dir_cap = settings.risk_max_same_direction_positions
+    dir_cap_str = f"/{dir_cap}" if dir_cap else ""
+    header.append(f"| Pos: {open_count}/{settings.risk_max_open_positions} ", style="white")
+    header.append(f"({long_cnt}L/{short_cnt}S{dir_cap_str})  ", style="dim")
     header.append(f"| Lev: {used_lev:.2f}x/{settings.risk_max_portfolio_leverage:.1f}x  ", style="white")
     header.append(_sparkline(equity_series), style="cyan")
     header.append("\n")
 
-    header.append("Daily Kill Switch: ", style="dim")
+    header.append("Kill Switch: ", style="dim")
     header.append_text(_kill_switch_bar(drawdown_pct, settings.risk_max_daily_drawdown_pct))
     rt_parts = str(data.get("risk_throttle", "FULL|1.00|0.0000")).split("|")
     rt_state = rt_parts[0] if rt_parts else "FULL"
     rt_scale = float(rt_parts[1]) if len(rt_parts) > 1 else 1.0
-    header.append("  | Risk: ", style="dim")
+    header.append(" | Risk: ", style="dim")
     header.append(
-        f"{rt_state} ({rt_scale * 100:.0f}%)",
+        f"{rt_state}({rt_scale * 100:.0f}%)",
         style="bold yellow" if rt_state == "THROTTLED" else "green",
     )
+    regime_raw = str(data.get("market_regime") or "")
+    if regime_raw:
+        reg_short = regime_raw.replace("TRENDING_HIGH_VOL", "TREND").replace("MEAN_REVERTING_CHOP", "CHOP").replace("LIQUIDITY_CASCADE", "CASCADE")
+        reg_style = "bold red" if reg_short == "CASCADE" else ("bold green" if reg_short == "TREND" else "yellow")
+        header.append(" | Regime: ", style="dim")
+        header.append(reg_short, style=reg_style)
     if btc:
         btc_color = "green" if btc["change_24h_pct"] >= 0 else "red"
-        header.append("  | BTC: ", style="dim")
-        header.append(f"${btc['price']:,.0f} ({btc['change_24h_pct']:+.2f}%) ", style=btc_color)
-        header.append(f"Fund8h: {btc['funding_8h_pct']:+.4f}%", style="dim")
+        header.append(" | BTC: ", style="dim")
+        header.append(f"${btc['price']:,.0f}({btc['change_24h_pct']:+.1f}%) ", style=btc_color)
+        header.append(f"F8h:{btc['funding_8h_pct']:+.4f}%", style="dim")
     header.append("\n")
+
+    # L2 Microstructure, Lead-Lag & Dynamic Maker Execution Telemetry Strip
+    l2 = data.get("l2_telemetry") or {}
+    ex = data.get("exec_metrics") or {}
+    l2_live = int(l2.get("live", 0))
+    l2_total = int(l2.get("total", data["watchlist_count"]))
+    l2_stale = int(l2.get("stale", 0))
+    l2_badge_style = "bold red" if l2_stale > 0 else ("bold green" if l2_live > 0 else "dim")
+    l2_badge_txt = f"{l2_live}/{l2_total} LIVE" if l2_stale == 0 else f"{l2_live}/{l2_total} ({l2_stale} STALE!)"
+    header.append("L2 Feed: ", style="dim")
+    header.append(f"{l2_badge_txt} ", style=l2_badge_style)
+    header.append(
+        f"| OBI:{float(l2.get('avg_obi', 0.0)):+.2f} Tox:{float(l2.get('avg_tox', 0.0)):.2f} "
+        f"LL:{float(l2.get('max_ll_bps', 0.0)):+.1f}bps  |  ",
+        style="white" if l2_live > 0 else "dim",
+    )
+    lat_sig = (ex.get("tick_to_signal_ms") or {})
+    lat_ack = (ex.get("signal_to_ack_ms") or {})
+    m_ratio = float(ex.get("maker_fill_ratio", 0.0)) * 100.0
+    header.append(
+        f"Maker:{m_ratio:.0f}% Amends:{int(ex.get('amends', 0))} Pulls:{int(ex.get('pulls', 0))} "
+        f"| Lat p50:{float(lat_sig.get('p50', 0.0)):.1f}/{float(lat_ack.get('p50', 0.0)):.1f}ms "
+        f"| MkOut 1/5/30s:{float(ex.get('markout_1s_bps', 0.0)):+.1f}/{float(ex.get('markout_5s_bps', 0.0)):+.1f}/{float(ex.get('markout_30s_bps', 0.0)):+.1f}bps\n",
+        style="dim",
+    )
 
     # Closed-trade scorecard line
     if closed_rows:
@@ -276,26 +329,27 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
     )
     header_panel = Panel(header, border_style="cyan")
 
-    # 2. Live Open Positions Table (with SL % away & Liq Px)
+    # 2. Live Open Positions Table (compact zero-truncation layout with SL %, Liq & L2 OBI)
     pos_title = f"Live Open Positions ({len(positions)})"
     if data["live_pos_error"]:
         pos_title += f" [red](poll err: {data['live_pos_error']})[/red]"
 
-    pos_table = Table(title=pos_title, expand=True, box=None, pad_edge=False)
-    pos_table.add_column("Symbol", style="bold white", no_wrap=True)
+    pos_table = Table(title=pos_title, expand=True, box=None, pad_edge=False, padding=(0, 1))
+    pos_table.add_column("Sym", style="bold white", no_wrap=True)
     pos_table.add_column("Side", no_wrap=True)
     pos_table.add_column("Qty", justify="right", no_wrap=True)
     pos_table.add_column("Entry", justify="right", no_wrap=True)
     pos_table.add_column("Mark", justify="right", no_wrap=True)
-    pos_table.add_column("Stop Loss (Dist)", justify="right", no_wrap=True)
-    pos_table.add_column("Liq Px", justify="right", style="dim", no_wrap=True)
-    pos_table.add_column("Notional", justify="right", no_wrap=True)
-    pos_table.add_column("Unrealized PnL", justify="right", no_wrap=True)
+    pos_table.add_column("SL (Dist)", justify="right", no_wrap=True)
+    pos_table.add_column("Liq", justify="right", style="dim", no_wrap=True)
+    pos_table.add_column("UPL", justify="right", no_wrap=True)
+    pos_table.add_column("OBI", justify="right", no_wrap=True)
 
+    per_sym_obi: dict[str, float] = (data.get("l2_telemetry") or {}).get("per_sym_obi") or {}
     if positions:
         for p in sorted(positions, key=lambda x: x.unrealized_pnl, reverse=True):
             is_long = p.quantity > 0
-            side_txt = "[green]LONG[/green]" if is_long else "[red]SHORT[/red]"
+            side_txt = "[green]LNG[/green]" if is_long else "[red]SHT[/red]"
             notional = p.notional_value
             pnl_pct = (p.unrealized_pnl / notional * 100.0) if notional > 0 else 0.0
             p_color = "green" if p.unrealized_pnl >= 0 else "red"
@@ -307,20 +361,28 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
                     else (p.stop_loss - p.market_price) / p.market_price * 100.0
                 )
                 sl_color = "green" if dist_pct >= 2.0 else ("yellow" if dist_pct >= 1.0 else "red")
-                sl_str = f"[{sl_color}]{_fmt_price(p.stop_loss)} ({dist_pct:.1f}%)[/{sl_color}]"
+                sl_str = f"[{sl_color}]{_fmt_price(p.stop_loss)}({dist_pct:.1f}%)[/{sl_color}]"
             else:
-                sl_str = "[yellow]NONE[/yellow]"
+                sl_str = "[bold red]NONE![/bold red]"
+
+            sym_short = p.instrument.symbol.replace("USDT", "")
+            obi_val = per_sym_obi.get(p.instrument.symbol)
+            if obi_val is not None:
+                obi_col = "green" if obi_val > 0.15 else ("red" if obi_val < -0.15 else "dim")
+                obi_str = f"[{obi_col}]{obi_val:+.2f}[/{obi_col}]"
+            else:
+                obi_str = "[dim]-[/dim]"
 
             pos_table.add_row(
-                p.instrument.symbol,
+                sym_short,
                 side_txt,
                 f"{abs(p.quantity):.4g}",
                 _fmt_price(p.avg_entry_price),
                 _fmt_price(p.market_price),
                 sl_str,
                 _fmt_price(p.liq_price),
-                f"${notional:,.2f}",
-                f"[{p_color}]${p.unrealized_pnl:+.3f} ({pnl_pct:+.2f}%)[/{p_color}]",
+                f"[{p_color}]${p.unrealized_pnl:+.2f}({pnl_pct:+.1f}%)[/{p_color}]",
+                obi_str,
             )
     else:
         pos_table.add_row("[dim]No open positions[/dim]", "-", "-", "-", "-", "-", "-", "-", "-")
@@ -352,13 +414,22 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
         )
     ord_panel = Panel(ord_table, border_style="blue")
 
-    # 4. Recent Risk Gate Decisions
-    dec_table = Table(title="Recent Risk Gate Decisions", expand=True, box=None, pad_edge=False)
+    # 4. Recent Risk Gate Decisions & Trailing SL / Drift Events
+    dec_table = Table(title="Recent Risk Gate & SL/Drift Events", expand=True, box=None, pad_edge=False)
     dec_table.add_column("Time (UTC)", style="dim", no_wrap=True)
     dec_table.add_column("Symbol", style="bold", no_wrap=True)
-    dec_table.add_column("Decision", no_wrap=True)
-    dec_table.add_column("Reason", overflow="ellipsis")
+    dec_table.add_column("Event / Decision", no_wrap=True)
+    dec_table.add_column("Detail / Reason", overflow="ellipsis")
 
+    for ev in (data.get("recent_events") or [])[:4]:
+        ev_type = str(ev.get("type", "EVENT"))
+        ev_badge = "[cyan]TRAILING_SL[/cyan]" if ev_type == "TRAILING_SL" else "[bold yellow]STATE_DRIFT[/bold yellow]"
+        dec_table.add_row(
+            str(ev.get("ts", "")),
+            str(ev.get("symbol", "")),
+            ev_badge,
+            str(ev.get("detail", "")),
+        )
     for d in data["decisions"]:
         ts_short = str(d["timestamp"])[:16].replace("T", " ")
         badge = "[green]APPROVED[/green]" if d["approved"] == 1 else "[red]REJECTED[/red]"
