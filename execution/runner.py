@@ -177,6 +177,7 @@ class LiveRunner:
         self._running = False
         self._tasks: list[asyncio.Task[Any]] = []
         self._stop_event = asyncio.Event()
+        self._order_lock = asyncio.Lock()
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -368,45 +369,86 @@ class LiveRunner:
                 await self._risk.enforce_kill_switch(brk, now=bar.timestamp)
             await self._alerter.send("KILL_SWITCH", self._risk.kill_switch_reason)
 
-        order = self._risk.build_order_from_signal(
-            signal_obj,
-            equity=broker_equity,
-            mark_price=bar.close,
-            current_position=current_pos,
-        )
-        if order is None:
-            return None
+        # Serialize RiskManager gating + optimistic position reservation across concurrent
+        # top-of-the-hour bar closes so max_open_positions and leverage caps are never exceeded.
+        async with self._order_lock:
+            current_pos = self._positions.get(symbol)
+            order = self._risk.build_order_from_signal(
+                signal_obj,
+                equity=broker_equity,
+                mark_price=bar.close,
+                current_position=current_pos,
+            )
+            if order is None:
+                return None
 
-        # Mandatory RiskManager gate
-        decision = self._risk.evaluate(
-            order,
-            equity=total_equity,
-            open_positions=list(self._positions.values()),
-            mark_price=bar.close,
-            now=bar.timestamp,
-        )
-        if hasattr(self._db, "log_risk_decision"):
-            await self._db.log_risk_decision(
-                order=order,
-                decision=decision,
+            decision = self._risk.evaluate(
+                order,
                 equity=total_equity,
-                timestamp=bar.timestamp,
+                open_positions=list(self._positions.values()),
+                mark_price=bar.close,
+                now=bar.timestamp,
             )
+            if hasattr(self._db, "log_risk_decision"):
+                await self._db.log_risk_decision(
+                    order=order,
+                    decision=decision,
+                    equity=total_equity,
+                    timestamp=bar.timestamp,
+                )
 
-        if not decision.approved or decision.order is None:
-            logger.warning("Order rejected by RiskManager: %s", decision.reason)
-            await self._log_order(
-                broker_name=broker.name,
-                order=order,
-                status=OrderStatus.REJECTED,
-                risk_reason=decision.reason,
-            )
-            return None
+            if not decision.approved or decision.order is None:
+                logger.warning("Order rejected by RiskManager: %s", decision.reason)
+                await self._log_order(
+                    broker_name=broker.name,
+                    order=order,
+                    status=OrderStatus.REJECTED,
+                    risk_reason=decision.reason,
+                )
+                return None
+
+            # Optimistically reserve/clear slot immediately before releasing lock
+            prev_pos = self._positions.get(symbol)
+            if decision.order.reduce_only:
+                self._positions.pop(symbol, None)
+            else:
+                signed_qty = (
+                    decision.order.quantity
+                    if decision.order.side.value == "BUY"
+                    else -decision.order.quantity
+                )
+                self._positions[symbol] = Position(
+                    instrument=entry.instrument,
+                    quantity=signed_qty,
+                    avg_entry_price=bar.close,
+                    market_price=bar.close,
+                    updated_at=bar.timestamp,
+                )
 
         if self._maker_executor is not None:
             result = await self._maker_executor.execute(broker, decision.order)
         else:
             result = await broker.place_order(decision.order)
+
+        # Roll back optimistic reservation if order was rejected/cancelled with zero fill
+        if result.filled_qty <= 0 and result.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
+            async with self._order_lock:
+                if prev_pos is not None:
+                    self._positions[symbol] = prev_pos
+                else:
+                    self._positions.pop(symbol, None)
+        elif result.filled_qty > 0 and not decision.order.reduce_only:
+            async with self._order_lock:
+                signed_fill = (
+                    result.filled_qty if result.side.value == "BUY" else -result.filled_qty
+                )
+                self._positions[symbol] = Position(
+                    instrument=entry.instrument,
+                    quantity=signed_fill,
+                    avg_entry_price=result.avg_fill_price or bar.close,
+                    market_price=result.avg_fill_price or bar.close,
+                    updated_at=result.timestamp,
+                )
         await self._log_order(
             broker_name=broker.name,
             order=decision.order,

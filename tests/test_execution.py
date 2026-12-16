@@ -278,3 +278,50 @@ def test_cli_backtest_mode_runs_and_exports_csv(tmp_path: Path) -> None:
     )
     assert code == 0
     assert csv_out.exists()
+
+
+async def test_concurrent_top_of_hour_bars_never_exceed_max_open_positions(tmp_path: Path) -> None:
+    """Simultaneous bar closes must serialize through _order_lock and obey max_open_positions."""
+    import asyncio
+
+    settings = Settings(_env_file=None, execution_sqlite_path=tmp_path / "race.db")
+    broker = _MockExecBroker("bybit", frozenset({AssetClass.CRYPTO_PERP}), equity=100.0)
+    await broker.connect()
+
+    symbols = ["SOLUSDT", "XRPUSDT", "DOGEUSDT", "TIAUSDT", "UNIUSDT"]
+    insts = [
+        Instrument(symbol=sym, exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.01, qty_step=0.1)
+        for sym in symbols
+    ]
+    watchlist = [WatchlistEntry(broker="bybit", instrument=i, timeframe="1h") for i in insts]
+
+    risk = RiskManager(
+        RiskConfig(
+            max_open_positions=3,
+            max_position_notional_usd=50.0,
+            max_portfolio_leverage=5.0,
+            duplicate_order_window_seconds=0,
+        )
+    )
+    runner = LiveRunner(
+        settings=settings,
+        brokers={"bybit": broker},
+        watchlist=watchlist,
+        strategy=_EmitLongStrategy(),
+        risk_manager=risk,
+        state_db=StateDB(tmp_path / "race.db"),
+    )
+    await runner._db.initialize()
+
+    ts = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    tasks = []
+    for inst in insts:
+        bar = Bar(timestamp=ts, open=10.0, high=10.2, low=9.8, close=10.0, volume=100.0, instrument=inst, timeframe="1h")
+        df = standardize_ohlcv_df(pd.DataFrame([{"timestamp": ts, "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 100.0}]))
+        tasks.append(runner.handle_bar(bar, df))
+
+    results = await asyncio.gather(*tasks)
+    filled = [r for r in results if r is not None]
+    assert len(filled) == 3
+    assert len(broker.submitted_orders) == 3
+    assert len(runner.positions) == 3
