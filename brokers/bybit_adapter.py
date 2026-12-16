@@ -733,15 +733,20 @@ class BybitAdapter(BaseBroker):
         )
         return resp.get("retCode", -1) == 0
 
-    async def cancel_all_orders(self, instrument: Optional[Instrument] = None) -> int:
+    async def cancel_all_orders(
+        self,
+        instrument: Optional[Instrument] = None,
+        *,
+        include_stop_orders: bool = False,
+    ) -> int:
         http = self._ensure_http()
         if instrument is not None:
             self.validate_instrument(instrument)
-            resp = await asyncio.to_thread(
-                http.cancel_all_orders,
-                category=self._category_for(instrument.asset_class),
-                symbol=instrument.symbol,
-            )
+            cat = self._category_for(instrument.asset_class)
+            kwargs_single: dict[str, Any] = {"category": cat, "symbol": instrument.symbol}
+            if cat == "linear" and not include_stop_orders:
+                kwargs_single["orderFilter"] = "Order"
+            resp = await asyncio.to_thread(http.cancel_all_orders, **kwargs_single)
             return len(resp.get("result", {}).get("list", []))
 
         cancelled = 0
@@ -749,6 +754,9 @@ class BybitAdapter(BaseBroker):
             kwargs: dict[str, Any] = {"category": category}
             if category == "linear":
                 kwargs["settleCoin"] = "USDT"
+                if not include_stop_orders:
+                    # Preserve server-side protective stop-loss / take-profit orders across restarts!
+                    kwargs["orderFilter"] = "Order"
             resp = await asyncio.to_thread(http.cancel_all_orders, **kwargs)
             cancelled += len(resp.get("result", {}).get("list", []))
         return cancelled
