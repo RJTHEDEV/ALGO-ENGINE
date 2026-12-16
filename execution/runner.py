@@ -527,8 +527,10 @@ class LiveRunner:
                                 await self._streams[name].subscribe(entry.instrument, entry.timeframe, self.handle_bar)
                         await self.reconcile_once()
                         logger.info("Watchdog successfully restored broker '%s'.", name)
-                except Exception:
-                    logger.exception("Watchdog reconnect failed for broker '%s'", name)
+                except (ConnectionError, OSError, TimeoutError) as exc:
+                    logger.warning("Watchdog reconnect pending for '%s' (network unavailable: %s)", name, exc)
+                except Exception as exc:
+                    logger.warning("Watchdog reconnect failed for broker '%s': %s", name, exc)
 
     async def _daily_digest_loop(self) -> None:
         """Automatically emits a 24h telemetry digest at 00:00 UTC each day."""

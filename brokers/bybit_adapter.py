@@ -109,6 +109,7 @@ class BybitAdapter(BaseBroker):
                 testnet=self._settings.bybit_testnet,
                 api_key=self._settings.bybit_api_key.get_secret_value() or None,
                 api_secret=self._settings.bybit_api_secret.get_secret_value() or None,
+                recv_window=20000,
             )
         return self._http
 
