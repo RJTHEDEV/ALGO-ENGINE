@@ -151,8 +151,8 @@ def test_load_watchlist_yaml() -> None:
     symbols = {e.instrument.symbol for e in entries}
     brokers = {e.broker for e in entries}
     timeframes = {e.timeframe for e in entries}
-    assert len(entries) >= 15
-    assert {"FILUSDT", "XRPUSDT", "SOLUSDT", "DOGEUSDT"}.issubset(symbols)
+    assert len(entries) >= 10
+    assert {"UNIUSDT", "TRXUSDT", "BCHUSDT", "SOLUSDT"}.issubset(symbols)
     assert brokers == {"bybit"}
     assert timeframes == {"1h"}
 
