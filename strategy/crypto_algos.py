@@ -580,3 +580,91 @@ class RegimeSwitchingStrategy(BaseStrategy):
             return sig_range
 
         return None
+
+
+# ---------------------------------------------------------------------------
+# Strategy 5: Multi-Sleeve Ensemble (SupertrendADX Trend + BB/RSI Range)
+# ---------------------------------------------------------------------------
+
+
+class SupertrendEnsembleConfig(BaseModel):
+    strategy_id: str = "supertrend_ensemble"
+    entry_timeframe: str = "1h"
+    trend_timeframe: str = "4h"
+    st_multiplier: float = Field(default=2.5, gt=0.5)
+    trend_adx_min: float = Field(default=20.0, ge=0.0)
+    range_adx_max: float = Field(default=18.0, ge=0.0)
+
+
+class SupertrendEnsembleStrategy(BaseStrategy):
+    """Multi-sleeve institutional ensemble routing trending regimes to SupertrendADX
+    (4h ADX >= 20) and choppy range-bound regimes to BBMeanReversion (4h ADX <= 18).
+    """
+
+    def __init__(self, config: SupertrendEnsembleConfig | None = None) -> None:
+        self._config = config or SupertrendEnsembleConfig()
+        self._trend = SupertrendADXStrategy(
+            SupertrendADXConfig(
+                strategy_id=self._config.strategy_id,
+                entry_timeframe=self._config.entry_timeframe,
+                trend_timeframe=self._config.trend_timeframe,
+                st_multiplier=self._config.st_multiplier,
+                adx_threshold=self._config.trend_adx_min,
+            )
+        )
+        self._range = BBMeanReversionStrategy(
+            BBMeanReversionConfig(
+                strategy_id=self._config.strategy_id,
+                entry_timeframe=self._config.entry_timeframe,
+                trend_timeframe=self._config.trend_timeframe,
+                max_adx=self._config.range_adx_max,
+            )
+        )
+        self._active_sleeve: dict[str, str] = {}
+
+    @property
+    def strategy_id(self) -> str:
+        return self._config.strategy_id
+
+    @property
+    def timeframes(self) -> tuple[str, ...]:
+        return (self._config.entry_timeframe, self._config.trend_timeframe)
+
+    @property
+    def lookback_bars(self) -> int:
+        return max(self._trend.lookback_bars, self._range.lookback_bars)
+
+    def on_bars(
+        self,
+        instrument: Instrument,
+        bars_by_tf: dict[str, pd.DataFrame],
+        current_position: Position | None = None,
+    ) -> Signal | None:
+        pos_qty = current_position.quantity if current_position is not None else 0.0
+        symbol = instrument.symbol
+
+        if pos_qty != 0.0:
+            sleeve = self._active_sleeve.get(symbol, "trend")
+            sig = (
+                self._trend.on_bars(instrument, bars_by_tf, current_position)
+                if sleeve == "trend"
+                else self._range.on_bars(instrument, bars_by_tf, current_position)
+            )
+            if sig is not None and sig.action in {SignalAction.FLAT, SignalAction.EXIT}:
+                self._active_sleeve.pop(symbol, None)
+            return sig
+
+        self._active_sleeve.pop(symbol, None)
+        sig_trend = self._trend.on_bars(instrument, bars_by_tf, current_position)
+        if sig_trend is not None:
+            self._active_sleeve[symbol] = "trend"
+            sig_trend.metadata["sleeve"] = "supertrend_trend"
+            return sig_trend
+
+        sig_range = self._range.on_bars(instrument, bars_by_tf, current_position)
+        if sig_range is not None:
+            self._active_sleeve[symbol] = "range"
+            sig_range.metadata["sleeve"] = "bb_mean_reversion"
+            return sig_range
+
+        return None

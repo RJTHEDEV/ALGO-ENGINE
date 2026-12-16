@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any
 
+import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 
 from config.settings import Settings
@@ -42,6 +43,13 @@ class RiskConfig(BaseModel):
     max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
     max_open_positions: int = Field(default=5, ge=1)
     duplicate_order_window_seconds: int = Field(default=30, ge=0)
+    soft_drawdown_throttle_pct: float = Field(default=0.08, gt=0.0, le=0.50)
+    throttle_scale: float = Field(default=0.5, gt=0.0, le=1.0)
+    max_correlation: float = Field(default=0.75, gt=0.0, le=1.0)
+    correlation_scale: float = Field(default=0.5, gt=0.0, le=1.0)
+    max_same_direction_positions: int | None = Field(default=None, ge=1)
+    max_spread_bps: float = Field(default=35.0, gt=0.0)
+    max_adverse_funding_rate: float = Field(default=0.0005, gt=0.0)
 
     @property
     def max_daily_loss_pct(self) -> float:
@@ -66,6 +74,13 @@ class RiskConfig(BaseModel):
             max_daily_drawdown_pct=settings.risk_max_daily_drawdown_pct,
             max_open_positions=settings.risk_max_open_positions,
             duplicate_order_window_seconds=settings.risk_duplicate_order_window_seconds,
+            soft_drawdown_throttle_pct=settings.risk_soft_drawdown_throttle_pct,
+            throttle_scale=settings.risk_throttle_scale,
+            max_correlation=settings.risk_max_correlation,
+            correlation_scale=settings.risk_correlation_scale,
+            max_same_direction_positions=settings.risk_max_same_direction_positions,
+            max_spread_bps=settings.risk_max_spread_bps,
+            max_adverse_funding_rate=settings.risk_max_adverse_funding_rate,
         )
 
 
@@ -97,6 +112,9 @@ class RiskManager:
         self._daily_unrealized_pnl: float = 0.0
         self._kill_switch_active: bool = False
         self._kill_switch_reason: str = ""
+        self._peak_equity: float = 0.0
+        self._last_equity: float = 0.0
+        self._throttle_active: bool = False
 
         self._seen_client_order_ids: set[str] = set()
         self._seen_bar_keys: set[tuple[str, AssetClass, Side, bool, datetime]] = set()
@@ -118,10 +136,38 @@ class RiskManager:
     def daily_total_pnl(self) -> float:
         return self._daily_realized_pnl + self._daily_unrealized_pnl
 
+    @property
+    def peak_equity(self) -> float:
+        return self._peak_equity
+
+    @property
+    def current_peak_drawdown(self) -> float:
+        if self._peak_equity <= 0 or self._last_equity <= 0:
+            return 0.0
+        return max(0.0, (self._peak_equity - self._last_equity) / self._peak_equity)
+
+    @property
+    def throttle_active(self) -> bool:
+        return self._throttle_active
+
+    @property
+    def current_risk_scale(self) -> float:
+        return self._config.throttle_scale if self._throttle_active else 1.0
+
     def update_equity(self, equity: float, now: datetime | None = None) -> bool:
-        """Update equity tracking for the current UTC day and evaluate the daily loss kill switch."""
+        """Update equity tracking for the current UTC day, soft drawdown throttle, and kill switch."""
         ts = ensure_utc(now) if now is not None else utc_now()
         today = ts.date()
+
+        if equity > 0:
+            self._last_equity = equity
+            if equity > self._peak_equity:
+                self._peak_equity = equity
+            peak_dd = (self._peak_equity - equity) / self._peak_equity
+            if peak_dd >= self._config.soft_drawdown_throttle_pct:
+                self._throttle_active = True
+            elif peak_dd <= self._config.soft_drawdown_throttle_pct * 0.5:
+                self._throttle_active = False
 
         if self._current_utc_day != today:
             self._current_utc_day = today
@@ -252,24 +298,26 @@ class RiskManager:
         stop_loss: float | None,
         instrument: Instrument,
         risk_per_trade_pct: float | None = None,
+        size_multiplier: float = 1.0,
     ) -> float:
-        """Compute rounded order quantity bounded by risk-per-trade and per-symbol notional cap.
+        """Compute rounded order quantity bounded by risk-per-trade, throttle, and notional cap.
 
         Returns ``0.0`` if the computed quantity falls below ``instrument.effective_min_qty``.
         """
-        if equity <= 0 or entry_price <= 0:
+        if equity <= 0 or entry_price <= 0 or size_multiplier <= 0:
             return 0.0
 
+        effective_scale = self.current_risk_scale * size_multiplier
         eff_risk_pct = (
             min(risk_per_trade_pct, self._config.max_risk_per_trade_pct)
             if risk_per_trade_pct is not None
             else self._config.max_risk_per_trade_pct
         )
-        notional_cap = self.effective_max_position_notional(equity)
+        notional_cap = self.effective_max_position_notional(equity) * effective_scale
         notional_cap_qty = notional_cap / (entry_price * instrument.contract_multiplier)
 
         if stop_loss is not None and stop_loss > 0 and abs(entry_price - stop_loss) > 0:
-            risk_dollars = equity * eff_risk_pct
+            risk_dollars = equity * eff_risk_pct * effective_scale
             risk_per_unit = abs(entry_price - stop_loss) * instrument.contract_multiplier
             risk_based_qty = risk_dollars / risk_per_unit
             raw_qty = min(risk_based_qty, notional_cap_qty)
@@ -278,6 +326,65 @@ class RiskManager:
 
         return instrument.round_qty(raw_qty)
 
+    def compute_correlation_scale(
+        self,
+        *,
+        candidate_returns: pd.Series,
+        open_returns: dict[str, pd.Series],
+        candidate_side: Side,
+        open_positions: list[Position],
+        min_periods: int = 15,
+    ) -> tuple[float, float]:
+        """Scale down new entries that are highly correlated with existing same-direction positions."""
+        if candidate_returns.empty or not open_returns:
+            return 1.0, 0.0
+
+        max_corr = 0.0
+        for pos in open_positions:
+            if pos.is_flat:
+                continue
+            same_dir = (candidate_side == Side.BUY and pos.quantity > 0) or (
+                candidate_side == Side.SELL and pos.quantity < 0
+            )
+            if not same_dir:
+                continue
+            other = open_returns.get(pos.instrument.symbol)
+            if other is None or other.empty:
+                continue
+            joined = pd.concat([candidate_returns.rename("a"), other.rename("b")], axis=1).dropna()
+            if len(joined) < min_periods:
+                continue
+            corr = float(joined["a"].corr(joined["b"]))
+            if pd.notna(corr) and corr > max_corr:
+                max_corr = corr
+
+        if max_corr >= self._config.max_correlation:
+            return self._config.correlation_scale, max_corr
+        return 1.0, max_corr
+
+    def check_microstructure(
+        self,
+        *,
+        side: Side,
+        spread_bps: float | None = None,
+        funding_rate: float | None = None,
+    ) -> tuple[bool, str]:
+        """Pre-trade liquidity and funding-rate sanity gate."""
+        if spread_bps is not None and spread_bps > self._config.max_spread_bps:
+            return (
+                False,
+                f"WIDE_SPREAD: {spread_bps:.1f} bps > limit {self._config.max_spread_bps:.1f} bps",
+            )
+        if funding_rate is not None:
+            adverse = funding_rate if side == Side.BUY else -funding_rate
+            if adverse > self._config.max_adverse_funding_rate:
+                return (
+                    False,
+                    f"ADVERSE_FUNDING: paying {adverse * 100:.4f}%/8h > limit "
+                    f"{self._config.max_adverse_funding_rate * 100:.4f}%/8h",
+                )
+        return True, "OK"
+
     def build_order_from_signal(
         self,
         signal: Signal,
@@ -285,6 +392,7 @@ class RiskManager:
         equity: float,
         mark_price: float,
         current_position: Position | None = None,
+        size_multiplier: float = 1.0,
     ) -> OrderRequest | None:
         """Translate a pure strategy ``Signal`` into a sized ``OrderRequest``."""
         instrument = signal.instrument
@@ -315,6 +423,7 @@ class RiskManager:
                 stop_loss=signal.stop_loss_price,
                 instrument=instrument,
                 risk_per_trade_pct=signal.target_risk_pct,
+                size_multiplier=size_multiplier,
             )
             if qty <= 0:
                 return None
@@ -417,7 +526,7 @@ class RiskManager:
                 ),
             )
 
-        # 4. Open positions count limit (for new non-reduce-only symbols)
+        # 4. Open positions count limit & directional concentration cap (for new non-reduce-only symbols)
         active_positions = [p for p in open_positions if not p.is_flat]
         active_symbols = {p.instrument.symbol for p in active_positions}
         if not order.reduce_only and order.instrument.symbol not in active_symbols:
@@ -429,6 +538,21 @@ class RiskManager:
                         f"{self._config.max_open_positions}"
                     ),
                 )
+            if self._config.max_same_direction_positions is not None:
+                same_dir_count = sum(
+                    1
+                    for p in active_positions
+                    if (order.side == Side.BUY and p.quantity > 0)
+                    or (order.side == Side.SELL and p.quantity < 0)
+                )
+                if same_dir_count >= self._config.max_same_direction_positions:
+                    return RiskDecision(
+                        approved=False,
+                        reason=(
+                            f"MAX_SAME_DIRECTION_POSITIONS: {same_dir_count} >= "
+                            f"{self._config.max_same_direction_positions} ({order.side.value})"
+                        ),
+                    )
 
         # 5. Per-symbol notional exposure cap
         ref_price = order.limit_price or mark_price

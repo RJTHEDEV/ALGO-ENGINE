@@ -17,12 +17,24 @@ from pydantic import BaseModel
 
 from brokers.base import BaseBroker
 from config.settings import Settings
-from core.models import AssetClass, Bar, Instrument, OrderResult, OrderStatus, Position, bars_to_dataframe, utc_now
+from core.models import (
+    AssetClass,
+    Bar,
+    Instrument,
+    OrderResult,
+    OrderStatus,
+    Position,
+    Side,
+    SignalAction,
+    bars_to_dataframe,
+    utc_now,
+)
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
 from execution.state_db import StateDB
 from execution.telemetry import TelemetryAnalyzer
-from risk.manager import RiskManager
+from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
+from risk.manager import RiskDecision, RiskManager
 from strategy.base import BaseStrategy
 
 logger = logging.getLogger(__name__)
@@ -153,6 +165,10 @@ class LiveRunner:
         self._db: Any = state_db or trade_logger or StateDB(settings.execution_sqlite_path)
         self._alerter = alerter or WebhookAlerter(settings)
         self._maker_executor = maker_executor
+        self._trailing_stop = TrailingStopManager(
+            TrailingStopConfig(enabled=settings.trailing_stop_enabled)
+        )
+        self._heartbeat_ping_url = settings.heartbeat_ping_url.get_secret_value().strip()
 
         self._entries: list[WatchlistEntry] = []
         if watchlist is not None:
@@ -344,6 +360,30 @@ class LiveRunner:
                     bars_by_tf[tf] = tf_df
 
         current_pos = self._positions.get(symbol)
+
+        # 0. Dynamic server-side trailing stop & breakeven ratchet for open positions
+        if current_pos is not None and not current_pos.is_flat and hasattr(broker, "modify_position_sl"):
+            new_sl, sl_reason = self._trailing_stop.compute_new_stop(current_pos, entry_df)
+            if new_sl is not None:
+                try:
+                    updated = await broker.modify_position_sl(entry.instrument, new_sl)
+                    if updated:
+                        prev_sl = current_pos.stop_loss
+                        current_pos.stop_loss = new_sl
+                        logger.info(
+                            "Ratcheted server-side SL for %s: %s -> %s (%s)",
+                            symbol,
+                            prev_sl,
+                            new_sl,
+                            sl_reason,
+                        )
+                        await self._alerter.send(
+                            "TRAILING_SL",
+                            f"{broker.name.upper()} {symbol} SL tightened: {prev_sl} -> {new_sl} ({sl_reason})",
+                        )
+                except Exception as exc:
+                    logger.warning("Failed to update trailing SL for %s: %s", symbol, exc)
+
         signal_obj = self._strategy.on_bars(
             instrument=entry.instrument,
             bars_by_tf=bars_by_tf,
@@ -369,15 +409,76 @@ class LiveRunner:
                 await self._risk.enforce_kill_switch(brk, now=bar.timestamp)
             await self._alerter.send("KILL_SWITCH", self._risk.kill_switch_reason)
 
+        # Pre-trade microstructure gate (spread & 8h funding rate) for new entries
+        if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and hasattr(
+            broker, "get_market_snapshot"
+        ):
+            try:
+                snap = await broker.get_market_snapshot(entry.instrument)
+                cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
+                micro_ok, micro_reason = self._risk.check_microstructure(
+                    side=cand_side,
+                    spread_bps=snap.get("spread_bps"),
+                    funding_rate=snap.get("funding_rate"),
+                )
+                if not micro_ok:
+                    logger.warning("Microstructure gate blocked %s: %s", symbol, micro_reason)
+                    dummy_order = self._risk.build_order_from_signal(
+                        signal_obj,
+                        equity=broker_equity,
+                        mark_price=bar.close,
+                        current_position=current_pos,
+                    )
+                    if dummy_order is not None and hasattr(self._db, "log_risk_decision"):
+                        await self._db.log_risk_decision(
+                            order=dummy_order,
+                            decision=RiskDecision(approved=False, reason=micro_reason),
+                            equity=total_equity,
+                            timestamp=bar.timestamp,
+                        )
+                    return None
+            except Exception as exc:
+                logger.debug("Market snapshot check skipped for %s: %s", symbol, exc)
+
         # Serialize RiskManager gating + optimistic position reservation across concurrent
         # top-of-the-hour bar closes so max_open_positions and leverage caps are never exceeded.
         async with self._order_lock:
             current_pos = self._positions.get(symbol)
+            corr_scale = 1.0
+            if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and self._positions:
+                cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
+                cand_rets = entry_df["close"].astype(float).pct_change().dropna().tail(48)
+                open_rets: dict[str, pd.Series] = {}
+                for open_sym, open_pos in self._positions.items():
+                    if open_pos.is_flat or open_sym == symbol:
+                        continue
+                    open_entry = self._symbol_to_entry.get(open_sym)
+                    if open_entry is not None:
+                        odf = self._streams[open_entry.broker].get_dataframe(
+                            open_entry.instrument, open_entry.timeframe
+                        )
+                        if not odf.empty:
+                            open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
+                corr_scale, max_corr = self._risk.compute_correlation_scale(
+                    candidate_returns=cand_rets,
+                    open_returns=open_rets,
+                    candidate_side=cand_side,
+                    open_positions=list(self._positions.values()),
+                )
+                if corr_scale < 1.0:
+                    logger.info(
+                        "Correlation guard scaled %s to %.0f%% (max same-dir corr=%.2f)",
+                        symbol,
+                        corr_scale * 100.0,
+                        max_corr,
+                    )
+
             order = self._risk.build_order_from_signal(
                 signal_obj,
                 equity=broker_equity,
                 mark_price=bar.close,
                 current_position=current_pos,
+                size_multiplier=corr_scale,
             )
             if order is None:
                 return None
@@ -457,6 +558,8 @@ class LiveRunner:
         )
 
         if result.filled_qty > 0:
+            if decision.order.reduce_only:
+                self._trailing_stop.clear_symbol(symbol)
             if hasattr(self._db, "log_fill"):
                 await self._db.log_fill(broker=broker.name, result=result)
             tag = "EXIT" if decision.order.reduce_only else "ENTRY"
@@ -536,6 +639,27 @@ class LiveRunner:
 
         if self._broker_equities:
             self._risk.update_equity(sum(self._broker_equities.values()))
+
+        if hasattr(self._db, "set_state"):
+            try:
+                await self._db.set_state(
+                    "risk_throttle",
+                    f"{'THROTTLED' if self._risk.throttle_active else 'FULL'}|"
+                    f"{self._risk.current_risk_scale:.2f}|"
+                    f"{self._risk.current_peak_drawdown:.4f}",
+                )
+            except Exception:
+                pass
+
+        if (
+            self._heartbeat_ping_url
+            and status == "OK"
+            and all(self._last_health.values())
+        ):
+            try:
+                await asyncio.to_thread(requests.get, self._heartbeat_ping_url, timeout=5)
+            except Exception as exc:
+                logger.debug("External heartbeat ping failed: %s", exc)
 
     async def _reconciliation_loop(self) -> None:
         while self._running:

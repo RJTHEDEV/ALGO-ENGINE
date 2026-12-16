@@ -30,6 +30,8 @@ from strategy.base import BaseStrategy
 from strategy.crypto_algos import (
     SupertrendADXConfig,
     SupertrendADXStrategy,
+    SupertrendEnsembleConfig,
+    SupertrendEnsembleStrategy,
     TrendPullbackConfig,
     TrendPullbackStrategy,
 )
@@ -64,6 +66,16 @@ def _build_strategy(name: str, timeframe: str, settings: Settings) -> BaseStrate
                 trend_timeframe=trend_tf,
                 st_multiplier=2.5,
                 adx_threshold=20.0,
+            )
+        )
+    if name == "ensemble":
+        return SupertrendEnsembleStrategy(
+            SupertrendEnsembleConfig(
+                entry_timeframe=timeframe,
+                trend_timeframe=trend_tf,
+                st_multiplier=2.5,
+                trend_adx_min=20.0,
+                range_adx_max=18.0,
             )
         )
     if name == "pullback":
@@ -101,9 +113,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy",
-        choices=["supertrend", "mtf", "pullback", "starter"],
+        choices=["supertrend", "ensemble", "mtf", "pullback", "starter"],
         default="supertrend",
-        help="Strategy: 'supertrend' (SupertrendADX, default), 'mtf', 'pullback', or 'starter'.",
+        help="Strategy: 'supertrend' (default), 'ensemble' (Trend+Range), 'mtf', 'pullback', or 'starter'.",
     )
     parser.add_argument(
         "--maker",

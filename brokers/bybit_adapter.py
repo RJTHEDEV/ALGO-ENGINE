@@ -364,6 +364,11 @@ class BybitAdapter(BaseBroker):
 
     async def get_best_bid_ask(self, instrument: Instrument) -> tuple[float, float]:
         """Fetch current best bid and best ask prices from Bybit v5 ticker endpoint."""
+        snap = await self.get_market_snapshot(instrument)
+        return snap["bid"], snap["ask"]
+
+    async def get_market_snapshot(self, instrument: Instrument) -> dict[str, float]:
+        """Fetch live bid, ask, spread_bps, last price, and 8h funding_rate in one call."""
         self.validate_instrument(instrument)
         http = self._ensure_http()
         resp = await asyncio.to_thread(
@@ -375,11 +380,43 @@ class BybitAdapter(BaseBroker):
         if not items:
             raise ValueError(f"No ticker data returned by Bybit for {instrument.symbol}.")
         item = items[0]
-        bid = float(item.get("bid1Price") or item.get("lastPrice") or 0.0)
-        ask = float(item.get("ask1Price") or item.get("lastPrice") or 0.0)
+        last = float(item.get("lastPrice") or 0.0)
+        bid = float(item.get("bid1Price") or last or 0.0)
+        ask = float(item.get("ask1Price") or last or 0.0)
         if bid <= 0 or ask <= 0:
             raise ValueError(f"Invalid bid/ask ({bid}, {ask}) returned for {instrument.symbol}.")
-        return bid, ask
+        mid = (bid + ask) / 2.0
+        spread_bps = ((ask - bid) / mid) * 10_000.0 if mid > 0 else 0.0
+        funding_rate = float(item.get("fundingRate") or 0.0)
+        return {
+            "bid": bid,
+            "ask": ask,
+            "last": last or mid,
+            "spread_bps": spread_bps,
+            "funding_rate": funding_rate,
+        }
+
+    async def modify_position_sl(self, instrument: Instrument, stop_loss: float) -> bool:
+        """Update the server-side stop-loss on an open Bybit linear perpetual position."""
+        self.validate_instrument(instrument)
+        if instrument.asset_class != AssetClass.CRYPTO_PERP:
+            return False
+        flt = await self.get_instrument_filters(instrument)
+        rounded_sl = flt.round_price(stop_loss)
+        if rounded_sl <= 0:
+            return False
+        http = self._ensure_http()
+        sl_str = f"{Decimal(str(rounded_sl)):f}".rstrip("0").rstrip(".")
+        resp = await asyncio.to_thread(
+            http.set_trading_stop,
+            category="linear",
+            symbol=instrument.symbol,
+            stopLoss=sl_str,
+            tpslMode="Full",
+            slOrderType="Market",
+            positionIdx=0,
+        )
+        return int(resp.get("retCode", -1) or 0) == 0
 
     async def get_order_status(self, broker_order_id: str, instrument: Instrument) -> OrderResult:
         """Query current execution status and filled quantity for a Bybit order."""

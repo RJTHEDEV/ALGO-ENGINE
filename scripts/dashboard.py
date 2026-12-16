@@ -154,6 +154,18 @@ async def _fetch_dashboard_data(
         finally:
             await bybit.disconnect()
 
+    # Read live risk throttle state persisted by LiveRunner (if available)
+    risk_throttle = "FULL|1.00|0.0000"
+    if db_path.exists():
+        try:
+            async with aiosqlite.connect(db_path) as conn:
+                cur = await conn.execute("SELECT value FROM bot_state WHERE key = 'risk_throttle'")
+                row = await cur.fetchone()
+                if row and row[0]:
+                    risk_throttle = str(row[0])
+        except Exception:
+            pass
+
     return {
         "report": report,
         "orders": orders,
@@ -165,6 +177,7 @@ async def _fetch_dashboard_data(
         "btc_macro": btc_macro,
         "watchlist_count": watchlist_count,
         "live_pos_error": live_pos_error,
+        "risk_throttle": risk_throttle,
     }
 
 
@@ -223,9 +236,17 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
 
     header.append("Daily Kill Switch: ", style="dim")
     header.append_text(_kill_switch_bar(drawdown_pct, settings.risk_max_daily_drawdown_pct))
+    rt_parts = str(data.get("risk_throttle", "FULL|1.00|0.0000")).split("|")
+    rt_state = rt_parts[0] if rt_parts else "FULL"
+    rt_scale = float(rt_parts[1]) if len(rt_parts) > 1 else 1.0
+    header.append("  | Risk: ", style="dim")
+    header.append(
+        f"{rt_state} ({rt_scale * 100:.0f}%)",
+        style="bold yellow" if rt_state == "THROTTLED" else "green",
+    )
     if btc:
         btc_color = "green" if btc["change_24h_pct"] >= 0 else "red"
-        header.append("   | BTC: ", style="dim")
+        header.append("  | BTC: ", style="dim")
         header.append(f"${btc['price']:,.0f} ({btc['change_24h_pct']:+.2f}%) ", style=btc_color)
         header.append(f"Fund8h: {btc['funding_8h_pct']:+.4f}%", style="dim")
     header.append("\n")

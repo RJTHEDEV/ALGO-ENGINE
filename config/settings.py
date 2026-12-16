@@ -59,6 +59,39 @@ class Settings(BaseSettings):
     risk_max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.50)
     risk_max_open_positions: int = Field(default=5, ge=1)
     risk_duplicate_order_window_seconds: int = Field(default=30, ge=0)
+    risk_soft_drawdown_throttle_pct: float = Field(
+        default=0.08,
+        gt=0.0,
+        le=0.50,
+        description="Peak-to-trough drawdown threshold that halves position sizing until recovery.",
+    )
+    risk_throttle_scale: float = Field(default=0.5, gt=0.0, le=1.0)
+    risk_max_correlation: float = Field(
+        default=0.75,
+        gt=0.0,
+        le=1.0,
+        description="Rolling return correlation above which same-direction entries are scaled down.",
+    )
+    risk_correlation_scale: float = Field(default=0.5, gt=0.0, le=1.0)
+    risk_max_same_direction_positions: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional cap on concurrent positions in the same direction (LONG or SHORT).",
+    )
+    risk_max_spread_bps: float = Field(
+        default=35.0,
+        gt=0.0,
+        description="Reject new entries when live bid-ask spread exceeds this basis-point limit.",
+    )
+    risk_max_adverse_funding_rate: float = Field(
+        default=0.0005,
+        gt=0.0,
+        description="Reject new perp entries when paying more than this 8h funding rate (0.0005 = 0.05%).",
+    )
+    trailing_stop_enabled: bool = Field(
+        default=True,
+        description="Dynamically ratchet server-side stop-losses (breakeven at +1.5R, 2x ATR trail).",
+    )
 
     # --- Storage & execution ---
     watchlist_path: Path = Field(default=Path("config/watchlist.yaml"))
@@ -68,11 +101,15 @@ class Settings(BaseSettings):
     heartbeat_interval_seconds: int = Field(default=15, ge=1)
     log_level: str = Field(default="INFO")
 
-    # --- Optional Webhook Alerting ---
+    # --- Optional Webhook Alerting & Dead-Man's Switch ---
     discord_webhook_url: SecretStr = Field(default=SecretStr(""))
     telegram_webhook_url: SecretStr = Field(default=SecretStr(""))
     telegram_bot_token: SecretStr = Field(default=SecretStr(""))
     telegram_chat_id: str = Field(default="")
+    heartbeat_ping_url: SecretStr = Field(
+        default=SecretStr(""),
+        description="Optional external dead-man's-switch URL (e.g. Healthchecks.io) pinged on healthy heartbeats.",
+    )
 
     @property
     def is_live(self) -> bool:
