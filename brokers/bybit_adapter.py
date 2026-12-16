@@ -625,6 +625,9 @@ class BybitAdapter(BaseBroker):
         def _on_exec(raw_msg: Any) -> None:
             msg = _fast_loads(raw_msg)
             for item in msg.get("data") or []:
+                exec_type = str(item.get("execType", "")).lower()
+                if exec_type == "funding":
+                    continue
                 ev = PrivateExecutionEvent(
                     broker=self.name,
                     event_type="execution",

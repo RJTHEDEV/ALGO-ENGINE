@@ -348,7 +348,7 @@ class OrderResult(BaseModel):
     filled_qty: float = Field(default=0.0, ge=0.0)
     avg_fill_price: float = Field(default=0.0, ge=0.0)
     broker_order_id: str = ""
-    commission: float = Field(default=0.0, ge=0.0)
+    commission: float = Field(default=0.0)  # Negative values represent maker rebates / fee credits
     timestamp: datetime = Field(default_factory=utc_now)
     raw: dict[str, Any] = Field(default_factory=dict)
 
