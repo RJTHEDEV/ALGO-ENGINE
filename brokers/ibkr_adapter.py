@@ -454,6 +454,8 @@ class IBKRAdapter(BaseBroker):
     async def get_account_balance(self) -> dict[str, Any]:
         ib = self._ensure_client()
         summary_rows = await ib.accountSummaryAsync(self._settings.ibkr_account_id or "")
+        if not summary_rows and hasattr(ib, "accountValues"):
+            summary_rows = ib.accountValues()
         values: dict[str, float] = {}
         account_id = self._settings.ibkr_account_id
         for row in summary_rows:
