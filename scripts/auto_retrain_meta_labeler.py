@@ -16,22 +16,25 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import numpy as np
+import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backtest.engine import BacktestConfig, BacktestEngine
+from core.models import Side, SignalAction
 from data.store import ParquetBarStore
-from execution.runner import load_watchlist
+from execution.runner import WatchlistEntry, load_watchlist
 from risk.manager import RiskConfig, RiskManager
 from strategy.crypto_algos import SupertrendADXConfig, SupertrendADXStrategy
-from strategy.meta_labeler import MetaLabelerModel, extract_meta_features
+from strategy.meta_labeler import MetaLabelerModel, extract_meta_features, extract_meta_features_v2
 
 
 def purged_kfold_splits(
@@ -76,7 +79,7 @@ def evaluate_oos_model(
             probs[i] = model.predict_proba(X[i])
     else:
         for tr_idx, va_idx in purged_kfold_splits(len(X), n_splits=n_splits, embargo=embargo):
-            fold_model = MetaLabelerModel.fit(X[tr_idx], y[tr_idx], l2_reg=1.0)
+            fold_model = MetaLabelerModel.fit(X[tr_idx], y[tr_idx], l2_reg=5.0)
             for idx in va_idx:
                 probs[idx] = fold_model.predict_proba(X[idx])
 
@@ -97,39 +100,79 @@ def evaluate_oos_model(
     }
 
 
-def collect_labeled_trades(watchlist_path: Path, parquet_dir: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Harvest primary SupertrendADX trades + causal 8-feature vectors sorted chronologically."""
-    entries = load_watchlist(watchlist_path)
+def _collect_entry_trades(args_tuple: tuple[WatchlistEntry, Path, bool]) -> list[tuple[datetime, np.ndarray, float, float]]:
+    e, parquet_dir, use_v2 = args_tuple
     store = ParquetBarStore(parquet_dir)
-    records: list[tuple[datetime, np.ndarray, float, float]] = []
+    df = store.load_dataframe(e.instrument, e.timeframe)
+    if df.empty or len(df) < 200:
+        return []
+    deriv_path = parquet_dir / "derivatives" / "crypto_perp" / f"{e.instrument.symbol}_1h.parquet"
+    deriv_df = pd.read_parquet(deriv_path).sort_values("timestamp") if (use_v2 and deriv_path.exists()) else None
 
-    for e in entries:
-        df = store.load_dataframe(e.instrument, e.timeframe)
-        if df.empty or len(df) < 200:
+    bars = store.load_bars(e.instrument, e.timeframe)
+    strat = SupertrendADXStrategy(
+        SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=2.5, adx_threshold=20.0)
+    )
+    rm = RiskManager(RiskConfig(max_daily_drawdown_pct=0.50, max_position_equity_pct=0.90))
+    cfg = BacktestConfig(
+        initial_capital=1_000.0,
+        max_lookback_window=200,
+        bybit_perp_taker_bps=2.0,
+        crypto_slippage_bps=1.0,
+    )
+    res = BacktestEngine(strat, rm, cfg).run(e.instrument, bars)
+
+    ts_to_pos = {t.to_pydatetime(): i for i, t in enumerate(df["timestamp"])}
+    out: list[tuple[datetime, np.ndarray, float, float]] = []
+    for tr in res.trades:
+        idx = ts_to_pos.get(tr.entry_time)
+        if idx is None or idx < 70:
             continue
-        bars = store.load_bars(e.instrument, e.timeframe)
-        strat = SupertrendADXStrategy(
-            SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=2.5, adx_threshold=20.0)
-        )
-        rm = RiskManager(RiskConfig(max_daily_drawdown_pct=0.50, max_position_equity_pct=0.90))
-        res = BacktestEngine(strat, rm, BacktestConfig(initial_capital=1_000.0)).run(e.instrument, bars)
-
-        ts_to_pos = {t.to_pydatetime(): i for i, t in enumerate(df["timestamp"])}
-        for tr in res.trades:
-            idx = ts_to_pos.get(tr.entry_time)
-            if idx is None or idx < 70:
-                continue
-            win_df = df.iloc[max(0, idx - 180) : idx + 1]
+        # Strictly causal slice ending at signal bar (idx - 1), before next-bar open fill at idx
+        win_df = df.iloc[max(0, idx - 200) : idx]
+        signal_ts = win_df["timestamp"].iloc[-1]
+        if use_v2:
+            action = SignalAction.LONG if tr.side == Side.BUY else SignalAction.SHORT
+            d_slice = (
+                deriv_df[deriv_df["timestamp"] <= signal_ts].tail(180)
+                if deriv_df is not None
+                else None
+            )
+            feats = extract_meta_features_v2(
+                {e.timeframe: win_df},
+                action=action,
+                derivatives_df=d_slice,
+                entry_timeframe=e.timeframe,
+                trend_timeframe="4h",
+            )
+        else:
             feats = extract_meta_features({e.timeframe: win_df}, entry_timeframe=e.timeframe, trend_timeframe="4h")
-            if feats is None:
-                continue
-            notional = max(abs(tr.quantity) * tr.entry_price, 1e-8)
-            ret_frac = tr.net_pnl / notional
-            records.append((tr.entry_time, feats, 1.0 if tr.net_pnl > 0 else 0.0, ret_frac))
+        if feats is None:
+            continue
+        notional = max(abs(tr.quantity) * tr.entry_price, 1e-8)
+        ret_frac = tr.net_pnl / notional
+        out.append((tr.entry_time, feats, 1.0 if tr.net_pnl > 0 else 0.0, ret_frac))
+    return out
+
+
+def collect_labeled_trades(
+    watchlist_path: Path,
+    parquet_dir: Path,
+    *,
+    use_v2_derivatives: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Harvest primary SupertrendADX trades + causal 8- or 12-feature vectors sorted chronologically."""
+    entries = load_watchlist(watchlist_path)
+    records: list[tuple[datetime, np.ndarray, float, float]] = []
+    jobs = [(e, parquet_dir, use_v2_derivatives) for e in entries]
+    with ProcessPoolExecutor(max_workers=6) as pool:
+        for chunk in pool.map(_collect_entry_trades, jobs):
+            records.extend(chunk)
 
     records.sort(key=lambda r: r[0])
+    dim = 12 if use_v2_derivatives else 8
     if not records:
-        return np.empty((0, 8)), np.empty(0), np.empty(0)
+        return np.empty((0, dim)), np.empty(0), np.empty(0)
     X = np.vstack([r[1] for r in records])
     y = np.array([r[2] for r in records], dtype=float)
     rets = np.array([r[3] for r in records], dtype=float)
@@ -144,39 +187,49 @@ def main() -> int:
     parser.add_argument("--promote", action="store_true", help="Promote challenger weights if strictly better OOS.")
     args = parser.parse_args()
 
-    X, y, rets = collect_labeled_trades(args.watchlist, args.parquet_dir)
+    X12, y, rets = collect_labeled_trades(args.watchlist, args.parquet_dir, use_v2_derivatives=True)
     if len(y) < 50:
         print(f"Insufficient labeled trades ({len(y)}) for purged walk-forward retraining.")
         return 1
+    X8 = X12[:, :8]
 
-    challenger_metrics = evaluate_oos_model(X, y, rets, model=None, n_splits=5, embargo=5)
     incumbent = MetaLabelerModel.load(args.weights) if args.weights.exists() else None
     incumbent_metrics = (
-        evaluate_oos_model(X, y, rets, model=incumbent, n_splits=5, embargo=5)
+        evaluate_oos_model(X12, y, rets, model=incumbent, n_splits=5, embargo=5)
         if incumbent is not None
         else {"oos_pf": 0.0, "oos_mean_ret_pct": -99.0, "oos_win_rate_pct": 0.0, "oos_brier": 1.0, "trades_taken": 0}
     )
+    challenger_8_metrics = evaluate_oos_model(X8, y, rets, model=None, n_splits=5, embargo=5)
+    challenger_12_metrics = evaluate_oos_model(X12, y, rets, model=None, n_splits=5, embargo=5)
 
-    print(f"Dataset: {len(y)} chronological trades across watchlist")
-    print(f"Incumbent  OOS: {incumbent_metrics}")
-    print(f"Challenger OOS: {challenger_metrics}")
+    print(f"Dataset: {len(y)} chronological trades across 23-pair watchlist (5-fold Purged CV, embargo=5)")
+    print(f"Incumbent (current weights) OOS : {incumbent_metrics}")
+    print(f"Challenger v1 (8 OHLCV)     OOS : {challenger_8_metrics}")
+    print(f"Challenger v2 (12 OHLCV+OI) OOS : {challenger_12_metrics}")
+
+    # Pick stronger challenger between v2 (12-feat) and v1 (8-feat)
+    if challenger_12_metrics["oos_pf"] >= challenger_8_metrics["oos_pf"]:
+        best_X, best_name, best_m = X12, "v2 (12-feature OHLCV+Derivatives)", challenger_12_metrics
+    else:
+        best_X, best_name, best_m = X8, "v1 (8-feature OHLCV)", challenger_8_metrics
 
     better = (
-        challenger_metrics["oos_pf"] >= incumbent_metrics["oos_pf"] + 0.02
-        and challenger_metrics["oos_mean_ret_pct"] >= incumbent_metrics["oos_mean_ret_pct"]
-        and challenger_metrics["oos_brier"] <= incumbent_metrics["oos_brier"] + 0.01
+        best_m["oos_pf"] >= incumbent_metrics["oos_pf"] + 0.02
+        and best_m["oos_mean_ret_pct"] >= incumbent_metrics["oos_mean_ret_pct"]
+        and best_m["oos_brier"] <= incumbent_metrics["oos_brier"] + 0.01
     )
-    print(f"Promotion Gate: {'PASS (Challenger outperforms)' if better else 'HOLD (Keep Incumbent)'}")
+    print(f"Best Challenger: {best_name}")
+    print(f"Promotion Gate : {'PASS (Challenger strictly outperforms Incumbent OOS)' if better else 'HOLD (Keep Incumbent)'}")
 
     if args.promote and better:
-        final_model = MetaLabelerModel.fit(X, y, l2_reg=1.0)
+        final_model = MetaLabelerModel.fit(best_X, y, l2_reg=5.0)
         if args.weights.exists():
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             backup = args.weights.with_name(f"{args.weights.stem}.bak_{stamp}.json")
             shutil.copy2(args.weights, backup)
             print(f"Backed up incumbent weights to {backup}")
         final_model.save(args.weights)
-        print(f"PROMOTED new MetaLabelerModel weights to {args.weights}")
+        print(f"PROMOTED {best_name} weights to {args.weights}")
     return 0
 
 

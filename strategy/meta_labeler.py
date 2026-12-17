@@ -39,6 +39,13 @@ FEATURE_NAMES: tuple[str, ...] = (
     "ema_spread_pct",
 )
 
+FEATURE_NAMES_V2: tuple[str, ...] = FEATURE_NAMES + (
+    "oi_change_4h_pct",
+    "oi_price_confirm",
+    "adverse_funding_bps",
+    "funding_zscore",
+)
+
 
 def extract_meta_features(
     bars_by_tf: dict[str, pd.DataFrame],
@@ -122,6 +129,60 @@ def extract_meta_features(
     return feats
 
 
+def extract_meta_features_v2(
+    bars_by_tf: dict[str, pd.DataFrame],
+    *,
+    action: SignalAction = SignalAction.LONG,
+    derivatives_df: pd.DataFrame | None = None,
+    entry_timeframe: str = "1h",
+    trend_timeframe: str = "4h",
+) -> np.ndarray | None:
+    """Compute the 12-feature derivatives-enriched vector (8 OHLCV + 4 causal OI/Funding features).
+
+    When ``derivatives_df`` (`timestamp`, `open_interest`, `funding_rate`) is omitted or sparse,
+    the 4 derivatives features default cleanly to ``0.0`` (neutral).
+    """
+    base = extract_meta_features(
+        bars_by_tf,
+        entry_timeframe=entry_timeframe,
+        trend_timeframe=trend_timeframe,
+    )
+    if base is None:
+        return None
+
+    oi_chg_4h = 0.0
+    oi_price_confirm = 0.0
+    adverse_funding_bps = 0.0
+    funding_z = 0.0
+    dir_sign = 1.0 if action == SignalAction.LONG else -1.0
+
+    if derivatives_df is not None and not derivatives_df.empty and len(derivatives_df) >= 6:
+        ltf = _fast_std_df(bars_by_tf[entry_timeframe])
+        close = ltf["close"].to_numpy(dtype=float)
+        px_ret_4h = ((close[-1] - close[-5]) / max(close[-5], 1e-12)) if len(close) >= 5 else 0.0
+
+        oi_arr = derivatives_df["open_interest"].to_numpy(dtype=float)
+        if len(oi_arr) >= 5 and oi_arr[-5] > 0 and oi_arr[-1] > 0:
+            raw_oi_pct = (oi_arr[-1] - oi_arr[-5]) / oi_arr[-5] * 100.0
+            oi_chg_4h = float(np.clip(raw_oi_pct, -30.0, 30.0))
+            px_sign = 1.0 if px_ret_4h >= 0 else -1.0
+            # Positive when OI expands in the direction of the trade's 4h momentum; negative on squeeze exhaustion
+            oi_price_confirm = float(np.clip(dir_sign * px_sign * oi_chg_4h, -30.0, 30.0))
+
+        fr_arr = derivatives_df["funding_rate"].to_numpy(dtype=float)
+        cur_fr = float(fr_arr[-1])
+        adverse_funding_bps = float(np.clip(dir_sign * cur_fr * 10_000.0, -50.0, 50.0))
+        fr_win = fr_arr[-168:] if len(fr_arr) >= 24 else fr_arr
+        fr_std = float(np.std(fr_win))
+        if fr_std > 1e-9:
+            funding_z = float(np.clip(dir_sign * (cur_fr - float(np.mean(fr_win))) / fr_std, -4.0, 4.0))
+
+    deriv_feats = np.array([oi_chg_4h, oi_price_confirm, adverse_funding_bps, funding_z], dtype=float)
+    if not np.all(np.isfinite(deriv_feats)):
+        deriv_feats = np.zeros(4, dtype=float)
+    return np.concatenate([base, deriv_feats])
+
+
 class MetaLabelerModel(BaseModel):
     """Serializable L2-regularized logistic regression meta-labeler (pure NumPy, zero pickle risk)."""
 
@@ -134,11 +195,18 @@ class MetaLabelerModel(BaseModel):
     train_win_rate: float = 0.0
 
     def predict_proba(self, features: np.ndarray) -> float:
-        """Return predicted probability of a winning trade ``P(win)`` in ``(0, 1)``."""
+        """Return predicted probability of a winning trade ``P(win)`` in ``(0, 1)``.
+
+        Seamlessly handles 8-feature vs 12-feature vectors (slicing or mean-padding as needed).
+        """
         x = np.asarray(features, dtype=float)
         mu = np.asarray(self.mean, dtype=float)
         sd = np.where(np.asarray(self.std, dtype=float) > 1e-9, np.asarray(self.std, dtype=float), 1.0)
         w = np.asarray(self.weights, dtype=float)
+        if len(x) > len(w):
+            x = x[: len(w)]
+        elif len(x) < len(w):
+            x = np.concatenate([x, mu[len(x) :]])
         z = float(np.dot((x - mu) / sd, w) + self.bias)
         z = float(np.clip(z, -30.0, 30.0))
         return float(1.0 / (1.0 + np.exp(-z)))
@@ -179,8 +247,13 @@ class MetaLabelerModel(BaseModel):
             w -= lr * grad_w
             b -= lr * grad_b
 
+        names = (
+            list(FEATURE_NAMES_V2)
+            if d == len(FEATURE_NAMES_V2)
+            else (list(FEATURE_NAMES) if d == len(FEATURE_NAMES) else [f"f_{i}" for i in range(d)])
+        )
         return cls(
-            feature_names=list(FEATURE_NAMES),
+            feature_names=names,
             mean=[round(float(v), 6) for v in mu],
             std=[round(float(v), 6) for v in sd_safe],
             weights=[round(float(v), 6) for v in w],
@@ -274,11 +347,21 @@ class MetaLabeledStrategy(BaseStrategy):
         if sig.action in {SignalAction.FLAT, SignalAction.EXIT}:
             return sig
 
-        feats = extract_meta_features(
-            bars_by_tf,
-            entry_timeframe=self._config.entry_timeframe,
-            trend_timeframe=self._config.trend_timeframe,
-        )
+        deriv_df = bars_by_tf.get("derivatives")
+        if len(self._model.weights) >= len(FEATURE_NAMES_V2):
+            feats = extract_meta_features_v2(
+                bars_by_tf,
+                action=sig.action,
+                derivatives_df=deriv_df,
+                entry_timeframe=self._config.entry_timeframe,
+                trend_timeframe=self._config.trend_timeframe,
+            )
+        else:
+            feats = extract_meta_features(
+                bars_by_tf,
+                entry_timeframe=self._config.entry_timeframe,
+                trend_timeframe=self._config.trend_timeframe,
+            )
         if feats is None:
             return sig
 

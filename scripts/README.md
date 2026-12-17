@@ -14,6 +14,7 @@ To preserve 100% backward compatibility with active supervisors, scheduled tasks
 ## 2. Data Capture & Autonomous Model Maintenance
 - `record_l2.py` — Streams and persists partitioned Parquet L2 snapshots (`orderbook.50`) and trade ticks (`publicTrade`).
 - `sync_data.py` — Backfills historical OHLCV candles into `data_store/parquet/`.
+- `sync_derivatives_history.py` — Backfills 1 year of hourly Bybit Open Interest + 8h Funding Rates into `data_store/parquet/derivatives/`.
 - `auto_retrain_meta_labeler.py` — Purged K-Fold Walk-Forward Auto-Retrainer (`Shadow -> Promote`) for `config/meta_labeler_weights.json`.
 - `auto_rebalance_universe.py` — Screens and rotates the active watchlist universe based on rolling walk-forward performance.
 - `train_meta_labeler.py` — Initial OOS trainer for `MetaLabelerModel`.
