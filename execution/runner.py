@@ -86,7 +86,12 @@ def load_watchlist(path: Path | str) -> list[WatchlistEntry]:
 
 
 class WebhookAlerter:
-    """Optional async Discord/Telegram webhook alerter for fills, disconnects, and kill-switch events."""
+    """Optional async Discord/Telegram webhook alerter with smart silent delivery and alert-tier filtering."""
+
+    _CRITICAL_EVENTS: frozenset[str] = frozenset({"KILL_SWITCH", "DISCONNECT", "STATE_DRIFT"})
+    _FILL_EVENTS: frozenset[str] = frozenset({"FILL", "TRADE_CLOSED", "DAILY_DIGEST"})
+    _SILENT_EVENTS: frozenset[str] = frozenset({"TRAILING_SL"})
+    VALID_MODES: tuple[str, ...] = ("all", "fills", "critical")
 
     def __init__(
         self,
@@ -98,6 +103,7 @@ class WebhookAlerter:
         self._telegram_token = settings.telegram_bot_token.get_secret_value().strip()
         self._telegram_chat_id = settings.telegram_chat_id.strip()
         self._post_fn = post_fn or self._default_post
+        self._alert_mode: str = "all"
 
     @staticmethod
     def _default_post(url: str, payload: dict[str, Any]) -> Any:
@@ -111,8 +117,30 @@ class WebhookAlerter:
             or (self._telegram_token and self._telegram_chat_id)
         )
 
-    async def send(self, event_type: str, message: str) -> None:
+    @property
+    def alert_mode(self) -> str:
+        return self._alert_mode
+
+    def set_alert_mode(self, mode: str) -> str:
+        clean = mode.strip().lower()
+        if clean not in self.VALID_MODES:
+            raise ValueError(f"Unsupported alert mode {mode!r}; choose from {self.VALID_MODES}.")
+        self._alert_mode = clean
+        return self._alert_mode
+
+    def _should_deliver(self, event_type: str) -> bool:
+        ev = event_type.upper()
+        if self._alert_mode == "critical":
+            return ev in self._CRITICAL_EVENTS
+        if self._alert_mode == "fills":
+            return ev in self._CRITICAL_EVENTS or ev in self._FILL_EVENTS
+        return True
+
+    async def send(self, event_type: str, message: str, *, silent: bool | None = None) -> None:
         """Send an alert without ever raising into the trading event loop."""
+        if not self._should_deliver(event_type):
+            return
+        is_silent = (event_type.upper() in self._SILENT_EVENTS) if silent is None else bool(silent)
         formatted = f"[{event_type}] {message}"
         tasks: list[Any] = []
 
@@ -120,17 +148,22 @@ class WebhookAlerter:
             tasks.append(asyncio.to_thread(self._post_fn, self._discord_url, {"content": formatted}))
 
         if self._telegram_url:
-            payload = {"text": formatted}
+            payload: dict[str, Any] = {"text": formatted}
             if self._telegram_chat_id:
                 payload["chat_id"] = self._telegram_chat_id
+            if is_silent:
+                payload["disable_notification"] = True
             tasks.append(asyncio.to_thread(self._post_fn, self._telegram_url, payload))
         elif self._telegram_token and self._telegram_chat_id:
             url = f"https://api.telegram.org/bot{self._telegram_token}/sendMessage"
+            tg_payload: dict[str, Any] = {"chat_id": self._telegram_chat_id, "text": formatted}
+            if is_silent:
+                tg_payload["disable_notification"] = True
             tasks.append(
                 asyncio.to_thread(
                     self._post_fn,
                     url,
-                    {"chat_id": self._telegram_chat_id, "text": formatted},
+                    tg_payload,
                 )
             )
 
@@ -215,6 +248,7 @@ class LiveRunner:
         self._order_lock = asyncio.Lock()
         self._signal_batch_queue: list[dict[str, Any]] = []
         self._signal_batch_task: asyncio.Task[Any] | None = None
+        self._last_close_receipt_ts: dict[str, float] = {}
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -466,11 +500,12 @@ class LiveRunner:
 
     async def _on_private_execution(self, event: PrivateExecutionEvent) -> None:
         """Apply real-time private WebSocket execution and position updates under ``_order_lock``."""
+        closed_prev: Position | None = None
         async with self._order_lock:
             entry = self._symbol_to_entry.get(event.symbol)
             if event.event_type == "position" and event.position_qty is not None:
                 if abs(event.position_qty) <= 1e-12:
-                    self._positions.pop(event.symbol, None)
+                    closed_prev = self._positions.pop(event.symbol, None)
                     self._trailing_stop.clear_symbol(event.symbol)
                 elif entry is not None:
                     prev = self._positions.get(event.symbol)
@@ -499,6 +534,89 @@ class LiveRunner:
                 )
                 if hasattr(self._db, "log_fill"):
                     await self._db.log_fill(broker=event.broker, result=res)
+
+        if closed_prev is not None and not closed_prev.is_flat:
+            asyncio.create_task(
+                self._emit_trade_closed_receipt(event.broker, closed_prev, settle_delay_seconds=0.8),
+                name=f"close_receipt_{closed_prev.instrument.symbol}",
+            )
+
+    async def _emit_trade_closed_receipt(
+        self,
+        broker_name: str,
+        closed_pos: Position,
+        *,
+        settle_delay_seconds: float = 0.0,
+    ) -> None:
+        """Send an authoritative realized PnL receipt when a position closes (including server-side SL/TP)."""
+        symbol = closed_pos.instrument.symbol
+        now_mono = time.monotonic()
+        last_ts = self._last_close_receipt_ts.get(symbol, -999.0)
+        if now_mono - last_ts < 30.0:
+            return
+        self._last_close_receipt_ts[symbol] = now_mono
+
+        if settle_delay_seconds > 0:
+            await asyncio.sleep(settle_delay_seconds)
+
+        broker = self._brokers.get(broker_name.lower())
+        realized_pnl: float | None = None
+        exit_px: float = closed_pos.market_price
+        if broker is not None and hasattr(broker, "_ensure_http"):
+            try:
+                http = broker._ensure_http()
+                if hasattr(http, "get_closed_pnl"):
+                    resp = await asyncio.to_thread(
+                        http.get_closed_pnl,
+                        category="linear",
+                        symbol=symbol,
+                        limit=1,
+                    )
+                    rows = (resp.get("result") or {}).get("list") or []
+                    if rows:
+                        top = rows[0]
+                        realized_pnl = float(top.get("closedPnl") or 0.0)
+                        exit_px = float(top.get("avgExitPrice") or exit_px or 0.0)
+            except Exception as exc:
+                logger.debug("Closed PnL lookup skipped for %s: %s", symbol, exc)
+
+        if realized_pnl is None:
+            # Estimate from last known mark/SL if exchange closed-pnl endpoint unavailable
+            ref_exit = exit_px or closed_pos.stop_loss or closed_pos.avg_entry_price
+            exit_px = ref_exit
+            realized_pnl = (
+                (ref_exit - closed_pos.avg_entry_price) * closed_pos.quantity * closed_pos.instrument.contract_multiplier
+            )
+
+        if broker is not None:
+            try:
+                bal = await broker.get_account_balance()
+                self._broker_equities[broker_name.lower()] = float(bal.get("equity", 0.0))
+            except Exception:
+                pass
+        total_eq = sum(self._broker_equities.values())
+
+        entry_notional = max(closed_pos.instrument.notional_value(abs(closed_pos.quantity), closed_pos.avg_entry_price), 1e-8)
+        pnl_pct = (realized_pnl / entry_notional) * 100.0
+        hold_sec = max(0, int((utc_now() - closed_pos.updated_at).total_seconds()))
+        hold_str = f"{hold_sec // 3600}h {(hold_sec % 3600) // 60}m"
+        side_lbl = "LONG" if closed_pos.quantity > 0 else "SHORT"
+        outcome = "WIN" if realized_pnl >= 0 else "LOSS"
+
+        self._recent_events.appendleft(
+            {
+                "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                "type": f"CLOSED_{outcome}",
+                "symbol": symbol,
+                "detail": f"{side_lbl} Net ${realized_pnl:+.2f} ({pnl_pct:+.1f}%) @ {exit_px:.5g}",
+            }
+        )
+        msg = (
+            f"{symbol} {side_lbl} ({outcome}) | Net PnL: ${realized_pnl:+.2f} ({pnl_pct:+.2f}%)\n"
+            f"Entry: {closed_pos.avg_entry_price:.5g} -> Exit: {exit_px:.5g} | Qty: {abs(closed_pos.quantity):.4g} | Hold: {hold_str}\n"
+            f"Updated Equity: ${total_eq:,.2f}"
+        )
+        await self._alerter.send("TRADE_CLOSED", msg)
 
     async def handle_bar(self, bar: Bar, entry_df: pd.DataFrame) -> OrderResult | None:
         """Closed-candle pipeline: bar window -> Strategy -> RiskManager -> Broker -> StateDB."""
@@ -908,6 +1026,7 @@ class LiveRunner:
 
         all_discrepancies: list[dict[str, Any]] = []
         per_broker_discs: dict[str, list[dict[str, Any]]] = {}
+        closed_by_exchange: list[tuple[str, Position]] = []
 
         async with self._order_lock:
             new_positions: dict[str, Position] = {}
@@ -933,6 +1052,9 @@ class LiveRunner:
                         broker_discrepancies.append(
                             {"broker": name, "symbol": symbol, "local_qty": l_qty, "broker_qty": b_qty}
                         )
+                        if self._running and l_pos is not None and abs(b_qty) <= 1e-8 and abs(l_qty) > 1e-8:
+                            self._trailing_stop.clear_symbol(symbol)
+                            closed_by_exchange.append((name, l_pos))
                     if symbol in broker_map:
                         new_positions[symbol] = broker_map[symbol]
 
@@ -941,6 +1063,12 @@ class LiveRunner:
 
             self._positions = new_positions
             self._active_drift = list(all_discrepancies) if self._running else []
+
+        for brk_name, c_pos in closed_by_exchange:
+            asyncio.create_task(
+                self._emit_trade_closed_receipt(brk_name, c_pos, settle_delay_seconds=0.3),
+                name=f"close_receipt_rec_{c_pos.instrument.symbol}",
+            )
 
         for name, broker_discrepancies in per_broker_discs.items():
             brk = self._brokers[name]

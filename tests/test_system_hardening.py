@@ -205,6 +205,7 @@ class _SlowMakerBroker(BaseBroker):
         self.ask = 10.02
         self.amends: list[float] = []
         self.broker_positions: list[Position] = []
+        self.arm_fill_on_cancel = False
         self.fill_during_cancel = False
         self.order_gate: asyncio.Event | None = None
         self.sub_ob_calls = 0
@@ -310,9 +311,8 @@ class _SlowMakerBroker(BaseBroker):
         )
 
     async def cancel_order(self, broker_order_id: str, instrument: Instrument) -> bool:
-        if self.amends == []:
-            # Simulate last-millisecond fill arriving just as cancel hits matching engine when flag is armed
-            pass
+        if self.arm_fill_on_cancel:
+            self.fill_during_cancel = True
         return True
 
     async def cancel_all_orders(self, instrument=None) -> int:
@@ -334,20 +334,19 @@ async def test_maker_executor_dynamic_equity_cap_and_post_cancel_fill() -> None:
     brk = _SlowMakerBroker()
     brk.bid = 10.00
     brk.ask = 10.20
+    brk.arm_fill_on_cancel = True
     # 1.8 qty * $10.00 = $18.00 (right at 90% of $20 equity). Moving bid up to $10.05 -> $18.09 > $18.00 cap!
     order = OrderRequest(instrument=inst, side=Side.BUY, order_type=OrderType.MARKET, quantity=1.8)
     ex = MakerOrderExecutor(
-        MakerExecutionConfig(timeout_seconds=0.08, poll_interval_seconds=0.03, max_chase_bps=100.0),
+        MakerExecutionConfig(timeout_seconds=0.08, poll_interval_seconds=0.02, max_chase_bps=100.0),
         risk_manager=rm,
     )
 
-    async def _bump_bbo_and_fill_on_cancel() -> None:
+    async def _bump_bbo() -> None:
         await asyncio.sleep(0.01)
         brk.bid = 10.05  # Would exceed $18.00 dynamic equity cap -> amend must be skipped!
-        await asyncio.sleep(0.06)
-        brk.fill_during_cancel = True
 
-    task = asyncio.create_task(_bump_bbo_and_fill_on_cancel())
+    task = asyncio.create_task(_bump_bbo())
     res = await ex.execute(brk, order, equity=20.0)
     await task
 
@@ -408,7 +407,7 @@ async def test_inflight_reconcile_race_and_top_of_hour_signal_ranking(tmp_path: 
             max_daily_drawdown_pct=0.10,
         )
     )
-    db = StateDB(tmp_path / "race.db")
+    db = StateDB(tmp_path / "race.db", persistent=True)
     await db.initialize()
     runner = LiveRunner(
         settings=settings,
@@ -436,8 +435,11 @@ async def test_inflight_reconcile_race_and_top_of_hour_signal_ranking(tmp_path: 
         for s in syms
     ]
 
-    # Wait for batch window (0.08s) to rank and reserve the top 2 slots while order_gate is still closed
-    await asyncio.sleep(0.14)
+    # Wait for batch window (0.08s) + SQLite writes to rank and reserve the top 2 slots while order_gate is closed
+    for _ in range(40):
+        if len(runner._inflight_orders) >= 2:
+            break
+        await asyncio.sleep(0.05)
     assert set(runner._inflight_orders.keys()) == {"HIGH1USDT", "HIGH2USDT"}
 
     # Trigger 5s reconciliation while both orders are still resting in-flight (broker has 0 positions)
