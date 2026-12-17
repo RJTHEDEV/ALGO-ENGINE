@@ -147,9 +147,60 @@ instruments:
     contract_multiplier: 1.0
     timeframe: 1h
 
-  # --- Uncomment below once your IBKR Paper Account is active (port 7497 / 4002) ---
+  # --- Backtested 1-Year Profitable IBKR Equities & Futures ---
+  # Uncomment once IBKR Paper activates or IBKR Live is funded ($100+ for AAL/VALE/SNAP, $250+ for INTC/BAC/XLF, $2,500+ for MES/MGC)
   # - broker: ibkr
-  #   symbol: SPY
+  #   symbol: INTC        # 1Y: +86.7% LongOnly (PF 6.00) | +128.0% L/S (PF 5.26) | ~$54/sh
+  #   exchange: SMART
+  #   currency: USD
+  #   asset_class: EQUITY
+  #   tick_size: 0.01
+  #   qty_step: 1.0
+  #   contract_multiplier: 1.0
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: AAL         # 1Y: +14.1% LongOnly (PF 1.99) | +16.8% L/S (PF 1.66) | ~$12/sh
+  #   exchange: SMART
+  #   currency: USD
+  #   asset_class: EQUITY
+  #   tick_size: 0.01
+  #   qty_step: 1.0
+  #   contract_multiplier: 1.0
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: VALE        # 1Y: +9.1% LongOnly (PF 1.57) | +13.0% L/S (PF 1.46) | ~$9.50/sh
+  #   exchange: SMART
+  #   currency: USD
+  #   asset_class: EQUITY
+  #   tick_size: 0.01
+  #   qty_step: 1.0
+  #   contract_multiplier: 1.0
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: SNAP        # 1Y: +2.5% LongOnly (PF 1.13) | +11.5% L/S (PF 1.32) | ~$5.30/sh
+  #   exchange: SMART
+  #   currency: USD
+  #   asset_class: EQUITY
+  #   tick_size: 0.01
+  #   qty_step: 1.0
+  #   contract_multiplier: 1.0
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: XLF         # 1Y: +1.6% LongOnly (3.9% DD, PF 1.26) | ~$53/sh
+  #   exchange: SMART
+  #   currency: USD
+  #   asset_class: EQUITY
+  #   tick_size: 0.01
+  #   qty_step: 1.0
+  #   contract_multiplier: 1.0
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: BAC         # 1Y: +1.6% LongOnly (7.0% DD, PF 1.17) | ~$45/sh
   #   exchange: SMART
   #   currency: USD
   #   asset_class: EQUITY
@@ -167,3 +218,15 @@ instruments:
   #   qty_step: 1.0
   #   contract_multiplier: 5.0
   #   expiry: "202703"
+  #   timeframe: 1h
+  #
+  # - broker: ibkr
+  #   symbol: MGC
+  #   exchange: COMEX
+  #   currency: USD
+  #   asset_class: FUTURE
+  #   tick_size: 0.10
+  #   qty_step: 1.0
+  #   contract_multiplier: 10.0
+  #   expiry: "202704"
+  #   timeframe: 1h
