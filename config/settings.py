@@ -114,6 +114,16 @@ class Settings(BaseSettings):
         le=10.0,
         description="Empirical average-win / average-loss payoff ratio used in Fractional Kelly sizing.",
     )
+    beta_hedge_enabled: bool = Field(
+        default=False,
+        description="Enable automatic BTCUSDT crash-beta overlay hedge when Deribit DVOL enters TAIL_STRESS.",
+    )
+    beta_hedge_ratio: float = Field(
+        default=0.70,
+        gt=0.0,
+        le=1.0,
+        description="Fraction of net unhedged portfolio dollar BTC-beta neutralized during TAIL_STRESS.",
+    )
 
     # --- Storage & execution ---
     watchlist_path: Path = Field(default=Path("config/watchlist.yaml"))

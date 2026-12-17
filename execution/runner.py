@@ -49,6 +49,7 @@ from execution.telegram_control import TelegramController
 from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.alpha_decay import CUSUMAlphaDecayGuard
+from risk.beta_hedge import BetaHedgeConfig, PortfolioBetaHedger
 from risk.manager import RiskDecision, RiskManager
 from risk.pipeline import OrderSizingPipeline
 from strategy.base import BaseStrategy
@@ -281,6 +282,13 @@ class LiveRunner:
         self._sentiment_cache: dict[str, tuple[float, SentimentSnapshot]] = {}
         self._dvol_client: DeribitDVOLClient = DeribitDVOLClient()
         self._market_breadth: MarketBreadthSnapshot | None = None
+        self._beta_hedger: PortfolioBetaHedger = PortfolioBetaHedger(
+            risk_manager,
+            BetaHedgeConfig(
+                enabled=settings.beta_hedge_enabled,
+                hedge_ratio=settings.beta_hedge_ratio,
+            ),
+        )
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -1166,6 +1174,70 @@ class LiveRunner:
                 results.append(res)
         return results
 
+    async def _evaluate_beta_hedge(self) -> OrderResult | None:
+        """Evaluate BTCUSDT crash-beta overlay hedge; every order is gated by RiskManager inside the hedger."""
+        broker = self._brokers.get("bybit")
+        if broker is None or not hasattr(broker, "get_market_snapshot"):
+            return None
+        hedge_inst = self._beta_hedger.hedge_instrument
+        hedge_sym = hedge_inst.symbol
+        if hedge_sym in self._inflight_orders:
+            return None
+        dvol = self._dvol_client.latest
+        regime = dvol.regime if dvol is not None else "UNKNOWN"
+
+        snap = await broker.get_market_snapshot(hedge_inst)
+        mark = float(snap.get("last") or 0.0)
+        bars_by_sym: dict[str, pd.DataFrame] = {}
+        for e in self._entries:
+            sm = self._streams.get(e.broker)
+            if sm is not None:
+                df = sm.get_dataframe(e.instrument, e.timeframe)
+                if not df.empty:
+                    bars_by_sym[e.instrument.symbol] = df
+        equity = sum(self._broker_equities.values())
+
+        order, decision, _snap = self._beta_hedger.evaluate_hedge(
+            equity=equity,
+            open_positions=list(self._positions.values()),
+            hedge_mark_price=mark,
+            dvol_regime=regime,
+            bars_by_symbol=bars_by_sym,
+        )
+        if decision is not None and not decision.approved:
+            logger.info("Beta hedge order rejected by RiskManager: %s", decision.reason)
+            return None
+        if order is None:
+            return None
+
+        async with self._order_lock:
+            self._inflight_orders[hedge_sym] = order
+        try:
+            result = await broker.place_order(order)
+        except Exception as exc:
+            logger.error("Beta hedge execution failed: %s", exc)
+            await self._log_order(
+                broker_name=broker.name,
+                order=order,
+                status=OrderStatus.REJECTED,
+                risk_reason=f"BROKER_ERROR: {str(exc)[:120]}",
+            )
+            return None
+        finally:
+            async with self._order_lock:
+                self._inflight_orders.pop(hedge_sym, None)
+
+        await self._log_order(broker_name=broker.name, order=order, result=result, risk_reason="APPROVED")
+        if result.filled_qty > 0 and hasattr(self._db, "log_fill"):
+            await self._db.log_fill(broker=broker.name, result=result)
+        tag = "UNWIND" if order.reduce_only else "HEDGE"
+        detail = f"{tag} {order.side.value} {order.quantity} BTCUSDT @ ~{mark:.1f} (DVOL {regime})"
+        self._recent_events.appendleft(
+            {"ts": utc_now().strftime("%Y-%m-%d %H:%M"), "type": "BETA_HEDGE", "symbol": hedge_sym, "detail": detail}
+        )
+        await self._alerter.send("BETA_HEDGE", detail)
+        return result
+
     async def _ratchet_open_stops_intrabar(self) -> None:
         """Evaluate intra-hour +1.5R breakeven & ATR trailing stops every heartbeat using live L2 mid-price."""
         if not self._trailing_stop.config.enabled or not self._positions:
@@ -1292,6 +1364,11 @@ class LiveRunner:
             await self._ratchet_open_stops_intrabar()
             if self._stat_arb_pod is not None and not self._entries_paused:
                 await self._evaluate_stat_arb_pod()
+            if self._beta_hedger.config.enabled:
+                try:
+                    await self._evaluate_beta_hedge()
+                except Exception as exc:
+                    logger.warning("Beta hedge evaluation failed: %s", exc)
 
         batch_fn = getattr(self._db, "save_states_batch", None)
         save_fn = getattr(self._db, "save_state", None) or getattr(self._db, "set_state", None)
@@ -1404,6 +1481,10 @@ class LiveRunner:
                     "evaluated": int(getattr(self._strategy, "signals_evaluated", 0)),
                     "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
                     "tg_enabled": bool(self._telegram_controller.enabled),
+                }
+                state_batch["beta_hedge"] = {
+                    "enabled": self._beta_hedger.config.enabled,
+                    **self._beta_hedger.latest_snapshot.to_dict(),
                 }
                 state_batch["shadow_leaderboard"] = self._shadow_arena.leaderboard()
                 state_batch["alpha_decay_state"] = self._alpha_decay.export_state()

@@ -54,6 +54,10 @@ class RiskConfig(BaseModel):
     target_annual_vol: float = Field(default=0.80, gt=0.05, le=3.0)
     kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
     kelly_payoff_ratio: float = Field(default=1.65, gt=0.1, le=10.0)
+    allow_beta_hedge_overlay_slot: bool = Field(
+        default=True,
+        description="Permit at most 1 verified counter-directional risk_beta_hedge leg above max_open_positions (still bounded by leverage & notional caps).",
+    )
 
     @property
     def max_daily_loss_pct(self) -> float:
@@ -636,7 +640,21 @@ class RiskManager:
         # 4. Open positions count limit & directional concentration cap (for new non-reduce-only symbols)
         active_positions = [p for p in open_positions if not p.is_flat]
         active_symbols = {p.instrument.symbol for p in active_positions}
-        if not order.reduce_only and order.instrument.symbol not in active_symbols:
+        net_other_signed_notional = sum(
+            (1.0 if p.quantity > 0 else -1.0) * p.notional_value
+            for p in active_positions
+            if p.instrument.symbol != order.instrument.symbol
+        )
+        is_verified_counter_hedge = (
+            self._config.allow_beta_hedge_overlay_slot
+            and order.strategy_id == "risk_beta_hedge"
+            and len(active_symbols) <= self._config.max_open_positions
+            and (
+                (order.side == Side.SELL and net_other_signed_notional > 0.0)
+                or (order.side == Side.BUY and net_other_signed_notional < 0.0)
+            )
+        )
+        if not order.reduce_only and order.instrument.symbol not in active_symbols and not is_verified_counter_hedge:
             if len(active_symbols) >= self._config.max_open_positions:
                 return RiskDecision(
                     approved=False,
