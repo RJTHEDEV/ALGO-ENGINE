@@ -372,7 +372,23 @@ class BybitAdapter(BaseBroker):
                 params["tpslMode"] = "Full"
                 params["tpOrderType"] = "Market"
 
-        resp = await asyncio.to_thread(http.place_order, **params)
+        try:
+            resp = await asyncio.to_thread(http.place_order, **params)
+        except Exception as exc:
+            logger.warning("Bybit place_order rejected %s (%s): %s", order.instrument.symbol, order.side.value, exc)
+            return OrderResult(
+                client_order_id=order.client_order_id,
+                broker_order_id="",
+                instrument=order.instrument,
+                side=order.side,
+                order_type=order.order_type,
+                quantity=rounded_qty,
+                limit_price=rounded_limit,
+                stop_price=rounded_stop,
+                status=OrderStatus.REJECTED,
+                timestamp=utc_now(),
+                raw={"error": str(exc)},
+            )
         result = resp.get("result", {})
         ret_code = int(resp.get("retCode", 0) or 0)
         status = OrderStatus.SUBMITTED if ret_code == 0 else OrderStatus.REJECTED

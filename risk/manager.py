@@ -369,7 +369,19 @@ class RiskManager:
         else:
             raw_qty = notional_cap_qty
 
-        return instrument.round_qty(raw_qty)
+        qty = instrument.round_qty(raw_qty)
+        # Enforce Bybit linear perp $5.00 minimum order notional cleanly before submission
+        if instrument.asset_class == AssetClass.CRYPTO_PERP and equity >= 8.0 and qty > 0:
+            min_notional_usd = 5.50
+            unit_notional = entry_price * instrument.contract_multiplier
+            if qty * unit_notional < min_notional_usd:
+                step = max(instrument.qty_step, 1e-8)
+                min_lot_qty = instrument.round_qty(((min_notional_usd / unit_notional) // step + 1) * step)
+                if min_lot_qty * unit_notional <= self.effective_max_position_notional(equity) * 1.0001:
+                    qty = min_lot_qty
+                else:
+                    return 0.0
+        return qty
 
     def compute_correlation_scale(
         self,

@@ -1027,6 +1027,22 @@ class LiveRunner:
                     result = await self._maker_executor.execute(broker, decision.order)
             else:
                 result = await broker.place_order(decision.order)
+        except Exception as exc:
+            logger.error("Order execution failed for %s: %s", symbol, exc)
+            async with self._order_lock:
+                self._inflight_orders.pop(symbol, None)
+                if prev_pos is not None:
+                    self._positions[symbol] = prev_pos
+                else:
+                    self._positions.pop(symbol, None)
+            self._last_symbol_note[symbol] = "EXEC_ERR"
+            await self._log_order(
+                broker_name=broker.name,
+                order=decision.order,
+                status=OrderStatus.REJECTED,
+                risk_reason=f"BROKER_ERROR: {str(exc)[:120]}",
+            )
+            return None
         finally:
             async with self._order_lock:
                 self._inflight_orders.pop(symbol, None)

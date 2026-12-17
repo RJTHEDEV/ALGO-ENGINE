@@ -616,7 +616,14 @@ def _build_risk_events_panel(data: dict[str, Any], *, max_rows: int = 8) -> Pane
     shown = 0
     for ev in (data.get("recent_events") or [])[:4]:
         ev_type = str(ev.get("type", "EVENT"))
-        badge = "[cyan]TRAIL_SL[/cyan]" if ev_type == "TRAILING_SL" else "[bold red]STATE_DRIFT[/bold red]"
+        if ev_type == "TRAILING_SL":
+            badge = "[cyan]TRAIL_SL[/cyan]"
+        elif ev_type == "CLOSED_WIN":
+            badge = "[bold green]CLOSED_WIN[/bold green]"
+        elif ev_type == "CLOSED_LOSS":
+            badge = "[bold red]CLOSED_LOSS[/bold red]"
+        else:
+            badge = f"[bold red]{ev_type[:12]}[/bold red]"
         t.add_row(
             str(ev.get("ts", ""))[5:16],
             str(ev.get("symbol", "")).replace("USDT", ""),
