@@ -182,6 +182,8 @@ class LiveRunner:
         self._recent_events: deque[dict[str, str]] = deque(maxlen=8)
         self._lead_lag_watcher: CrossVenueLeadLagWatcher | None = None
         self._entries_paused: bool = False
+        self._active_drift: list[dict[str, Any]] = []
+        self._last_symbol_note: dict[str, str] = {}
         self._telegram_controller: TelegramController = TelegramController(settings, self)
 
         self._entries: list[WatchlistEntry] = []
@@ -512,7 +514,9 @@ class LiveRunner:
         )
         if signal_obj is None:
             return None
+        self._last_symbol_note[symbol] = signal_obj.action.value
         if self._entries_paused and signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
+            self._last_symbol_note[symbol] = "PAUSED"
             logger.info("Entries PAUSED: skipping %s %s signal.", signal_obj.action.value, symbol)
             return None
         t_sig_ns = time.perf_counter_ns()
@@ -625,6 +629,7 @@ class LiveRunner:
                 )
 
             if not decision.approved or decision.order is None:
+                self._last_symbol_note[symbol] = str(decision.reason).split(":", 1)[0].strip()[:14]
                 logger.warning("Order rejected by RiskManager: %s", decision.reason)
                 await self._log_order(
                     broker_name=broker.name,
@@ -694,6 +699,16 @@ class LiveRunner:
                 self._trailing_stop.clear_symbol(symbol)
             if hasattr(self._db, "log_fill"):
                 await self._db.log_fill(broker=broker.name, result=result)
+            if result.avg_fill_price > 0 and self._running:
+                asyncio.create_task(
+                    self._capture_post_fill_markout(
+                        stream_mgr=stream_mgr,
+                        symbol=symbol,
+                        side=result.side.value,
+                        fill_price=result.avg_fill_price,
+                    ),
+                    name=f"markout_{symbol}",
+                )
             tag = "EXIT" if decision.order.reduce_only else "ENTRY"
             notional = result.instrument.notional_value(result.filled_qty, result.avg_fill_price)
             sl_str = f" | SL={decision.order.stop_loss}" if decision.order.stop_loss else ""
@@ -755,7 +770,37 @@ class LiveRunner:
                         )
 
         self._positions = new_positions
+        self._active_drift = list(all_discrepancies) if self._running else []
         return all_discrepancies
+
+    async def _capture_post_fill_markout(
+        self,
+        *,
+        stream_mgr: LiveStreamManager,
+        symbol: str,
+        side: str,
+        fill_price: float,
+    ) -> None:
+        """Sample live L2 mid-price at 1s, 5s, and 30s post-fill to track adverse selection."""
+        try:
+            prices: dict[int, float | None] = {}
+            elapsed = 0.0
+            for target_s in (1, 5, 30):
+                await asyncio.sleep(max(0.0, target_s - elapsed))
+                elapsed = float(target_s)
+                book = stream_mgr.get_orderbook(symbol)
+                prices[target_s] = book.mid_price if book is not None and book.mid_price > 0 else None
+            self._metrics.record_adverse_selection_markout(
+                side=side,
+                fill_price=fill_price,
+                price_1s=prices.get(1),
+                price_5s=prices.get(5),
+                price_30s=prices.get(30),
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
     async def emit_heartbeat(self, status: str = "OK", message: str = "") -> None:
         """Record periodic health heartbeats for each broker and alert on disconnects."""
@@ -807,11 +852,13 @@ class LiveRunner:
                 toxs: list[float] = []
                 lls: list[float] = []
                 per_sym_obi: dict[str, float] = {}
+                per_sym_matrix: dict[str, dict[str, Any]] = {}
                 for e in self._entries:
                     sm = self._streams.get(e.broker)
                     if sm is None:
                         continue
-                    micro = sm.get_microstructure(e.instrument.symbol)
+                    sym = e.instrument.symbol
+                    micro = sm.get_microstructure(sym)
                     if micro is not None:
                         if micro.is_feed_stale:
                             stale_l2 += 1
@@ -820,7 +867,16 @@ class LiveRunner:
                         obis.append(micro.obi)
                         toxs.append(micro.toxicity_score)
                         lls.append(micro.lead_lag_dislocation_bps)
-                        per_sym_obi[e.instrument.symbol] = round(micro.obi, 3)
+                        per_sym_obi[sym] = round(micro.obi, 3)
+                        per_sym_matrix[sym] = {
+                            "sprd": round(micro.spread_bps, 2),
+                            "obi": round(micro.obi, 2),
+                            "cvd": round(micro.cvd, 1),
+                            "tox": round(micro.toxicity_score, 2),
+                            "ll": round(micro.lead_lag_dislocation_bps, 1),
+                            "stale": bool(micro.is_feed_stale),
+                            "note": self._last_symbol_note.get(sym, ""),
+                        }
 
                 await save_fn(
                     "l2_telemetry",
@@ -832,8 +888,10 @@ class LiveRunner:
                         "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
                         "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
                         "per_sym_obi": per_sym_obi,
+                        "per_sym": per_sym_matrix,
                     },
                 )
+                await save_fn("active_drift", self._active_drift)
 
                 # Persist execution latency, maker fill ratio, amends, pulls & markouts
                 m_sum = dict(self._metrics.summary())
