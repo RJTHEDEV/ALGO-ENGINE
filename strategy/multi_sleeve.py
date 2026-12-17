@@ -14,6 +14,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from core.models import Instrument, Position, Signal, SignalAction, ensure_utc
+from strategy.beta_neutral_stat_arb import BetaNeutralStatArbConfig, BetaNeutralStatArbStrategy
 from strategy.cross_sectional import CrossSectionalConfig, CrossSectionalMomentumStrategy
 from strategy.funding_basis_arb import (
     BasisMarketSnapshot,
@@ -29,11 +30,12 @@ class MultiSleeveConfig(BaseModel):
     strategy_id: str = "multi_sleeve_coordinator"
     enable_cross_sectional: bool = True
     enable_carry: bool = True
-    cs_rebalance_hours: int = Field(default=24, ge=1)
+    cs_rebalance_hours: int = Field(default=12, ge=1)
     cs_top_k: int = Field(default=2, ge=1)
     cs_bottom_k: int = Field(default=2, ge=1)
-    cs_lookback_bars: int = Field(default=72, ge=12)
-    base_sleeve_risk_pct: float = Field(default=0.03, gt=0.0, le=0.25)
+    cs_lookback_bars: int = Field(default=120, ge=24)
+    use_beta_neutral_stat_arb: bool = True
+    base_sleeve_risk_pct: float = Field(default=0.025, gt=0.0, le=0.25)
 
 
 class MultiSleeveCoordinator:
@@ -47,12 +49,25 @@ class MultiSleeveCoordinator:
     ) -> None:
         self._config = config or MultiSleeveConfig()
         self._allocator = regime_allocator or RegimeAllocator()
-        self._cs = CrossSectionalMomentumStrategy(
-            CrossSectionalConfig(
-                lookback_bars=self._config.cs_lookback_bars,
-                top_k=self._config.cs_top_k,
-                bottom_k=self._config.cs_bottom_k,
-                target_risk_pct=self._config.base_sleeve_risk_pct,
+        self._cs: Any = (
+            BetaNeutralStatArbStrategy(
+                BetaNeutralStatArbConfig(
+                    momentum_lookback_bars=self._config.cs_lookback_bars,
+                    beta_lookback_bars=self._config.cs_lookback_bars,
+                    top_k=self._config.cs_top_k,
+                    bottom_k=self._config.cs_bottom_k,
+                    rebalance_hours=self._config.cs_rebalance_hours,
+                    target_risk_pct=self._config.base_sleeve_risk_pct,
+                )
+            )
+            if self._config.use_beta_neutral_stat_arb
+            else CrossSectionalMomentumStrategy(
+                CrossSectionalConfig(
+                    lookback_bars=self._config.cs_lookback_bars,
+                    top_k=self._config.cs_top_k,
+                    bottom_k=self._config.cs_bottom_k,
+                    target_risk_pct=self._config.base_sleeve_risk_pct,
+                )
             )
         )
         self._carry = FundingBasisArbStrategy(FundingBasisArbConfig())

@@ -27,6 +27,7 @@ from execution.runner import LiveRunner, WatchlistEntry, WebhookAlerter, load_wa
 from execution.state_db import StateDB
 from risk.manager import RiskConfig, RiskManager
 from strategy.base import BaseStrategy
+from strategy.beta_neutral_stat_arb import BetaNeutralStatArbConfig, BetaNeutralStatArbStrategy
 from strategy.crypto_algos import (
     SupertrendADXConfig,
     SupertrendADXStrategy,
@@ -170,6 +171,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable the Meta-Labeling chop filter.",
     )
     parser.add_argument(
+        "--statarb-pod",
+        action="store_true",
+        default=False,
+        help="Enable Pod B (Beta-Neutral Cross-Sectional Stat-Arb) alongside the primary trend sleeve.",
+    )
+    parser.add_argument(
         "--watchlist",
         type=Path,
         default=None,
@@ -286,6 +293,7 @@ async def run_live_or_paper_mode(
     strategy_name: str = "mtf",
     use_maker: bool = False,
     use_meta_filter: bool = False,
+    enable_statarb_pod: bool = False,
 ) -> int:
     brokers = _build_brokers_for_watchlist(settings, entries)
     if not brokers:
@@ -334,6 +342,19 @@ async def run_live_or_paper_mode(
             update={"enable_l2_streams": True, "enable_lead_lag_guard": True}
         )
 
+    stat_arb_pod = (
+        BetaNeutralStatArbStrategy(
+            BetaNeutralStatArbConfig(
+                timeframe=timeframe,
+                target_risk_pct=min(0.025, settings.risk_max_risk_per_trade_pct),
+            )
+        )
+        if enable_statarb_pod
+        else None
+    )
+    if stat_arb_pod is not None:
+        logger.info("Pod B (Beta-Neutral Cross-Sectional Stat-Arb) ENABLED alongside primary strategy.")
+
     runner = LiveRunner(
         settings=settings,
         brokers=brokers,
@@ -343,6 +364,7 @@ async def run_live_or_paper_mode(
         state_db=state_db,
         alerter=alerter,
         maker_executor=maker_executor,
+        stat_arb_pod=stat_arb_pod,
     )
     if maker_executor is not None and "bybit" in runner._streams:
         maker_executor._stream_manager = runner._streams["bybit"]
@@ -403,6 +425,7 @@ def main(
                 strategy_name=args.strategy,
                 use_maker=use_maker,
                 use_meta_filter=use_meta,
+                enable_statarb_pod=bool(args.statarb_pod),
             )
         )
 
@@ -418,6 +441,7 @@ def main(
                 strategy_name=args.strategy,
                 use_maker=use_maker,
                 use_meta_filter=use_meta,
+                enable_statarb_pod=bool(args.statarb_pod),
             )
         )
 

@@ -195,6 +195,7 @@ class LiveRunner:
         trade_logger: Any | None = None,
         alerter: WebhookAlerter | None = None,
         maker_executor: Any | None = None,
+        stat_arb_pod: Any | None = None,
     ) -> None:
         if brokers:
             self._brokers: dict[str, BaseBroker] = {k.lower(): v for k, v in brokers.items()}
@@ -209,6 +210,7 @@ class LiveRunner:
         self._db: Any = state_db or trade_logger or StateDB(settings.execution_sqlite_path)
         self._alerter = alerter or WebhookAlerter(settings)
         self._maker_executor = maker_executor
+        self._stat_arb_pod = stat_arb_pod
         self._trailing_stop = TrailingStopManager(
             TrailingStopConfig(enabled=settings.trailing_stop_enabled)
         )
@@ -1142,6 +1144,57 @@ class LiveRunner:
 
         return all_discrepancies
 
+    async def _evaluate_stat_arb_pod(self) -> list[OrderResult]:
+        """Run Beta-Neutral Cross-Sectional Stat-Arb Pod B rebalance on schedule, gated by RiskManager."""
+        if self._stat_arb_pod is None or not self._stat_arb_pod.should_rebalance(utc_now()):
+            return []
+        instruments: dict[str, Instrument] = {}
+        bars_by_sym: dict[str, pd.DataFrame] = {}
+        for e in self._entries:
+            sm = self._streams.get(e.broker)
+            if sm is None:
+                continue
+            df = sm.get_dataframe(e.instrument, e.timeframe)
+            if not df.empty:
+                instruments[e.instrument.symbol] = e.instrument
+                bars_by_sym[e.instrument.symbol] = df
+        if not bars_by_sym:
+            return []
+
+        now = utc_now()
+        signals = self._stat_arb_pod.generate_rebalance_signals(
+            instruments=instruments,
+            bars_by_symbol=bars_by_sym,
+            open_positions=self.positions,
+            timestamp=now,
+        )
+        results: list[OrderResult] = []
+        for sig in signals:
+            sym = sig.instrument.symbol
+            df = bars_by_sym.get(sym)
+            if df is None or df.empty:
+                continue
+            last_row = df.iloc[-1]
+            bar = Bar(
+                timestamp=last_row["timestamp"].to_pydatetime(),
+                open=float(last_row["open"]),
+                high=float(last_row["high"]),
+                low=float(last_row["low"]),
+                close=float(last_row["close"]),
+                volume=float(last_row["volume"]),
+                instrument=sig.instrument,
+                timeframe=self._symbol_to_entry[sym].timeframe,
+            )
+            res = await self._execute_signal(
+                bar=bar,
+                entry_df=df,
+                signal_obj=sig,
+                t_sig_ns=time.perf_counter_ns(),
+            )
+            if res is not None:
+                results.append(res)
+        return results
+
     async def _ratchet_open_stops_intrabar(self) -> None:
         """Evaluate intra-hour +1.5R breakeven & ATR trailing stops every heartbeat using live L2 mid-price."""
         if not self._trailing_stop.config.enabled or not self._positions:
@@ -1266,6 +1319,8 @@ class LiveRunner:
 
         if self._running and status == "OK":
             await self._ratchet_open_stops_intrabar()
+            if self._stat_arb_pod is not None and not self._entries_paused:
+                await self._evaluate_stat_arb_pod()
 
         batch_fn = getattr(self._db, "save_states_batch", None)
         save_fn = getattr(self._db, "save_state", None) or getattr(self._db, "set_state", None)
