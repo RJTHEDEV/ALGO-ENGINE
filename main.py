@@ -36,6 +36,7 @@ from strategy.crypto_algos import (
     TrendPullbackStrategy,
 )
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
+from strategy.meta_labeler import MetaLabeledStrategy, MetaLabelerModel, MetaLabelFilterConfig
 from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
@@ -147,6 +148,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--taker",
         action="store_true",
         help="Disable maker pegging and submit direct market/taker orders instead.",
+    )
+    parser.add_argument(
+        "--meta-filter",
+        action="store_true",
+        default=True,
+        help="Wrap active strategy with the OOS-validated Meta-Labeling chop filter (enabled by default).",
+    )
+    parser.add_argument(
+        "--no-meta-filter",
+        action="store_true",
+        help="Disable the Meta-Labeling chop filter.",
     )
     parser.add_argument(
         "--watchlist",
@@ -264,6 +276,7 @@ async def run_live_or_paper_mode(
     *,
     strategy_name: str = "mtf",
     use_maker: bool = False,
+    use_meta_filter: bool = False,
 ) -> int:
     brokers = _build_brokers_for_watchlist(settings, entries)
     if not brokers:
@@ -272,6 +285,21 @@ async def run_live_or_paper_mode(
 
     timeframe = entries[0].timeframe if entries else "1h"
     strategy = _build_strategy(strategy_name, timeframe, settings)
+    if use_meta_filter:
+        weights_path = Path("config/meta_labeler_weights.json")
+        if weights_path.exists():
+            model = MetaLabelerModel.load(weights_path)
+            strategy = MetaLabeledStrategy(
+                strategy,
+                model,
+                MetaLabelFilterConfig(
+                    base_risk_pct=settings.risk_max_risk_per_trade_pct,
+                    entry_timeframe=timeframe,
+                ),
+            )
+            logger.info("Meta-Labeling chop filter enabled (loaded %s).", weights_path)
+        else:
+            logger.warning("--meta-filter requested but %s not found; running unfiltered.", weights_path)
     risk_manager = RiskManager(RiskConfig.from_settings(settings))
     state_db = StateDB(settings.execution_sqlite_path)
     alerter = WebhookAlerter(settings)
@@ -358,13 +386,31 @@ def main(
             )
             return 1
         use_maker = bool(args.maker and not args.taker)
-        return asyncio.run(run_live_or_paper_mode(cfg, entries, strategy_name=args.strategy, use_maker=use_maker))
+        use_meta = bool(args.meta_filter and not args.no_meta_filter)
+        return asyncio.run(
+            run_live_or_paper_mode(
+                cfg,
+                entries,
+                strategy_name=args.strategy,
+                use_maker=use_maker,
+                use_meta_filter=use_meta,
+            )
+        )
 
     if args.mode == "live":
         if not confirm_live_mode(cfg, input_fn=input_fn):
             return 1
         use_maker = bool(args.maker and not args.taker)
-        return asyncio.run(run_live_or_paper_mode(cfg, entries, strategy_name=args.strategy, use_maker=use_maker))
+        use_meta = bool(args.meta_filter and not args.no_meta_filter)
+        return asyncio.run(
+            run_live_or_paper_mode(
+                cfg,
+                entries,
+                strategy_name=args.strategy,
+                use_maker=use_maker,
+                use_meta_filter=use_meta,
+            )
+        )
 
     return 1
 

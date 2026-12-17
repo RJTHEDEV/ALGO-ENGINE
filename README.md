@@ -51,7 +51,9 @@ Algo-engine/
 │   ├── cross_sectional.py     # Market-neutral cross-sectional relative-strength Long/Short ranker
 │   ├── microstructure_flow.py # Regime-aware OBI + CVD divergence + liquidation-cascade exhaustion strategy
 │   ├── funding_basis_arb.py   # Delta-neutral spot/perp funding & basis carry strategy with delta-drift rebalancing
-│   └── regime_allocator.py    # Live market regime classifier (TREND / CHOP / CASCADE) & dynamic sleeve weight allocator
+│   ├── regime_allocator.py    # Live market regime classifier (TREND / CHOP / CASCADE) & dynamic sleeve weight allocator
+│   ├── meta_labeler.py        # Out-of-sample L2-regularized Meta-Labeling chop filter (P(win) gating & conviction sizing)
+│   └── multi_sleeve.py        # Live Multi-Sleeve Coordinator (Trend + Cross-Sectional L/S + Spot/Perp Carry)
 ├── risk/
 │   └── manager.py             # Auto-compounding sizing, 2-per-direction cap, drawdown throttle, correlation scaling, microstructure gate & kill switch
 ├── backtest/
@@ -71,12 +73,14 @@ Algo-engine/
 │   ├── verify_l2.py           # Live read-only Bybit L2 orderbook.50, trade tape & Binance lead-lag smoke test
 │   ├── restore_sls.py         # One-shot safety utility to attach 2.5x ATR server-side SLs to any unprotected positions
 │   ├── backtest_institutional.py # Benchmark suite for L2 replay, real 60d funding carry, RegimeAllocator & drawdown throttle
+│   ├── train_meta_labeler.py  # Walk-forward 60/40 OOS trainer for config/meta_labeler_weights.json
+│   ├── auto_rebalance_universe.py # Weekly walk-forward universe rebalancer (KEEP / PROMOTE / BENCH + IBKR multi-asset)
 │   ├── sync_data.py           # Incremental Parquet sync & gap health table
 │   ├── panic_flatten.py       # One-command emergency cancel-all & flatten-all
 │   ├── daily_digest.py        # Live SQLite telemetry digest (optional Discord/Telegram webhook)
 │   ├── verify_connections.py  # Paper/testnet connectivity smoke test
 │   └── ...                    # Universe screening, 12-strategy benchmark, portfolio & leverage sweep scripts
-└── tests/                     # 85-test pytest suite (unit + async integration + decoupling AST audit)
+└── tests/                     # 90-test pytest suite (unit + async integration + decoupling AST audit)
 ```
 
 ---
