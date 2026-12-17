@@ -38,6 +38,7 @@ import requests
 from config.settings import Settings
 from core.models import OrderType, Position, Side, utc_now
 from risk.manager import RiskManager
+from strategy.crypto_algos import compute_pair_scanner_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -882,38 +883,62 @@ class TelegramController:
 
     def _cmd_radar(self) -> str:
         r = self._runner
-        rows: list[tuple[float, str, float, float, float, float, str]] = []
+        rows: list[tuple[int, float, str, str, float, str, float, float]] = []
         notes = getattr(r, "_last_symbol_note", {})
+        prio_map = {
+            "IN_LONG": 0,
+            "IN_SHORT": 0,
+            "READY_LONG": 1,
+            "READY_SHORT": 1,
+            "WAIT_LONG": 2,
+            "WAIT_SHORT": 2,
+            "MID_TREND": 3,
+            "CHOP": 4,
+        }
         for e in r._entries:
             sym = e.instrument.symbol
             sm = r._streams.get(e.broker)
-            micro = sm.get_microstructure(sym) if sm is not None else None
-            if micro is None:
+            if sm is None:
                 continue
-            note = "STALE" if micro.is_feed_stale else str(notes.get(sym) or "-")
-            activity = abs(micro.obi) + 0.5 * micro.toxicity_score + (0.5 if note != "-" else 0.0)
-            rows.append(
-                (
-                    activity,
-                    sym.replace("USDT", ""),
-                    micro.spread_bps,
-                    micro.obi,
-                    micro.toxicity_score,
-                    micro.lead_lag_dislocation_bps,
-                    note[:8],
-                )
-            )
+            micro = sm.get_microstructure(sym)
+            book = sm.get_orderbook(sym)
+            live_px = book.mid_price if (book is not None and book.mid_price > 0) else None
+            pos_obj = r.positions.get(sym)
+            pos_qty = pos_obj.quantity if (pos_obj is not None and not pos_obj.is_flat) else 0.0
+            df1 = sm.get_dataframe(e.instrument, e.timeframe)
+            df4 = sm.get_dataframe(e.instrument, "4h") if e.timeframe != "4h" else None
+            scan = compute_pair_scanner_snapshot(df1, df4, live_price=live_px, in_position_qty=pos_qty) or {}
+
+            st = str(scan.get("scan_state") or "-")
+            htf_lbl = f"{scan.get('htf_trend', '-')[:1]}{int(round(float(scan.get('htf_adx', 0.0))))}" if scan else "-"
+            flip = float(scan.get("flip_pct", 99.9))
+            obi = micro.obi if micro is not None else 0.0
+            tox = micro.toxicity_score if micro is not None else 0.0
+            if micro is not None and micro.is_feed_stale:
+                st = "STALE"
+            elif notes.get(sym) and st in {"MID_TREND", "CHOP", "-"}:
+                st = str(notes[sym])[:10]
+            rows.append((prio_map.get(st, 5), flip, sym.replace("USDT", ""), htf_lbl, flip, st, obi, tox))
 
         if not rows:
-            return "<b>📡 Watchlist L2 Radar</b>\nNo active L2 streams yet (waiting for orderbook feed)."
+            return "<b>📡 Watchlist Scanner &amp; L2 Radar</b>\nWaiting for bar &amp; L2 streams..."
 
-        rows.sort(key=lambda x: x[0], reverse=True)
-        table_lines = ["SYM      SPRD   OBI   TOX    LL  NOTE", "-------------------------------------"]
-        for _, sym, sprd, obi, tox, ll, note in rows[:10]:
-            table_lines.append(f"{sym:<8} {sprd:>4.1f} {obi:>+5.2f}  {tox:>4.2f} {ll:>+5.1f}  {note}")
+        rows.sort(key=lambda x: (x[0], x[1]))
+        cocked = sum(1 for r_it in rows if r_it[5] in {"READY_LONG", "READY_SHORT", "WAIT_LONG", "WAIT_SHORT"})
+        chop = sum(1 for r_it in rows if r_it[5] == "CHOP")
+        table_lines = ["SYM      4H   FLIP%  STATE        OBI   TOX", "-------------------------------------------"]
+        for _, _, sym, htf_lbl, flip, st, obi, tox in rows[:12]:
+            fl_s = f"{flip:>4.1f}%" if flip < 99.0 else "   - "
+            st_short = (
+                st.replace("READY_LONG", "⚡RDY LONG")
+                .replace("READY_SHORT", "⚡RDY SHRT")
+                .replace("WAIT_LONG", "WAIT LONG")
+                .replace("WAIT_SHORT", "WAIT SHRT")
+            )[:10]
+            table_lines.append(f"{sym:<8} {htf_lbl:<4} {fl_s}  {st_short:<10} {obi:>+5.2f}  {tox:>4.2f}")
         body = html.escape("\n".join(table_lines))
         return (
-            f"<b>📡 L2 Microstructure Radar (Top {min(10, len(rows))}/{len(r._entries)})</b>\n"
+            f"<b>📡 Scanner &amp; L2 Radar ({cocked} Cocked • {chop} Chop / {len(r._entries)} Pairs)</b>\n"
             f"<pre>{body}</pre>"
         )
 

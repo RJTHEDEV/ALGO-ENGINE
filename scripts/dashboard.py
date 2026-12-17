@@ -23,7 +23,7 @@ import logging
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,9 +46,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from brokers.bybit_adapter import BybitAdapter
 from brokers.ibkr_adapter import IBKRAdapter
 from config.settings import Settings
-from core.models import Position
+from core.models import Position, bars_to_dataframe, utc_now
 from execution.runner import load_watchlist
 from execution.telemetry import TelemetryAnalyzer
+from strategy.crypto_algos import compute_pair_scanner_snapshot
+
+_FALLBACK_SCAN_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
 
 _SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
@@ -176,7 +179,11 @@ async def _fetch_dashboard_data(
 
     if db_path.exists():
         try:
-            mtime = datetime.fromtimestamp(db_path.stat().st_mtime, tz=timezone.utc)
+            wal_path = Path(f"{db_path}-wal")
+            latest_ts = db_path.stat().st_mtime
+            if wal_path.exists():
+                latest_ts = max(latest_ts, wal_path.stat().st_mtime)
+            mtime = datetime.fromtimestamp(latest_ts, tz=timezone.utc)
             age_s = max(0, int((datetime.now(timezone.utc) - mtime).total_seconds()))
             db_last_write = f"{age_s}s ago"
         except Exception:
@@ -286,6 +293,50 @@ async def _fetch_dashboard_data(
             if hasattr(http, "get_closed_pnl"):
                 cp_resp = await asyncio.to_thread(http.get_closed_pnl, category="linear", limit=50)
                 closed_pnl_rows = cp_resp.get("result", {}).get("list", []) or []
+
+            # Zero-restart fallback: if running bot hasn't published per-symbol scan_state yet,
+            # compute 4h ADX & 1h Supertrend flip distances directly (cached for 90s)
+            global _FALLBACK_SCAN_CACHE
+            l2_raw = bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {}
+            per_sym_cur = l2_raw.get("per_sym") if isinstance(l2_raw.get("per_sym"), dict) else {}
+            has_live_scan = any("scan_state" in (v or {}) for v in per_sym_cur.values())
+            if not has_live_scan and watchlist_entries:
+                now_m = time.monotonic()
+                if (now_m - _FALLBACK_SCAN_CACHE[0]) > 90.0 or not _FALLBACK_SCAN_CACHE[1]:
+                    sem = asyncio.Semaphore(8)
+                    pos_qty_map = {p.instrument.symbol: p.quantity for p in positions if not p.is_flat}
+                    end_dt = utc_now()
+
+                    async def _scan_one(w_entry: Any) -> tuple[str, dict[str, Any] | None]:
+                        async with sem:
+                            try:
+                                b1 = await bybit.fetch_historical_bars(
+                                    w_entry.instrument, "1h", end_dt - timedelta(hours=90), end_dt
+                                )
+                                b4 = await bybit.fetch_historical_bars(
+                                    w_entry.instrument, "4h", end_dt - timedelta(hours=360), end_dt
+                                )
+                                if len(b1) < 25 or len(b4) < 25:
+                                    return w_entry.instrument.symbol, None
+                                snap = compute_pair_scanner_snapshot(
+                                    bars_to_dataframe(b1),
+                                    bars_to_dataframe(b4),
+                                    in_position_qty=pos_qty_map.get(w_entry.instrument.symbol, 0.0),
+                                )
+                                return w_entry.instrument.symbol, snap
+                            except Exception:
+                                return w_entry.instrument.symbol, None
+
+                    scanned = await asyncio.gather(*(_scan_one(we) for we in watchlist_entries[:25]))
+                    _FALLBACK_SCAN_CACHE = (now_m, {s: info for s, info in scanned if info is not None})
+
+                if _FALLBACK_SCAN_CACHE[1]:
+                    merged_ps = {k: dict(v) for k, v in per_sym_cur.items()}
+                    for s, info in _FALLBACK_SCAN_CACHE[1].items():
+                        merged_ps.setdefault(s, {}).update(info)
+                    l2_copy = dict(l2_raw)
+                    l2_copy["per_sym"] = merged_ps
+                    bot_kv["l2_telemetry"] = l2_copy
         except Exception as exc:
             live_pos_error = str(exc)[:60]
         finally:
@@ -653,26 +704,99 @@ def _build_risk_events_panel(data: dict[str, Any], *, max_rows: int = 8) -> Pane
     return Panel(t, border_style="magenta", padding=(0, 1))
 
 
-def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13) -> Panel:
+def _format_scan_state(m: dict[str, Any]) -> tuple[str, str, str, int, float]:
+    """Return ``(htf_badge, flip_str, state_badge, sort_priority, sort_flip)`` for a watchlist pair."""
+    if m.get("stale"):
+        return "[dim]-[/dim]", "-", "[bold red]FEED STALE[/bold red]", 0, 0.0
+
+    st = str(m.get("scan_state") or "")
+    htf_trend = str(m.get("htf_trend") or "")
+    htf_adx = m.get("htf_adx")
+    flip_pct = m.get("flip_pct")
+    note = str(m.get("note") or "").strip()
+
+    if htf_trend and htf_adx is not None:
+        adx_f = float(htf_adx)
+        if adx_f < 20.0:
+            htf_s = f"[dim]{htf_trend[:4]} {adx_f:.0f}[/dim]"
+        elif htf_trend == "BULL":
+            htf_s = f"[green]BULL {adx_f:.0f}[/green]"
+        else:
+            htf_s = f"[red]BEAR {adx_f:.0f}[/red]"
+    else:
+        htf_s = "[dim]-[/dim]"
+
+    fl_f = float(flip_pct) if flip_pct is not None else 99.9
+    if flip_pct is None:
+        fl_s = "[dim]-[/dim]"
+    elif st in {"READY_LONG", "READY_SHORT"}:
+        fl_s = f"[bold yellow]{fl_f:.2f}%[/bold yellow]"
+    elif st in {"WAIT_LONG", "WAIT_SHORT"}:
+        fl_s = f"[cyan]{fl_f:.1f}%[/cyan]"
+    else:
+        fl_s = f"[dim]{fl_f:.1f}%[/dim]"
+
+    if st == "IN_LONG":
+        return htf_s, fl_s, "[bold green]● IN LONG[/bold green]", 0, fl_f
+    if st == "IN_SHORT":
+        return htf_s, fl_s, "[bold red]● IN SHORT[/bold red]", 0, fl_f
+    if st == "READY_LONG":
+        return htf_s, fl_s, "[bold green]⚡ RDY LONG[/bold green]", 1, fl_f
+    if st == "READY_SHORT":
+        return htf_s, fl_s, "[bold red]⚡ RDY SHRT[/bold red]", 1, fl_f
+    if st == "WAIT_LONG":
+        return htf_s, fl_s, "[cyan]WAIT 1h L[/cyan]", 2, fl_f
+    if st == "WAIT_SHORT":
+        return htf_s, fl_s, "[cyan]WAIT 1h S[/cyan]", 2, fl_f
+    if st == "MID_TREND":
+        lbl = f"[yellow]{note[:12]}[/yellow]" if note and note not in {"LONG", "SHORT", "FLAT"} else "[dim]MID-TREND[/dim]"
+        return htf_s, fl_s, lbl, 3, -float(htf_adx or 0.0)
+    if st == "CHOP":
+        return htf_s, fl_s, "[dim]CHOP(ADX<20)[/dim]", 4, fl_f
+    if note:
+        return htf_s, fl_s, f"[yellow]{note[:12]}[/yellow]", 2, fl_f
+    return htf_s, fl_s, "[dim]-[/dim]", 5, fl_f
+
+
+def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13, full_width: bool = False) -> Panel:
     l2 = data.get("l2_telemetry") or {}
     per_sym: dict[str, dict[str, Any]] = l2.get("per_sym") or {}
     legacy_obi: dict[str, float] = l2.get("per_sym_obi") or {}
     funding_map: dict[str, float] = data.get("funding_by_sym") or {}
-    regime_raw = str(data.get("market_regime") or "-")
-    reg_short = (
-        regime_raw.replace("TRENDING_HIGH_VOL", "TREND")
-        .replace("MEAN_REVERTING_CHOP", "CHOP")
-        .replace("LIQUIDITY_CASCADE", "CASC")
-    )
 
     syms = list(data.get("watchlist_symbols") or sorted(per_sym.keys() or legacy_obi.keys()))
-    # Prioritize symbols that have live L2 data so compact Overview always shows active feeds first
-    if per_sym or legacy_obi:
-        syms.sort(key=lambda s: (0 if (s in per_sym or s in legacy_obi) else 1))
+    open_pos_map = {p.instrument.symbol: p.quantity for p in data.get("positions", []) if not p.is_flat}
 
-    title = f"Watchlist Microstructure Matrix ({len(syms)} pairs)"
-    if not per_sym and legacy_obi:
-        title += " [dim](restart bot for full Sprd/CVD/Tox/LL)[/dim]"
+    enriched: list[tuple[int, float, int, str, dict[str, Any], str, str, str]] = []
+    cocked_cnt = 0
+    mid_cnt = 0
+    chop_cnt = 0
+
+    for sym in syms:
+        m = dict(per_sym.get(sym) or {})
+        if sym in open_pos_map and not str(m.get("scan_state", "")).startswith("IN_"):
+            m["scan_state"] = "IN_LONG" if open_pos_map[sym] > 0 else "IN_SHORT"
+        st = str(m.get("scan_state") or "")
+        if st in {"READY_LONG", "READY_SHORT", "WAIT_LONG", "WAIT_SHORT"}:
+            cocked_cnt += 1
+        elif st == "MID_TREND":
+            mid_cnt += 1
+        elif st == "CHOP":
+            chop_cnt += 1
+        htf_s, fl_s, state_s, prio, sort_fl = _format_scan_state(m)
+        has_l2 = 0 if (sym in per_sym or sym in legacy_obi) else 1
+        enriched.append((prio, sort_fl, has_l2, sym, m, htf_s, fl_s, state_s))
+
+    # Sort so active trades & imminent (<2.5% from 1h flip) cocked setups sit right at the top!
+    enriched.sort(key=lambda r: (r[0], r[1], r[2]))
+
+    if cocked_cnt or mid_cnt or chop_cnt:
+        title = (
+            f"Watchlist Microstructure Matrix ({len(syms)} | "
+            f"[cyan]{cocked_cnt} Cocked[/cyan] • [dim]{mid_cnt} Mid • {chop_cnt} Chop[/dim])"
+        )
+    else:
+        title = f"Watchlist Microstructure Matrix ({len(syms)} pairs)"
 
     t = Table(
         title=title,
@@ -682,33 +806,37 @@ def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13) -
         padding=(0, 1),
     )
     t.add_column("Sym", style="bold white", no_wrap=True)
+    t.add_column("4h(ADX)", no_wrap=True)
+    t.add_column("FlipΔ", justify="right", no_wrap=True)
+    t.add_column("Behind-the-Scenes", no_wrap=True)
     t.add_column("Sprd", justify="right", no_wrap=True)
     t.add_column("OBI", justify="right", no_wrap=True)
-    t.add_column("CVD", justify="right", no_wrap=True)
+    if full_width:
+        t.add_column("CVD", justify="right", no_wrap=True)
     t.add_column("Tox", justify="right", no_wrap=True)
-    t.add_column("LL", justify="right", no_wrap=True)
+    if full_width:
+        t.add_column("LL", justify="right", no_wrap=True)
     t.add_column("F8h", justify="right", style="dim", no_wrap=True)
-    t.add_column("Reg", style="dim", no_wrap=True)
-    t.add_column("Sig/Blk", style="dim", overflow="ellipsis")
 
-    if syms:
-        for sym in syms[:max_rows]:
-            m = per_sym.get(sym) or {}
+    if enriched:
+        for _, _, _, sym, m, htf_s, fl_s, state_s in enriched[:max_rows]:
             sprd = f"{m['sprd']:.1f}" if "sprd" in m else "-"
             obi = m.get("obi") if "obi" in m else legacy_obi.get(sym)
             obi_s = f"[{'green' if obi > 0.15 else ('red' if obi < -0.15 else 'dim')}]{obi:+.2f}[/]" if obi is not None else "[dim]-[/dim]"
-            cvd = m.get("cvd")
-            cvd_s = f"{cvd:+.0f}" if cvd is not None else "-"
             tox = m.get("tox")
             tox_s = f"[{'bold red' if tox > 0.65 else ('yellow' if tox > 0.45 else 'dim')}]{tox:.2f}[/]" if tox is not None else "[dim]-[/dim]"
-            ll = m.get("ll")
-            ll_s = f"{ll:+.1f}" if ll is not None else "-"
             f8h = funding_map.get(sym)
             f8h_s = f"{f8h:+.3f}%" if f8h is not None else "-"
-            note = "[bold red]STALE[/bold red]" if m.get("stale") else (str(m.get("note") or "-")[:10])
-            t.add_row(sym.replace("USDT", ""), sprd, obi_s, cvd_s, tox_s, ll_s, f8h_s, reg_short, note)
+            if full_width:
+                cvd = m.get("cvd")
+                cvd_s = f"{cvd:+.0f}" if cvd is not None else "-"
+                ll = m.get("ll")
+                ll_s = f"{ll:+.1f}" if ll is not None else "-"
+                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, cvd_s, tox_s, ll_s, f8h_s)
+            else:
+                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, tox_s, f8h_s)
     else:
-        t.add_row("[dim]No watchlist loaded[/dim]", *(["-"] * 8))
+        t.add_row("[dim]No watchlist loaded[/dim]", *(["-"] * (9 if full_width else 7)))
     return Panel(t, border_style="cyan", padding=(0, 1))
 
 
@@ -808,7 +936,11 @@ def _render_dashboard(
     pos_panel = _build_positions_panel(data)
     ord_panel = _build_orders_panel(data, max_rows=20 if view_mode == "3" else 7)
     risk_panel = _build_risk_events_panel(data, max_rows=20 if view_mode == "3" else 7)
-    watch_panel = _build_watchlist_matrix_panel(data, max_rows=30 if view_mode == "2" else 13)
+    watch_panel = _build_watchlist_matrix_panel(
+        data,
+        max_rows=30 if view_mode == "2" else 13,
+        full_width=(view_mode == "2"),
+    )
     score_panel = _build_scorecard_panel(data)
     footer = _build_footer(data, view_mode)
 

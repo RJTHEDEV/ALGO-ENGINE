@@ -48,7 +48,11 @@ from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.alpha_decay import CUSUMAlphaDecayGuard
 from risk.manager import RiskDecision, RiskManager
 from strategy.base import BaseStrategy
-from strategy.crypto_algos import SupertrendEnsembleConfig, SupertrendEnsembleStrategy
+from strategy.crypto_algos import (
+    SupertrendEnsembleConfig,
+    SupertrendEnsembleStrategy,
+    compute_pair_scanner_snapshot,
+)
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.regime_allocator import RegimeAllocator
 
@@ -1398,6 +1402,24 @@ class LiveRunner:
                         continue
                     sym = e.instrument.symbol
                     micro = sm.get_microstructure(sym)
+                    book_now = sm.get_orderbook(sym)
+                    live_mid = book_now.mid_price if (book_now is not None and book_now.mid_price > 0) else None
+                    df_1h = sm.get_dataframe(e.instrument, e.timeframe)
+                    df_4h = sm.get_dataframe(e.instrument, "4h") if e.timeframe != "4h" else None
+                    pos_obj = self._positions.get(sym)
+                    pos_qty = pos_obj.quantity if (pos_obj is not None and not pos_obj.is_flat) else 0.0
+                    scan_info = compute_pair_scanner_snapshot(
+                        df_1h,
+                        df_4h,
+                        live_price=live_mid,
+                        in_position_qty=pos_qty,
+                    )
+
+                    row_info: dict[str, Any] = {
+                        "note": self._last_symbol_note.get(sym, ""),
+                    }
+                    if scan_info is not None:
+                        row_info.update(scan_info)
                     if micro is not None:
                         if micro.is_feed_stale:
                             stale_l2 += 1
@@ -1407,15 +1429,18 @@ class LiveRunner:
                         toxs.append(micro.toxicity_score)
                         lls.append(micro.lead_lag_dislocation_bps)
                         per_sym_obi[sym] = round(micro.obi, 3)
-                        per_sym_matrix[sym] = {
-                            "sprd": round(micro.spread_bps, 2),
-                            "obi": round(micro.obi, 2),
-                            "cvd": round(micro.cvd, 1),
-                            "tox": round(micro.toxicity_score, 2),
-                            "ll": round(micro.lead_lag_dislocation_bps, 1),
-                            "stale": bool(micro.is_feed_stale),
-                            "note": self._last_symbol_note.get(sym, ""),
-                        }
+                        row_info.update(
+                            {
+                                "sprd": round(micro.spread_bps, 2),
+                                "obi": round(micro.obi, 2),
+                                "cvd": round(micro.cvd, 1),
+                                "tox": round(micro.toxicity_score, 2),
+                                "ll": round(micro.lead_lag_dislocation_bps, 1),
+                                "stale": bool(micro.is_feed_stale),
+                            }
+                        )
+                    if len(row_info) > 1 or row_info.get("note"):
+                        per_sym_matrix[sym] = row_info
 
                 state_batch["l2_telemetry"] = {
                     "live": live_l2,

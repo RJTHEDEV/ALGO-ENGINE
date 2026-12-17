@@ -138,6 +138,58 @@ def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3
     return st_line, direction
 
 
+def compute_pair_scanner_snapshot(
+    ltf_df: pd.DataFrame,
+    htf_df: pd.DataFrame | None = None,
+    *,
+    live_price: float | None = None,
+    in_position_qty: float = 0.0,
+    st_period: int = 10,
+    st_multiplier: float = 2.5,
+    adx_period: int = 14,
+    adx_threshold: float = 20.0,
+) -> dict[str, float | str] | None:
+    """Compute behind-the-scenes Supertrend + 4h ADX readiness state for dashboard & Telegram radar."""
+    if ltf_df is None or len(ltf_df) < max(st_period, adx_period) + 5:
+        return None
+    ltf = _fast_std_df(ltf_df)
+    htf = (
+        _fast_std_df(htf_df)
+        if (htf_df is not None and not htf_df.empty and len(htf_df) >= max(st_period, adx_period) + 3)
+        else _resample_ohlcv(ltf, "4h")
+    )
+    if len(htf) < max(st_period, adx_period) + 3:
+        return None
+
+    ltf_st, ltf_dir = compute_supertrend(ltf, st_period, st_multiplier)
+    _, htf_dir = compute_supertrend(htf, st_period, st_multiplier)
+    htf_adx = float(compute_adx_series(htf, adx_period)[-1])
+    ref_px = float(live_price) if (live_price is not None and live_price > 0) else float(ltf["close"].iloc[-1])
+    st_val = float(ltf_st[-1])
+    flip_pct = abs(ref_px - st_val) / max(ref_px, 1e-12) * 100.0
+    htf_trend = "BULL" if int(htf_dir[-1]) == 1 else "BEAR"
+
+    if abs(in_position_qty) > 1e-12:
+        state = "IN_LONG" if in_position_qty > 0 else "IN_SHORT"
+    elif htf_adx < adx_threshold:
+        state = "CHOP"
+    elif int(ltf_dir[-1]) != int(htf_dir[-1]):
+        # Pulled back against strong 4h trend -> cocked & waiting for 1h Supertrend flip!
+        if int(htf_dir[-1]) == 1:
+            state = "READY_LONG" if flip_pct <= 2.5 else "WAIT_LONG"
+        else:
+            state = "READY_SHORT" if flip_pct <= 2.5 else "WAIT_SHORT"
+    else:
+        state = "MID_TREND"
+
+    return {
+        "htf_trend": htf_trend,
+        "htf_adx": round(htf_adx, 1),
+        "flip_pct": round(flip_pct, 2),
+        "scan_state": state,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Strategy 1: Supertrend + ADX Regime-Filtered Trend Follower
 # ---------------------------------------------------------------------------
