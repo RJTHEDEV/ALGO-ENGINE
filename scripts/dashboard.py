@@ -649,6 +649,7 @@ def _build_risk_events_panel(data: dict[str, Any], *, max_rows: int = 8) -> Pane
 def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13) -> Panel:
     l2 = data.get("l2_telemetry") or {}
     per_sym: dict[str, dict[str, Any]] = l2.get("per_sym") or {}
+    legacy_obi: dict[str, float] = l2.get("per_sym_obi") or {}
     funding_map: dict[str, float] = data.get("funding_by_sym") or {}
     regime_raw = str(data.get("market_regime") or "-")
     reg_short = (
@@ -657,9 +658,17 @@ def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13) -
         .replace("LIQUIDITY_CASCADE", "CASC")
     )
 
-    syms = data.get("watchlist_symbols") or sorted(per_sym.keys())
+    syms = list(data.get("watchlist_symbols") or sorted(per_sym.keys() or legacy_obi.keys()))
+    # Prioritize symbols that have live L2 data so compact Overview always shows active feeds first
+    if per_sym or legacy_obi:
+        syms.sort(key=lambda s: (0 if (s in per_sym or s in legacy_obi) else 1))
+
+    title = f"Watchlist Microstructure Matrix ({len(syms)} pairs)"
+    if not per_sym and legacy_obi:
+        title += " [dim](restart bot for full Sprd/CVD/Tox/LL)[/dim]"
+
     t = Table(
-        title=f"Watchlist Microstructure Matrix ({len(syms)} pairs)",
+        title=title,
         expand=True,
         box=None,
         pad_edge=False,
@@ -679,7 +688,7 @@ def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13) -
         for sym in syms[:max_rows]:
             m = per_sym.get(sym) or {}
             sprd = f"{m['sprd']:.1f}" if "sprd" in m else "-"
-            obi = m.get("obi")
+            obi = m.get("obi") if "obi" in m else legacy_obi.get(sym)
             obi_s = f"[{'green' if obi > 0.15 else ('red' if obi < -0.15 else 'dim')}]{obi:+.2f}[/]" if obi is not None else "[dim]-[/dim]"
             cvd = m.get("cvd")
             cvd_s = f"{cvd:+.0f}" if cvd is not None else "-"
@@ -704,11 +713,11 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
 
     # 1. Strategy / Closed-Trade Scorecard Table
     t = Table(title="Strategy Scorecard & 24h Equity", expand=True, box=None, pad_edge=False, padding=(0, 1))
-    t.add_column("Strategy", style="bold white", no_wrap=True)
+    t.add_column("Strat", style="bold white", no_wrap=True)
     t.add_column("Tr", justify="right", no_wrap=True)
     t.add_column("Win%", justify="right", no_wrap=True)
-    t.add_column("Avg W/L", justify="right", no_wrap=True)
-    t.add_column("Net PnL", justify="right", no_wrap=True)
+    t.add_column("W/L", justify="right", no_wrap=True)
+    t.add_column("Net", justify="right", no_wrap=True)
     t.add_column("Mkr%", justify="right", no_wrap=True)
     t.add_column("Fees", justify="right", style="dim", no_wrap=True)
 
@@ -732,23 +741,24 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
         avg_l = (sum(losses) / len(losses)) if losses else 0.0
         net = sum(pnls)
         col = "green" if net >= 0 else "red"
-        primary_sid = next(iter(strat_total_fills.keys()), "supertrend_adx")
+        primary_sid = next(iter(strat_total_fills.keys()), "supertrend")
+        short_sid = primary_sid.replace("_adx", "").replace("supertrend", "strend")[:10]
         mkr_pct = (
             strat_maker_fills[primary_sid] / strat_total_fills[primary_sid] * 100.0
             if strat_total_fills.get(primary_sid, 0) > 0
             else 0.0
         )
         t.add_row(
-            primary_sid,
+            short_sid,
             str(len(pnls)),
             f"{wr:.0f}%",
-            f"+${avg_w:.2f}/-${abs(avg_l):.2f}",
+            f"+{avg_w:.2f}/-{abs(avg_l):.2f}",
             f"[{col}]${net:+.2f}[/{col}]",
             f"{mkr_pct:.0f}%",
-            f"${report.total_commissions:.4f}",
+            f"${report.total_commissions:.3f}",
         )
     else:
-        t.add_row("supertrend_adx", "0", "-", "-", "$0.00", "-", f"${report.total_commissions:.4f}")
+        t.add_row("strend", "0", "-", "-", "$0.00", "-", f"${report.total_commissions:.3f}")
 
     # 2. 24h Equity Sparkline + Peak / MaxDD Summary
     eq_txt = Text("\n24h Equity Curve: ", style="dim")
@@ -804,7 +814,8 @@ def _render_dashboard(
         return Group(*parts)
 
     root = Layout(name="root")
-    rows: list[Layout] = [Layout(header_panel, name="header", size=5)]
+    header_size = 7 if console_width < 135 else 6
+    rows: list[Layout] = [Layout(header_panel, name="header", size=header_size)]
     if alert_panel is not None:
         rows.append(Layout(alert_panel, name="alert", size=3))
 
