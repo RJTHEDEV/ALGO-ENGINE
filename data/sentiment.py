@@ -13,27 +13,51 @@ from core.models import AssetClass, Instrument, Side, utc_now
 
 
 class SentimentSnapshot(BaseModel):
-    """Perpetual futures positioning snapshot (funding rate + open interest delta)."""
+    """Perpetual futures derivatives-positioning snapshot (funding, velocity, basis & OI x Price matrix)."""
 
     symbol: str
     funding_rate_8h: float = 0.0
+    funding_velocity_8h: float = 0.0  # Change vs previous 8h funding interval
+    basis_bps: float = 0.0  # (mark_price - index_price) / index_price * 10,000
     open_interest: float = 0.0
     oi_change_pct: float = 0.0
+    price_change_1h_pct: float = 0.0
     regime: str = "neutral"  # crowded_long | crowded_short | neutral
+    oi_price_regime: str = "neutral"  # fresh_long_trend | fresh_short_trend | short_squeeze_exhaustion | long_liquidation_exhaustion | neutral
     timestamp: datetime = Field(default_factory=utc_now)
 
     def size_multiplier(self, side: Side) -> float:
-        """Adjust position size inversely to crowded funding to avoid squeezes and capture carry.
+        """Adjust position size using funding crowding, OI x Price confirmation, and perp basis.
 
-        - ``crowded_long`` (funding >= +0.05% / 8h): throttle longs to 0.5x, boost shorts to 1.15x.
-        - ``crowded_short`` (funding <= -0.05% / 8h): throttle shorts to 0.5x, boost longs to 1.15x.
-        - ``neutral``: 1.0x.
+        - Crowded funding (>= ±0.05%/8h): throttles crowded side (0.50x), rewards carry side (1.15x).
+        - OI x Price Matrix:
+          * ``fresh_long_trend`` (price↑ + OI↑): boosts LONG (1.10x), trims counter-trend SHORT (0.80x).
+          * ``fresh_short_trend`` (price↓ + OI↑): boosts SHORT (1.10x), trims counter-trend LONG (0.80x).
+          * ``short_squeeze_exhaustion`` (price↑ + OI↓): throttles chasing LONG (0.70x).
+          * ``long_liquidation_exhaustion`` (price↓ + OI↓): throttles chasing SHORT (0.70x).
+        - Extreme perp basis (> ±25 bps) applies a mild crowding dampener (0.85x) on the crowded side.
         """
+        mult = 1.0
         if self.regime == "crowded_long":
-            return 0.50 if side == Side.BUY else 1.15
-        if self.regime == "crowded_short":
-            return 0.50 if side == Side.SELL else 1.15
-        return 1.0
+            mult *= 0.50 if side == Side.BUY else 1.15
+        elif self.regime == "crowded_short":
+            mult *= 0.50 if side == Side.SELL else 1.15
+
+        if self.oi_price_regime == "fresh_long_trend":
+            mult *= 1.10 if side == Side.BUY else 0.80
+        elif self.oi_price_regime == "fresh_short_trend":
+            mult *= 1.10 if side == Side.SELL else 0.80
+        elif self.oi_price_regime == "short_squeeze_exhaustion" and side == Side.BUY:
+            mult *= 0.70
+        elif self.oi_price_regime == "long_liquidation_exhaustion" and side == Side.SELL:
+            mult *= 0.70
+
+        if self.basis_bps >= 25.0 and side == Side.BUY:
+            mult *= 0.85
+        elif self.basis_bps <= -25.0 and side == Side.SELL:
+            mult *= 0.85
+
+        return round(max(0.40, min(1.25, mult)), 4)
 
 
 class BybitSentimentClient:
@@ -69,8 +93,13 @@ class BybitSentimentClient:
             symbol=instrument.symbol,
         )
         ticker_items = ticker_resp.get("result", {}).get("list", [])
-        funding_rate = float(ticker_items[0].get("fundingRate") or 0.0) if ticker_items else 0.0
-        open_interest = float(ticker_items[0].get("openInterest") or 0.0) if ticker_items else 0.0
+        item = ticker_items[0] if ticker_items else {}
+        funding_rate = float(item.get("fundingRate") or 0.0)
+        open_interest = float(item.get("openInterest") or 0.0)
+        mark_px = float(item.get("markPrice") or item.get("lastPrice") or 0.0)
+        index_px = float(item.get("indexPrice") or 0.0)
+        basis_bps = ((mark_px - index_px) / index_px * 10_000.0) if (mark_px > 0 and index_px > 0) else 0.0
+        price_chg_1h = float(item.get("price24hPcnt") or 0.0) / 12.0  # fallback proxy if 1h return not supplied
 
         oi_change_pct = 0.0
         if hasattr(http, "get_open_interest"):
@@ -89,6 +118,22 @@ class BybitSentimentClient:
                     oi_change_pct = (latest_oi - prev_oi) / prev_oi
                     open_interest = latest_oi
 
+        funding_velocity = 0.0
+        if hasattr(http, "get_funding_rate_history"):
+            try:
+                fh_resp = await asyncio.to_thread(
+                    http.get_funding_rate_history,
+                    category="linear",
+                    symbol=instrument.symbol,
+                    limit=2,
+                )
+                fh_items = fh_resp.get("result", {}).get("list", [])
+                if fh_items:
+                    prev_fr = float(fh_items[0].get("fundingRate") or 0.0)
+                    funding_velocity = funding_rate - prev_fr
+            except Exception:
+                funding_velocity = 0.0
+
         if funding_rate >= self._threshold:
             regime = "crowded_long"
         elif funding_rate <= -self._threshold:
@@ -96,11 +141,30 @@ class BybitSentimentClient:
         else:
             regime = "neutral"
 
+        oi_price_regime = classify_oi_price_regime(price_chg_1h, oi_change_pct)
+
         return SentimentSnapshot(
             symbol=instrument.symbol,
             funding_rate_8h=funding_rate,
+            funding_velocity_8h=funding_velocity,
+            basis_bps=basis_bps,
             open_interest=open_interest,
             oi_change_pct=oi_change_pct,
+            price_change_1h_pct=price_chg_1h,
             regime=regime,
+            oi_price_regime=oi_price_regime,
             timestamp=utc_now(),
         )
+
+
+def classify_oi_price_regime(price_change_pct: float, oi_change_pct: float, *, threshold: float = 0.005) -> str:
+    """Classify derivatives positioning via the institutional Open Interest x Price matrix."""
+    if price_change_pct >= threshold and oi_change_pct >= threshold:
+        return "fresh_long_trend"
+    if price_change_pct <= -threshold and oi_change_pct >= threshold:
+        return "fresh_short_trend"
+    if price_change_pct >= threshold and oi_change_pct <= -threshold:
+        return "short_squeeze_exhaustion"
+    if price_change_pct <= -threshold and oi_change_pct <= -threshold:
+        return "long_liquidation_exhaustion"
+    return "neutral"

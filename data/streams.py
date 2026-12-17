@@ -294,6 +294,8 @@ class MicrostructureTracker:
 
         obi = self._latest_book.imbalance(self._obi_depth) if self._latest_book is not None else 0.0
         spread_bps = self._latest_book.spread_bps if self._latest_book is not None else 0.0
+        micro_edge_bps = self._latest_book.micro_price_edge_bps if self._latest_book is not None else 0.0
+        book_slope = self._latest_book.book_slope(20) if self._latest_book is not None else 0.0
 
         buy_vol = 0.0
         sell_vol = 0.0
@@ -334,6 +336,8 @@ class MicrostructureTracker:
             toxicity_score=toxicity,
             lead_lag_dislocation_bps=self._lead_lag_bps,
             spread_bps=spread_bps,
+            micro_price_edge_bps=micro_edge_bps,
+            book_slope=book_slope,
             liquidation_imbalance=liq_imb,
             is_feed_stale=self._is_feed_stale,
         )

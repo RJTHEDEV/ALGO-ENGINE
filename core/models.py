@@ -460,6 +460,43 @@ class OrderBookSnapshot:
             return 0.0
         return ((self.best_ask - self.best_bid) / mid) * 10_000.0
 
+    @property
+    def micro_price(self) -> float:
+        """Stoikov volume-weighted micro-price incorporating top-of-book queue asymmetry."""
+        if self.best_bid <= 0.0 or self.best_ask <= 0.0:
+            return self.mid_price
+        denom = self.best_bid_size + self.best_ask_size
+        if denom <= 0.0:
+            return self.mid_price
+        return (self.best_bid * self.best_ask_size + self.best_ask * self.best_bid_size) / denom
+
+    @property
+    def micro_price_edge_bps(self) -> float:
+        """Signed Stoikov micro-price dislocation vs mid-price in basis points."""
+        mid = self.mid_price
+        if mid <= 0.0:
+            return 0.0
+        return ((self.micro_price - mid) / mid) * 10_000.0
+
+    def book_slope(self, depth: int = 20) -> float:
+        """Distance-weighted multi-level book elasticity asymmetry in ``[-1.0, +1.0]``."""
+        mid = self.mid_price
+        if mid <= 0.0:
+            return 0.0
+        n = max(1, depth)
+        bid_w = 0.0
+        for lvl in self.bids[:n]:
+            dist_bps = max(0.0, (mid - lvl.price) / mid * 10_000.0)
+            bid_w += lvl.size / (1.0 + dist_bps / 5.0)
+        ask_w = 0.0
+        for lvl in self.asks[:n]:
+            dist_bps = max(0.0, (lvl.price - mid) / mid * 10_000.0)
+            ask_w += lvl.size / (1.0 + dist_bps / 5.0)
+        tot = bid_w + ask_w
+        if tot <= 0.0:
+            return 0.0
+        return (bid_w - ask_w) / tot
+
     def imbalance(self, depth: int = 5) -> float:
         """Top-N Order Book Imbalance in ``[-1.0, +1.0]``: ``(bid_vol - ask_vol) / (bid_vol + ask_vol)``."""
         n = max(1, depth)
@@ -515,6 +552,8 @@ class MicrostructureState:
     toxicity_score: float = 0.0  # Composite adverse-selection toxicity score in [0, 1]
     lead_lag_dislocation_bps: float = 0.0  # External venue mid vs local mid (bps)
     spread_bps: float = 0.0
+    micro_price_edge_bps: float = 0.0  # Stoikov micro-price vs mid-price (bps)
+    book_slope: float = 0.0  # Distance-weighted 20-level liquidity asymmetry in [-1, +1]
     liquidation_imbalance: float = 0.0  # Signed liquidation volume (buy_liq - sell_liq)
     is_feed_stale: bool = False
 

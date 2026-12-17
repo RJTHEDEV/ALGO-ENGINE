@@ -367,11 +367,20 @@ class PortfolioBacktestEngine:
                     continue
 
                 mark = float(closes_arr[sym][idx])
+                vol_scale = 1.0
+                if sig.action in {SignalAction.LONG, SignalAction.SHORT} and self._risk.config.vol_target_enabled:
+                    lb_v = min(idx, 72)
+                    if lb_v >= 20:
+                        win_px = closes_arr[sym][idx - lb_v : idx + 1]
+                        rets_s = pd.Series(np.diff(win_px) / np.where(win_px[:-1] > 0, win_px[:-1], 1.0))
+                        vol_scale, _ = self._risk.compute_vol_target_scale(rets_s)
+
                 order = self._risk.build_order_from_signal(
                     sig,
                     equity=equity,
                     mark_price=mark,
                     current_position=cur_pos,
+                    size_multiplier=vol_scale,
                 )
                 if order is None:
                     continue

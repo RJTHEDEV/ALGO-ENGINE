@@ -50,6 +50,10 @@ class RiskConfig(BaseModel):
     max_same_direction_positions: int | None = Field(default=None, ge=1)
     max_spread_bps: float = Field(default=35.0, gt=0.0)
     max_adverse_funding_rate: float = Field(default=0.0005, gt=0.0)
+    vol_target_enabled: bool = Field(default=True)
+    target_annual_vol: float = Field(default=0.80, gt=0.05, le=3.0)
+    kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
+    kelly_payoff_ratio: float = Field(default=1.65, gt=0.1, le=10.0)
 
     @property
     def max_daily_loss_pct(self) -> float:
@@ -81,6 +85,10 @@ class RiskConfig(BaseModel):
             max_same_direction_positions=settings.risk_max_same_direction_positions,
             max_spread_bps=settings.risk_max_spread_bps,
             max_adverse_funding_rate=settings.risk_max_adverse_funding_rate,
+            vol_target_enabled=settings.risk_vol_target_enabled,
+            target_annual_vol=settings.risk_target_annual_vol,
+            kelly_fraction=settings.risk_kelly_fraction,
+            kelly_payoff_ratio=settings.risk_kelly_payoff_ratio,
         )
 
 
@@ -398,6 +406,56 @@ class RiskManager:
         if max_corr >= self._config.max_correlation:
             return self._config.correlation_scale, max_corr
         return 1.0, max_corr
+
+    def compute_vol_target_scale(
+        self,
+        returns: pd.Series,
+        *,
+        periods_per_year: float = 8760.0,
+        min_periods: int = 20,
+        min_scale: float = 0.50,
+        max_scale: float = 1.35,
+    ) -> tuple[float, float]:
+        """Volatility-Targeted Risk Parity multiplier: equalizes dollar volatility across assets.
+
+        Returns ``(scale, annualized_vol)``. Quiet assets scale up slightly (up to ``max_scale``),
+        while hyper-volatile altcoins scale down (to ``min_scale``).
+        """
+        if not self._config.vol_target_enabled or returns.empty or len(returns) < min_periods:
+            return 1.0, 0.0
+        vol_step = float(returns.std(ddof=1))
+        if not pd.notna(vol_step) or vol_step <= 1e-9:
+            return 1.0, 0.0
+        ann_vol = vol_step * (periods_per_year ** 0.5)
+        raw_scale = self._config.target_annual_vol / ann_vol
+        scale = max(min_scale, min(max_scale, raw_scale))
+        return round(scale, 4), round(ann_vol, 4)
+
+    def compute_fractional_kelly_scale(
+        self,
+        win_prob: float,
+        *,
+        payoff_ratio: float | None = None,
+        kelly_fraction: float | None = None,
+        min_scale: float = 0.50,
+        max_scale: float = 1.30,
+    ) -> float:
+        """Compute Fractional Kelly conviction multiplier from calibrated ``P(win)`` and payoff ratio ``b``.
+
+        Formula: ``f* = (p * b - (1 - p)) / b``, scaled by ``kelly_fraction`` (default 0.25 Quarter-Kelly)
+        and normalized to ``max_risk_per_trade_pct``. Returns ``0.0`` if expected edge is non-positive.
+        """
+        p = max(0.0, min(1.0, float(win_prob)))
+        b = float(payoff_ratio if payoff_ratio is not None else self._config.kelly_payoff_ratio)
+        kf = float(kelly_fraction if kelly_fraction is not None else self._config.kelly_fraction)
+        if b <= 0.0 or kf <= 0.0:
+            return 1.0
+        full_kelly = (p * b - (1.0 - p)) / b
+        if full_kelly <= 0.0:
+            return 0.0
+        target_risk = full_kelly * kf
+        base_risk = max(self._config.max_risk_per_trade_pct, 1e-6)
+        return round(max(min_scale, min(max_scale, target_risk / base_risk)), 4)
 
     def check_microstructure(
         self,

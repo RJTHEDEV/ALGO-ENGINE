@@ -37,6 +37,7 @@ from core.models import (
     utc_now,
 )
 from data.lead_lag import CrossVenueLeadLagWatcher
+from data.sentiment import BybitSentimentClient, SentimentSnapshot
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
 from execution.state_db import StateDB
@@ -249,6 +250,10 @@ class LiveRunner:
         self._signal_batch_queue: list[dict[str, Any]] = []
         self._signal_batch_task: asyncio.Task[Any] | None = None
         self._last_close_receipt_ts: dict[str, float] = {}
+        self._sentiment_client: BybitSentimentClient | None = (
+            BybitSentimentClient(settings) if "bybit" in self._brokers else None
+        )
+        self._sentiment_cache: dict[str, tuple[float, SentimentSnapshot]] = {}
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -852,40 +857,80 @@ class LiveRunner:
             async with self._order_lock:
                 current_pos = self._positions.get(symbol)
                 corr_scale = 1.0
-                if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and self._positions:
+                vol_scale = 1.0
+                sentiment_scale = 1.0
+                if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
                     cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
-                    cand_rets = entry_df["close"].astype(float).pct_change().dropna().tail(48)
-                    open_rets: dict[str, pd.Series] = {}
-                    for open_sym, open_pos in self._positions.items():
-                        if open_pos.is_flat or open_sym == symbol:
-                            continue
-                        open_entry = self._symbol_to_entry.get(open_sym)
-                        if open_entry is not None:
-                            odf = self._streams[open_entry.broker].get_dataframe(
-                                open_entry.instrument, open_entry.timeframe
-                            )
-                            if not odf.empty:
-                                open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
-                    corr_scale, max_corr = self._risk.compute_correlation_scale(
-                        candidate_returns=cand_rets,
-                        open_returns=open_rets,
-                        candidate_side=cand_side,
-                        open_positions=list(self._positions.values()),
-                    )
-                    if corr_scale < 1.0:
+                    cand_rets = entry_df["close"].astype(float).pct_change().dropna().tail(72)
+                    vol_scale, ann_vol = self._risk.compute_vol_target_scale(cand_rets)
+                    if vol_scale != 1.0:
                         logger.info(
-                            "Correlation guard scaled %s to %.0f%% (max same-dir corr=%.2f)",
+                            "Vol-target risk parity scaled %s to %.0f%% (ann_vol=%.0f%% vs target=%.0f%%)",
                             symbol,
-                            corr_scale * 100.0,
-                            max_corr,
+                            vol_scale * 100.0,
+                            ann_vol * 100.0,
+                            self._risk.config.target_annual_vol * 100.0,
                         )
 
+                    if (
+                        self._sentiment_client is not None
+                        and entry.broker == "bybit"
+                        and entry.instrument.asset_class == AssetClass.CRYPTO_PERP
+                        and hasattr(broker, "_ensure_http")
+                    ):
+                        try:
+                            now_m = time.monotonic()
+                            cached = self._sentiment_cache.get(symbol)
+                            if cached is not None and (now_m - cached[0]) < 300.0:
+                                snap_sent = cached[1]
+                            else:
+                                snap_sent = await self._sentiment_client.fetch_sentiment(entry.instrument)
+                                self._sentiment_cache[symbol] = (now_m, snap_sent)
+                            sentiment_scale = snap_sent.size_multiplier(cand_side)
+                            if sentiment_scale != 1.0:
+                                logger.info(
+                                    "Derivatives positioning scaled %s to %.0f%% (funding=%s, oi_price=%s)",
+                                    symbol,
+                                    sentiment_scale * 100.0,
+                                    snap_sent.regime,
+                                    snap_sent.oi_price_regime,
+                                )
+                        except Exception as exc:
+                            logger.debug("Sentiment scaling skipped for %s: %s", symbol, exc)
+
+                    if self._positions:
+                        open_rets: dict[str, pd.Series] = {}
+                        for open_sym, open_pos in self._positions.items():
+                            if open_pos.is_flat or open_sym == symbol:
+                                continue
+                            open_entry = self._symbol_to_entry.get(open_sym)
+                            if open_entry is not None:
+                                odf = self._streams[open_entry.broker].get_dataframe(
+                                    open_entry.instrument, open_entry.timeframe
+                                )
+                                if not odf.empty:
+                                    open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
+                        corr_scale, max_corr = self._risk.compute_correlation_scale(
+                            candidate_returns=cand_rets.tail(48),
+                            open_returns=open_rets,
+                            candidate_side=cand_side,
+                            open_positions=list(self._positions.values()),
+                        )
+                        if corr_scale < 1.0:
+                            logger.info(
+                                "Correlation guard scaled %s to %.0f%% (max same-dir corr=%.2f)",
+                                symbol,
+                                corr_scale * 100.0,
+                                max_corr,
+                            )
+
+                combined_scale = round(max(0.35, min(1.35, corr_scale * vol_scale * sentiment_scale)), 4)
                 order = self._risk.build_order_from_signal(
                     signal_obj,
                     equity=broker_equity,
                     mark_price=bar.close,
                     current_position=current_pos,
-                    size_multiplier=corr_scale,
+                    size_multiplier=combined_scale,
                 )
                 if order is None:
                     return None

@@ -92,6 +92,28 @@ class Settings(BaseSettings):
         default=True,
         description="Dynamically ratchet server-side stop-losses (breakeven at +1.5R, 2x ATR trail).",
     )
+    risk_vol_target_enabled: bool = Field(
+        default=True,
+        description="Scale position sizes inversely to realized asset volatility (Volatility-Targeted Risk Parity).",
+    )
+    risk_target_annual_vol: float = Field(
+        default=0.80,
+        gt=0.05,
+        le=3.0,
+        description="Target annualized volatility per slot for inverse-volatility risk parity sizing (1-year backtest optimal=0.80).",
+    )
+    risk_kelly_fraction: float = Field(
+        default=0.25,
+        gt=0.0,
+        le=1.0,
+        description="Fractional Kelly multiplier (0.25 = Quarter-Kelly) for conviction scaling.",
+    )
+    risk_kelly_payoff_ratio: float = Field(
+        default=1.65,
+        gt=0.1,
+        le=10.0,
+        description="Empirical average-win / average-loss payoff ratio used in Fractional Kelly sizing.",
+    )
 
     # --- Storage & execution ---
     watchlist_path: Path = Field(default=Path("config/watchlist.yaml"))

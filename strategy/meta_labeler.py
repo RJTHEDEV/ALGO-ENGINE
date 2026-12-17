@@ -216,6 +216,13 @@ class MetaLabelFilterConfig(BaseModel):
         description="Predicted P(win) at which full 1.0x base risk is allocated.",
     )
     min_risk_scale: float = Field(default=0.50, gt=0.0, le=1.0)
+    max_risk_scale: float = Field(default=1.25, ge=1.0, le=2.0)
+    use_kelly_sizing: bool = Field(
+        default=True,
+        description="Scale conviction using Quarter-Kelly f* = 0.25 * (p*b - (1-p))/b instead of flat linear ramp.",
+    )
+    kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
+    kelly_payoff_ratio: float = Field(default=1.65, gt=0.1, le=10.0)
     base_risk_pct: float = Field(default=0.045, gt=0.0, le=0.25)
     entry_timeframe: str = "1h"
     trend_timeframe: str = "4h"
@@ -281,20 +288,30 @@ class MetaLabeledStrategy(BaseStrategy):
             self.signals_filtered += 1
             return None
 
-        # Linearly scale risk between min_risk_scale and 1.0 based on conviction
-        span = max(1e-6, self._config.high_conviction_probability - self._config.min_probability)
-        frac = float(np.clip((prob - self._config.min_probability) / span, 0.0, 1.0))
-        scale = self._config.min_risk_scale + frac * (1.0 - self._config.min_risk_scale)
+        if self._config.use_kelly_sizing:
+            # Fractional Kelly conviction sizing anchored to calibrated P(win) and empirical payoff ratio b
+            b = self._config.kelly_payoff_ratio
+            full_kelly = max(0.0, (prob * b - (1.0 - prob)) / b)
+            kelly_risk = full_kelly * self._config.kelly_fraction
+            base_r = max(sig.target_risk_pct or self._config.base_risk_pct, 1e-6)
+            scale = float(np.clip(kelly_risk / base_r, self._config.min_risk_scale, self._config.max_risk_scale))
+        else:
+            # Linearly scale risk between min_risk_scale and 1.0 based on conviction
+            span = max(1e-6, self._config.high_conviction_probability - self._config.min_probability)
+            frac = float(np.clip((prob - self._config.min_probability) / span, 0.0, 1.0))
+            scale = self._config.min_risk_scale + frac * (1.0 - self._config.min_risk_scale)
+
         base_risk = sig.target_risk_pct or self._config.base_risk_pct
 
         return sig.model_copy(
             update={
                 "strategy_id": self.strategy_id,
-                "target_risk_pct": round(base_risk * scale, 5),
+                "target_risk_pct": round(min(0.25, base_risk * scale), 5),
                 "metadata": {
                     **sig.metadata,
                     "meta_prob": round(prob, 4),
                     "meta_scale": round(scale, 3),
+                    "kelly_sized": self._config.use_kelly_sizing,
                 },
             }
         )
