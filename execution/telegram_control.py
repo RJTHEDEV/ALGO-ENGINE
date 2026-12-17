@@ -1,8 +1,11 @@
-"""Interactive Telegram remote control bot for Algo-Engine (Operational Freedom).
+"""Interactive Telegram remote control bot for Algo-Engine (Operation Freedom).
 
-Supports mobile commands over Telegram Bot API long-polling (no open ports or webhooks required):
-- ``/status``          — Equity, open UPL, position count, risk throttle, regime & L2 feed health
+Supports mobile commands & one-tap inline buttons over Telegram Bot API long-polling
+(no open ports or webhooks required):
+- ``/status``          — Equity, open UPL, position count, risk throttle, regime & L2 feed health (+ inline buttons)
 - ``/positions``       — Detailed list of open positions with SL distance, Liq Px, and UPL
+- ``/scorecard``       — Exchange-authoritative closed-trade Win/Loss, Realized PnL & Best/Worst trade
+- ``/close <SYMBOL>``  — Surgically market-close a single open position (e.g. ``/close TIA``)
 - ``/pause``           — Pause new entries (exits, trailing SLs & kill switch remain active)
 - ``/resume``          — Resume new entries
 - ``/flatten CONFIRM`` — Emergency cancel-all & market-flatten all open positions
@@ -10,7 +13,7 @@ Supports mobile commands over Telegram Bot API long-polling (no open ports or we
 
 Security invariant:
 - Loads ``TELEGRAM_BOT_TOKEN`` and ``TELEGRAM_CHAT_ID`` exclusively from ``Settings``.
-- Strictly rejects any message whose ``chat.id`` does not match ``TELEGRAM_CHAT_ID``.
+- Strictly rejects any message or button tap whose ``chat.id`` does not match ``TELEGRAM_CHAT_ID``.
 """
 
 from __future__ import annotations
@@ -27,6 +30,17 @@ from core.models import utc_now
 from risk.manager import RiskManager
 
 logger = logging.getLogger(__name__)
+
+_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "status", "description": "Live equity, UPL, risk, regime & L2 feed"},
+    {"command": "positions", "description": "Open positions with SL, Liq & PnL"},
+    {"command": "scorecard", "description": "Closed-trade Win/Loss & realized PnL"},
+    {"command": "close", "description": "Close one position (e.g. /close TIA)"},
+    {"command": "pause", "description": "Pause new entries (keep exits & SLs active)"},
+    {"command": "resume", "description": "Resume new entries"},
+    {"command": "flatten", "description": "Emergency flatten all (/flatten CONFIRM)"},
+    {"command": "help", "description": "Show command reference"},
+]
 
 
 class TelegramController:
@@ -58,27 +72,61 @@ class TelegramController:
     def _api_url(self, method: str) -> str:
         return f"https://api.telegram.org/bot{self._token}/{method}"
 
-    async def send_reply(self, text: str) -> None:
+    def _status_keyboard(self) -> dict[str, Any]:
+        paused = getattr(self._runner, "entries_paused", False)
+        toggle_btn = (
+            {"text": "Resume Entries", "callback_data": "/resume"}
+            if paused
+            else {"text": "Pause Entries", "callback_data": "/pause"}
+        )
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Refresh", "callback_data": "/status"},
+                    {"text": "Positions", "callback_data": "/positions"},
+                    {"text": "Scorecard", "callback_data": "/scorecard"},
+                ],
+                [toggle_btn],
+            ]
+        }
+
+    async def send_reply(self, text: str, *, reply_markup: dict[str, Any] | None = None) -> None:
         if not self.enabled:
             return
+        payload: dict[str, Any] = {"chat_id": self._chat_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             await asyncio.to_thread(
                 self._post_fn,
                 self._api_url("sendMessage"),
-                json={"chat_id": self._chat_id, "text": text},
+                json=payload,
                 timeout=10,
             )
         except Exception as exc:
             logger.warning("Telegram reply delivery failed: %s", exc)
 
+    async def _register_commands(self) -> None:
+        try:
+            await asyncio.to_thread(
+                self._post_fn,
+                self._api_url("setMyCommands"),
+                json={"commands": _BOT_COMMANDS},
+                timeout=10,
+            )
+        except Exception as exc:
+            logger.debug("Telegram setMyCommands skipped: %s", exc)
+
     async def start(self) -> None:
         if not self.enabled or self._running:
             return
         self._running = True
+        await self._register_commands()
         self._task = asyncio.create_task(self._poll_loop(), name="telegram_control_loop")
         logger.info("TelegramController started (chat_id=%s)", self._chat_id)
         await self.send_reply(
-            "Algo-Engine online. Send /status, /positions, /pause, /resume, or /help."
+            "Algo-Engine online. Tap a button below or type / for commands.",
+            reply_markup=self._status_keyboard(),
         )
 
     async def stop(self) -> None:
@@ -117,7 +165,34 @@ class TelegramController:
                 backoff = min(30.0, backoff * 2.0)
 
     async def handle_update(self, update: dict[str, Any]) -> str | None:
-        """Validate sender chat_id and dispatch a single Telegram update."""
+        """Validate sender chat_id and dispatch a Telegram message or inline button tap."""
+        cb = update.get("callback_query")
+        if isinstance(cb, dict):
+            cb_msg = cb.get("message") or {}
+            sender_chat_id = str((cb_msg.get("chat") or {}).get("id", "")).strip()
+            if sender_chat_id != self._chat_id:
+                logger.warning("Ignored unauthorized Telegram button tap from chat_id=%s", sender_chat_id)
+                return None
+            cb_id = str(cb.get("id") or "")
+            if cb_id:
+                try:
+                    await asyncio.to_thread(
+                        self._post_fn,
+                        self._api_url("answerCallbackQuery"),
+                        json={"callback_query_id": cb_id},
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+            data_cmd = str(cb.get("data") or "").strip()
+            if not data_cmd.startswith("/"):
+                return None
+            reply = await self.handle_command(data_cmd)
+            if reply:
+                markup = self._status_keyboard() if data_cmd.startswith(("/status", "/pause", "/resume")) else None
+                await self.send_reply(reply, reply_markup=markup)
+            return reply
+
         msg = update.get("message") or update.get("edited_message")
         if not isinstance(msg, dict):
             return None
@@ -133,7 +208,9 @@ class TelegramController:
 
         reply = await self.handle_command(text)
         if reply:
-            await self.send_reply(reply)
+            cmd_head = text.split()[0].split("@")[0].lower()
+            markup = self._status_keyboard() if cmd_head in {"/status", "/start", "/pause", "/resume"} else None
+            await self.send_reply(reply, reply_markup=markup)
         return reply
 
     async def handle_command(self, raw_text: str) -> str:
@@ -147,6 +224,8 @@ class TelegramController:
                 "Algo-Engine Remote Controls:\n"
                 "/status — Equity, UPL, Risk, Regime & L2 Health\n"
                 "/positions — Open positions with SL, Liq & PnL\n"
+                "/scorecard — Closed-trade Win/Loss & realized PnL\n"
+                "/close <SYM> — Close one position (e.g. /close TIA)\n"
                 "/pause — Pause new entries (exits & SLs stay active)\n"
                 "/resume — Resume new entries\n"
                 "/flatten CONFIRM — Emergency cancel-all & close all positions"
@@ -157,6 +236,14 @@ class TelegramController:
 
         if cmd == "/positions":
             return self._cmd_positions()
+
+        if cmd == "/scorecard":
+            return await self._cmd_scorecard()
+
+        if cmd == "/close":
+            if not arg:
+                return "Usage: /close <SYMBOL> (e.g. /close TIA or /close TIAUSDT)"
+            return await self._cmd_close_symbol(arg)
 
         if cmd == "/pause":
             self._runner.pause_entries()
@@ -233,6 +320,57 @@ class TelegramController:
                 f"SL {sl_str} | Liq {liq_str} | UPL ${p.unrealized_pnl:+.2f}"
             )
         return "\n".join(lines)
+
+    async def _cmd_scorecard(self) -> str:
+        bybit = self._runner._brokers.get("bybit")
+        if bybit is None or not hasattr(bybit, "_ensure_http"):
+            return "Scorecard unavailable (no Bybit broker attached)."
+        try:
+            http = bybit._ensure_http()
+            if not hasattr(http, "get_closed_pnl"):
+                return "Scorecard unavailable on this broker client."
+            resp = await asyncio.to_thread(http.get_closed_pnl, category="linear", limit=50)
+            rows = resp.get("result", {}).get("list", []) or []
+            if not rows:
+                return "Closed Scorecard: No closed trades yet."
+            pnls = [float(r.get("closedPnl") or 0.0) for r in rows]
+            wins = sum(1 for x in pnls if x > 0)
+            losses = len(pnls) - wins
+            wr = wins / len(pnls) * 100.0
+            return (
+                f"Closed Scorecard (Last {len(pnls)} trades):\n"
+                f"Realized PnL: ${sum(pnls):+.2f}\n"
+                f"Record: {wins}W / {losses}L ({wr:.0f}% Win)\n"
+                f"Best: ${max(pnls):+.2f} | Worst: ${min(pnls):+.2f}"
+            )
+        except Exception as exc:
+            return f"Failed to fetch scorecard: {exc}"
+
+    async def _cmd_close_symbol(self, raw_sym: str) -> str:
+        sym = raw_sym.upper()
+        positions = self._runner.positions
+        pos = positions.get(sym) or positions.get(f"{sym}USDT")
+        if pos is None or pos.is_flat:
+            return f"No open position found for {sym}."
+
+        target_sym = pos.instrument.symbol
+        entry = self._runner._symbol_to_entry.get(target_sym)
+        brk_name = entry.broker if entry is not None else next(iter(self._runner._brokers.keys()))
+        brk = self._runner._brokers[brk_name]
+
+        flatten_orders = RiskManager.build_flatten_orders([pos])
+        if not flatten_orders:
+            return f"Could not build close order for {target_sym} (qty below step)."
+
+        order = flatten_orders[0].model_copy(
+            update={"metadata": {**flatten_orders[0].metadata, "reason": "telegram_close", "urgent_exit": True}}
+        )
+        res = await brk.place_order(order)
+        await self._runner.reconcile_once()
+        return (
+            f"CLOSED {target_sym}: {res.side.value} {res.quantity} "
+            f"(status={res.status.value}, fill_px={res.avg_fill_price or 'MKT'})"
+        )
 
     async def _cmd_flatten(self) -> str:
         self._runner.pause_entries()

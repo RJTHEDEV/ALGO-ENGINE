@@ -1,16 +1,18 @@
-<#
+﻿<#
 .SYNOPSIS
-    Launches Algo-Engine live overnight while preventing Windows from entering sleep mode.
+    Launches Algo-Engine 24/7 on Windows with sleep prevention and auto-restart crash supervision.
 .EXAMPLE
     .\scripts\run_overnight.ps1
-    .\scripts\run_overnight.ps1 -Strategy mtf -Mode paper
+    .\scripts\run_overnight.ps1 -Strategy supertrend -Mode paper
 #>
 param(
     [ValidateSet("live", "paper")]
     [string]$Mode = "live",
     [ValidateSet("chandelier", "supertrend", "ensemble", "microflow", "mtf", "pullback", "starter")]
     [string]$Strategy = "supertrend",
-    [switch]$NoMaker
+    [switch]$NoMaker,
+    [switch]$NoAutoRestart,
+    [int]$RestartDelaySeconds = 15
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,23 +30,51 @@ public static class PowerUtil {
 }
 "@
 
-Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " Algo-Engine Overnight Launcher (Windows Sleep Prevention: ON)" -ForegroundColor Cyan
+Write-Host "========================================================================" -ForegroundColor Cyan
+Write-Host " Algo-Engine 24/7 Launcher (Sleep Prevention: ON | Auto-Restart: $(-not $NoAutoRestart))" -ForegroundColor Cyan
 Write-Host " Mode: $Mode | Strategy: $Strategy | Maker: $(-not $NoMaker)" -ForegroundColor Cyan
 Write-Host " Logs: logs\algo_engine.log | Press Ctrl+C for graceful shutdown" -ForegroundColor Cyan
-Write-Host "================================================================" -ForegroundColor Cyan
+Write-Host "========================================================================" -ForegroundColor Cyan
+
+# Interactive human confirmation once at launcher startup for live mode
+$liveConfirmed = $false
+if ($Mode -eq "live") {
+    $ack = Read-Host "LIVE MODE SAFETY CHECK — Type 'CONFIRM LIVE' to start supervised session"
+    if ($ack.Trim() -ne "CONFIRM LIVE") {
+        Write-Host "Confirmation failed. Aborting." -ForegroundColor Red
+        exit 1
+    }
+    $liveConfirmed = $true
+}
 
 [PowerUtil]::SetThreadExecutionState([PowerUtil]::ES_CONTINUOUS -bor [PowerUtil]::ES_SYSTEM_REQUIRED) | Out-Null
 
+$attempt = 0
 try {
-    $argsList = @("main.py", "--mode", $Mode, "--strategy", $Strategy)
-    if ($NoMaker) {
-        $argsList += "--taker"
+    while ($true) {
+        $attempt++
+        $argsList = @("main.py", "--mode", $Mode, "--strategy", $Strategy)
+        if ($NoMaker) {
+            $argsList += "--taker"
+        }
+
+        if ($liveConfirmed) {
+            "CONFIRM LIVE" | & ".\.venv\Scripts\python.exe" @argsList
+        } else {
+            & ".\.venv\Scripts\python.exe" @argsList
+        }
+        $exitCode = $LASTEXITCODE
+
+        if ($exitCode -eq 0 -or $NoAutoRestart) {
+            Write-Host "Algo-Engine exited cleanly (code=$exitCode)." -ForegroundColor Green
+            break
+        }
+
+        Write-Host "[SUPERVISOR] Algo-Engine exited unexpectedly (code=$exitCode, attempt=$attempt). Restarting in ${RestartDelaySeconds}s..." -ForegroundColor Yellow
+        Start-Sleep -Seconds $RestartDelaySeconds
     }
-    & ".\.venv\Scripts\python.exe" @argsList
 }
 finally {
-    # Restore default Windows power policy cleanly on exit
     [PowerUtil]::SetThreadExecutionState([PowerUtil]::ES_CONTINUOUS) | Out-Null
     Write-Host "Windows normal sleep policy restored." -ForegroundColor Yellow
 }

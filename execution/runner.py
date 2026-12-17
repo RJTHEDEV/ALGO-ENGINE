@@ -734,19 +734,25 @@ class LiveRunner:
             if broker_discrepancies:
                 logger.warning("Reconciliation discrepancies on %s: %s", name, broker_discrepancies)
                 all_discrepancies.extend(broker_discrepancies)
-                await self._alerter.send(
-                    "STATE_DRIFT",
-                    f"Broker '{name}' reconciliation drift detected: {broker_discrepancies}",
-                )
-                for disc in broker_discrepancies[:4]:
-                    self._recent_events.appendleft(
-                        {
-                            "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
-                            "type": "STATE_DRIFT",
-                            "symbol": str(disc.get("symbol", "")),
-                            "detail": f"local={disc.get('local_qty')} vs broker={disc.get('broker_qty')}",
-                        }
+                # Suppress noisy startup sync alerts; only alert on runtime position drift
+                if self._running:
+                    summary_lines = [
+                        f"{d.get('symbol')}: local={d.get('local_qty')} vs broker={d.get('broker_qty')}"
+                        for d in broker_discrepancies[:5]
+                    ]
+                    await self._alerter.send(
+                        "STATE_DRIFT",
+                        f"{name.upper()} position sync drift:\n" + "\n".join(summary_lines),
                     )
+                    for disc in broker_discrepancies[:4]:
+                        self._recent_events.appendleft(
+                            {
+                                "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                                "type": "STATE_DRIFT",
+                                "symbol": str(disc.get("symbol", "")),
+                                "detail": f"local={disc.get('local_qty')} vs broker={disc.get('broker_qty')}",
+                            }
+                        )
 
         self._positions = new_positions
         return all_discrepancies

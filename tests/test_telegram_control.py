@@ -196,3 +196,53 @@ async def test_telegram_rejects_unauthorized_chat_and_handles_commands(tmp_path:
     assert broker.placed[0].reduce_only is True
     assert broker.placed[0].side == Side.BUY
     assert runner.entries_paused is True
+
+
+@pytest.mark.asyncio
+async def test_telegram_inline_buttons_scorecard_and_close_single_symbol(tmp_path: Path) -> None:
+    inst = Instrument(symbol="TIAUSDT", exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.0001, qty_step=0.1)
+    broker = _RemoteMockBroker()
+
+    class _MockHTTP:
+        def get_closed_pnl(self, **kwargs: Any) -> dict[str, Any]:
+            return {"result": {"list": [{"closedPnl": "2.50"}, {"closedPnl": "-0.50"}]}}
+
+    broker._ensure_http = lambda: _MockHTTP()  # type: ignore[attr-defined]
+    pos = Position(instrument=inst, quantity=-50.0, avg_entry_price=0.23, market_price=0.22, unrealized_pnl=0.50, stop_loss=0.24)
+    broker.open_positions = [pos]
+
+    settings = Settings(
+        _env_file=None,
+        execution_sqlite_path=tmp_path / "tg2.db",
+        telegram_bot_token="123456:FAKE_TOKEN",
+        telegram_chat_id="999999",
+    )
+    db = StateDB(tmp_path / "tg2.db")
+    await db.initialize()
+
+    runner = LiveRunner(
+        settings=settings,
+        brokers={"bybit": broker},
+        watchlist=[WatchlistEntry(broker="bybit", instrument=inst, timeframe="1h")],
+        strategy=_DummyLongStrat(),
+        risk_manager=RiskManager(RiskConfig.from_settings(settings)),
+        state_db=db,
+    )
+    runner._positions["TIAUSDT"] = pos
+
+    posted: list[dict[str, Any]] = []
+    ctrl = TelegramController(settings, runner, post_fn=lambda url, json, timeout=10: posted.append({"url": url, "json": json}))
+
+    # 1. Unauthorized inline button tap ignored
+    assert await ctrl.handle_update({"callback_query": {"id": "cb1", "message": {"chat": {"id": 111}}, "data": "/pause"}}) is None
+
+    # 2. Authorized inline button tap for /scorecard
+    sc_reply = await ctrl.handle_update({"callback_query": {"id": "cb2", "message": {"chat": {"id": 999999}}, "data": "/scorecard"}})
+    assert sc_reply is not None and "$+2.00" in sc_reply and "1W / 1L" in sc_reply
+
+    # 3. /close TIA (short symbol without USDT suffix) surgically closes TIAUSDT
+    close_reply = await ctrl.handle_update({"message": {"chat": {"id": 999999}, "text": "/close TIA"}})
+    assert close_reply is not None and "CLOSED TIAUSDT" in close_reply
+    assert len(broker.placed) == 1
+    assert broker.placed[0].reduce_only is True
+    assert broker.placed[0].instrument.symbol == "TIAUSDT"
