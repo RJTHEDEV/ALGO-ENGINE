@@ -606,6 +606,7 @@ class BybitAdapter(BaseBroker):
                 channel_type="private",
                 api_key=self._settings.bybit_api_key.get_secret_value() or None,
                 api_secret=self._settings.bybit_api_secret.get_secret_value() or None,
+                private_auth_expire=30,
             )
         return self._ws_clients["private"]
 
