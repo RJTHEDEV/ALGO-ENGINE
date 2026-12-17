@@ -53,6 +53,16 @@ class MakerExecutionConfig(BaseModel):
     )
     fallback_to_market_on_exit: bool = True
     fallback_to_market_on_entry: bool = False
+    enable_expected_alpha_ioc: bool = Field(
+        default=True,
+        description="Route high-conviction entries via IOC when expected alpha exceeds 2x taker cost + runaway drift.",
+    )
+    taker_fee_bps: float = Field(default=5.5, ge=0.0)
+    inventory_skew_bps: float = Field(
+        default=1.5,
+        ge=0.0,
+        description="Avellaneda-Stoikov inventory/adverse-flow skew applied to passive PostOnly quotes (bps).",
+    )
 
 
 class MakerOrderExecutor:
@@ -86,6 +96,7 @@ class MakerOrderExecutor:
         self._total_maker_fills: int = 0
         self._total_amends: int = 0
         self._total_toxicity_pulls: int = 0
+        self._total_alpha_ioc_routes: int = 0
 
     @property
     def config(self) -> MakerExecutionConfig:
@@ -152,6 +163,63 @@ class MakerOrderExecutor:
 
         return ""
 
+    def should_route_expected_alpha_ioc(
+        self,
+        order: OrderRequest,
+        micro: MicrostructureState | None,
+    ) -> tuple[bool, str]:
+        """Expected-Alpha Execution Router: cross spread via IOC only on runaway high-conviction alpha."""
+        if not self._config.enable_expected_alpha_ioc or order.reduce_only or micro is None or micro.is_feed_stale:
+            return False, ""
+        meta = order.metadata or {}
+        if "expected_alpha_bps" in meta:
+            expected_alpha_bps = float(meta["expected_alpha_bps"])
+        elif "meta_prob" in meta:
+            meta_prob = float(meta["meta_prob"])
+            expected_alpha_bps = max(0.0, (meta_prob - 0.50) * 180.0)
+        else:
+            return False, ""
+
+        # Favorable runaway drift: book & external venue moving away in our trade direction
+        sign = 1.0 if order.side == Side.BUY else -1.0
+        favorable_drift_bps = sign * (micro.lead_lag_dislocation_bps + micro.micro_price_edge_bps)
+        taker_cost_bps = self._config.taker_fee_bps + 0.5 * max(micro.spread_bps, 0.0)
+        if favorable_drift_bps >= 4.0 and expected_alpha_bps >= taker_cost_bps * 2.0:
+            return True, f"ALPHA_IOC(alpha={expected_alpha_bps:.1f}bp,drift={favorable_drift_bps:.1f}bp)"
+        return False, ""
+
+    def compute_avellaneda_stoikov_quote(
+        self,
+        *,
+        order: OrderRequest,
+        bid: float,
+        ask: float,
+        micro: MicrostructureState | None,
+        inventory_ratio: float = 0.0,
+    ) -> float:
+        """Compute strictly passive PostOnly quote skewed by Stoikov micro-price & inventory risk."""
+        base_px = bid if order.side == Side.BUY else ask
+        if bid <= 0.0 or ask <= 0.0 or base_px <= 0.0:
+            return order.instrument.round_price(base_px)
+
+        mid = 0.5 * (bid + ask)
+        tick = max(order.instrument.tick_size, 1e-8)
+        skew_bps = inventory_ratio * self._config.inventory_skew_bps
+        if micro is not None and not micro.is_feed_stale:
+            # Lean 1 tick passive if Stoikov micro-price is actively pushing against our resting side
+            adverse_micro = -micro.micro_price_edge_bps if order.side == Side.BUY else micro.micro_price_edge_bps
+            if adverse_micro >= 3.0:
+                skew_bps += self._config.inventory_skew_bps
+
+        if order.side == Side.BUY:
+            raw_px = base_px - (mid * max(0.0, skew_bps) / 10_000.0)
+            clamped = min(raw_px, ask - tick)
+            return order.instrument.round_price(max(tick, clamped))
+
+        raw_px = base_px + (mid * max(0.0, -skew_bps if inventory_ratio < 0 else skew_bps) / 10_000.0)
+        clamped = max(raw_px, bid + tick)
+        return order.instrument.round_price(clamped)
+
     async def execute(
         self,
         broker: Any,
@@ -174,9 +242,18 @@ class MakerOrderExecutor:
         if not hasattr(broker, "get_best_bid_ask") and self._get_live_book(order.instrument.symbol) is None:
             return await broker.place_order(order)
 
-        # Pre-post toxicity / stale-feed guard for new entries
+        # Pre-post toxicity / stale-feed guard & Expected-Alpha IOC router for new entries
         micro = self._get_microstructure(order.instrument.symbol)
         if not order.reduce_only and micro is not None:
+            route_ioc, ioc_reason = self.should_route_expected_alpha_ioc(order, micro)
+            if route_ioc:
+                self._total_alpha_ioc_routes += 1
+                logger.info("Expected-Alpha router crossing spread for %s: %s", order.instrument.symbol, ioc_reason)
+                ioc_order = order.model_copy(
+                    update={"order_type": OrderType.MARKET, "limit_price": None, "time_in_force": TimeInForce.IOC}
+                )
+                return await broker.place_order(ioc_order)
+
             pre_pull = self._check_adverse_pull(
                 order=order,
                 quote_price=0.0,
@@ -204,7 +281,12 @@ class MakerOrderExecutor:
             logger.warning("Failed to fetch BBO for %s (%s); falling back to direct order.", order.instrument.symbol, exc)
             return await broker.place_order(order)
 
-        anchor_price = order.instrument.round_price(bid if order.side == Side.BUY else ask)
+        anchor_price = self.compute_avellaneda_stoikov_quote(
+            order=order,
+            bid=bid,
+            ask=ask,
+            micro=micro,
+        )
         current_quote_price = anchor_price
         initial_queue_vol = book.volume_at_price(order.side, current_quote_price) if book is not None else 0.0
 

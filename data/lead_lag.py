@@ -19,7 +19,8 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from statistics import median
 from typing import Any
 
 from core.models import ensure_utc, utc_now
@@ -55,8 +56,80 @@ class ExternalBBO:
         return self.bid or self.ask
 
 
+class SyntheticFairValueEngine:
+    """Fuses real-time BBOs across multiple venues (Binance + Coinbase + Bybit) into a single FairPrice.
+
+    Applies venue liquidity weights, drops stale quotes older than ``max_quote_age_seconds``,
+    and filters single-venue outlier spikes (> ``outlier_bps`` from cross-venue median).
+    """
+
+    DEFAULT_WEIGHTS: dict[str, float] = {
+        "binance": 0.50,
+        "coinbase": 0.30,
+        "bybit": 0.20,
+    }
+
+    def __init__(
+        self,
+        *,
+        venue_weights: dict[str, float] | None = None,
+        max_quote_age_seconds: float = 5.0,
+        outlier_bps: float = 150.0,
+    ) -> None:
+        self._weights = {k.lower(): float(v) for k, v in (venue_weights or self.DEFAULT_WEIGHTS).items()}
+        self._max_age = timedelta(seconds=max(0.5, max_quote_age_seconds))
+        self._outlier_bps = max(10.0, outlier_bps)
+        self._quotes: dict[str, dict[str, ExternalBBO]] = {}
+
+    def update(self, bbo: ExternalBBO) -> None:
+        sym = bbo.symbol.upper()
+        self._quotes.setdefault(sym, {})[bbo.venue.lower()] = bbo
+
+    def compute(
+        self,
+        symbol: str,
+        *,
+        local_mid: float | None = None,
+        now: datetime | None = None,
+    ) -> tuple[float, float, int]:
+        """Return ``(synthetic_fair_price, dislocation_bps_vs_local, active_venue_count)``."""
+        sym = symbol.upper()
+        ts_now = ensure_utc(now) if now is not None else utc_now()
+        venue_map = self._quotes.get(sym, {})
+
+        fresh: list[tuple[str, float, float]] = []
+        for venue, q in venue_map.items():
+            if q.mid <= 0.0:
+                continue
+            if (ts_now - q.timestamp_utc) > self._max_age:
+                continue
+            fresh.append((venue, q.mid, self._weights.get(venue, 0.20)))
+
+        if local_mid is not None and local_mid > 0.0 and "bybit" not in {v for v, _, _ in fresh}:
+            fresh.append(("bybit", float(local_mid), self._weights.get("bybit", 0.20)))
+
+        if not fresh:
+            return (float(local_mid) if local_mid and local_mid > 0 else 0.0), 0.0, 0
+
+        # Outlier rejection when 3+ venues are live
+        if len(fresh) >= 3:
+            med = median(m for _, m, _ in fresh)
+            filtered = [item for item in fresh if abs(item[1] - med) / max(med, 1e-12) * 10_000.0 <= self._outlier_bps]
+            if filtered:
+                fresh = filtered
+
+        w_sum = sum(w for _, _, w in fresh)
+        fair_px = sum(m * w for _, m, w in fresh) / max(w_sum, 1e-12)
+        disloc_bps = (
+            ((fair_px - local_mid) / local_mid) * 10_000.0
+            if (local_mid is not None and local_mid > 0.0 and fair_px > 0.0)
+            else 0.0
+        )
+        return fair_px, disloc_bps, len(fresh)
+
+
 class CrossVenueLeadLagWatcher:
-    """Async Binance public ``bookTicker`` watcher computing cross-venue lead-lag dislocations."""
+    """Async multi-venue (Binance + Coinbase) watcher computing Synthetic Fair Value & lead-lag dislocations."""
 
     def __init__(
         self,
@@ -66,19 +139,30 @@ class CrossVenueLeadLagWatcher:
         on_dislocation: Callable[[str, float], Any] | None = None,
         venue: str = "binance",
         ws_base_url: str = "wss://stream.binance.com:9443/stream",
+        enable_coinbase: bool = True,
+        coinbase_ws_url: str = "wss://ws-feed.exchange.coinbase.com",
     ) -> None:
         self._symbols = [s.upper() for s in symbols]
         self._local_mid_provider = local_mid_provider
         self._on_dislocation = on_dislocation
         self._venue = venue
         self._ws_base_url = ws_base_url
+        self._enable_coinbase = enable_coinbase
+        self._coinbase_ws_url = coinbase_ws_url
+        self._fv_engine = SyntheticFairValueEngine()
         self._latest_bbo: dict[str, ExternalBBO] = {}
+        self._fair_prices: dict[str, float] = {}
         self._dislocations_bps: dict[str, float] = {}
         self._running = False
         self._task: asyncio.Task[Any] | None = None
+        self._cb_task: asyncio.Task[Any] | None = None
 
     def get_dislocation_bps(self, symbol: str) -> float:
         return self._dislocations_bps.get(symbol.upper(), 0.0)
+
+    def get_fair_price(self, symbol: str) -> float | None:
+        val = self._fair_prices.get(symbol.upper())
+        return val if (val is not None and val > 0.0) else None
 
     def get_external_bbo(self, symbol: str) -> ExternalBBO | None:
         return self._latest_bbo.get(symbol.upper())
@@ -89,19 +173,32 @@ class CrossVenueLeadLagWatcher:
         bid: float,
         ask: float,
         timestamp_utc: datetime | None = None,
+        *,
+        venue: str | None = None,
     ) -> float:
-        """Process an external BBO update and return the computed lead-lag dislocation in bps."""
+        """Process an external BBO update, fuse Synthetic Fair Value, and return lead-lag dislocation in bps."""
         sym = symbol.upper()
         ts = ensure_utc(timestamp_utc) if timestamp_utc is not None else utc_now()
-        bbo = ExternalBBO(venue=self._venue, symbol=sym, bid=float(bid), ask=float(ask), timestamp_utc=ts)
+        vname = (venue or self._venue).lower()
+        bbo = ExternalBBO(venue=vname, symbol=sym, bid=float(bid), ask=float(ask), timestamp_utc=ts)
         self._latest_bbo[sym] = bbo
+        self._fv_engine.update(bbo)
 
         local_mid = self._local_mid_provider(sym)
         if local_mid is None or local_mid <= 0.0 or bbo.mid <= 0.0:
             self._dislocations_bps[sym] = 0.0
             return 0.0
 
-        dislocation_bps = ((bbo.mid - local_mid) / local_mid) * 10_000.0
+        # When only one external venue is active, preserve exact external-vs-local dislocation;
+        # when 2+ external venues are live, use Synthetic Fair Value dislocation.
+        ext_venues = len(self._fv_engine._quotes.get(sym, {}))
+        if ext_venues >= 2:
+            fair_px, dislocation_bps, _ = self._fv_engine.compute(sym, local_mid=local_mid, now=ts)
+            self._fair_prices[sym] = fair_px
+        else:
+            self._fair_prices[sym] = bbo.mid
+            dislocation_bps = ((bbo.mid - local_mid) / local_mid) * 10_000.0
+
         self._dislocations_bps[sym] = dislocation_bps
         if self._on_dislocation is not None:
             self._on_dislocation(sym, dislocation_bps)
@@ -116,16 +213,68 @@ class CrossVenueLeadLagWatcher:
             return
         self._running = True
         self._task = asyncio.create_task(self._run_loop(), name="lead_lag_watcher")
+        if self._enable_coinbase:
+            self._cb_task = asyncio.create_task(self._run_coinbase_loop(), name="lead_lag_coinbase")
 
     async def stop(self) -> None:
         self._running = False
-        if self._task is not None:
-            self._task.cancel()
+        for t in (self._task, self._cb_task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        self._task = None
+        self._cb_task = None
+
+    async def _run_coinbase_loop(self) -> None:
+        """Secondary Coinbase Spot ticker stream feeding USD pairs into SyntheticFairValueEngine."""
+        try:
+            import websockets
+        except ImportError:  # pragma: no cover
+            return
+
+        product_to_sym = {
+            f"{s[:-4]}-USD": s for s in self._symbols if s.endswith("USDT") and len(s) > 4
+        }
+        if not product_to_sym:
+            return
+
+        sub_msg = json.dumps(
+            {
+                "type": "subscribe",
+                "product_ids": list(product_to_sym.keys()),
+                "channels": ["ticker"],
+            }
+        )
+        backoff = 2.0
+        while self._running:
             try:
-                await self._task
+                async with websockets.connect(self._coinbase_ws_url, ping_interval=20, ping_timeout=10) as ws:
+                    await ws.send(sub_msg)
+                    backoff = 2.0
+                    logger.info("Coinbase FairValue feed connected (%d products)", len(product_to_sym))
+                    async for raw_msg in ws:
+                        if not self._running:
+                            break
+                        payload = _decode_json(raw_msg)
+                        if payload.get("type") != "ticker":
+                            continue
+                        pid = str(payload.get("product_id", ""))
+                        sym = product_to_sym.get(pid)
+                        if not sym:
+                            continue
+                        bid = float(payload.get("best_bid") or 0.0)
+                        ask = float(payload.get("best_ask") or 0.0)
+                        if bid > 0 and ask > 0:
+                            self.on_external_bbo(sym, bid, ask, utc_now(), venue="coinbase")
             except asyncio.CancelledError:
-                pass
-            self._task = None
+                break
+            except Exception as exc:
+                logger.debug("Coinbase FairValue WS disconnected (%s); retrying in %.1fs", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
 
     async def _run_loop(self) -> None:
         try:
