@@ -47,6 +47,7 @@ _BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "radar", "description": "Top watchlist L2 OBI, Toxicity & Signal radar"},
     {"command": "chart", "description": "24h Equity & Drawdown dark-mode PNG chart"},
     {"command": "scorecard", "description": "Closed-trade Win/Loss & realized PnL"},
+    {"command": "shadow", "description": "Shadow Arena leaderboard & CUSUM decay guard"},
     {"command": "alerts", "description": "Alert mode: /alerts all | fills | critical"},
     {"command": "close", "description": "Close one position (e.g. /close TIA)"},
     {"command": "pause", "description": "Pause new entries (keep exits & SLs active)"},
@@ -420,6 +421,8 @@ class TelegramController:
             return self._back_keyboard("/radar")
         if head == "/scorecard":
             return self._back_keyboard("/scorecard")
+        if head == "/shadow":
+            return self._back_keyboard("/shadow")
         if head == "/flatten":
             return self._status_keyboard() if arg == "CONFIRM" else self._risk_menu_keyboard(confirm_flatten=True)
         return None
@@ -668,6 +671,9 @@ class TelegramController:
         if cmd == "/scorecard":
             return await self._cmd_scorecard()
 
+        if cmd == "/shadow":
+            return self._cmd_shadow()
+
         if cmd == "/riskmenu":
             return self._cmd_risk_menu()
 
@@ -910,6 +916,30 @@ class TelegramController:
             f"<b>📡 L2 Microstructure Radar (Top {min(10, len(rows))}/{len(r._entries)})</b>\n"
             f"<pre>{body}</pre>"
         )
+
+    def _cmd_shadow(self) -> str:
+        arena = getattr(self._runner, "_shadow_arena", None)
+        decay = getattr(self._runner, "_alpha_decay", None)
+        lines = ["<b>🧪 Live Shadow Arena &amp; CUSUM Decay</b>"]
+        if arena is not None:
+            lb = arena.leaderboard()
+            if lb:
+                tbl = ["CHALLENGER         RET%    DD%    PF  TRD", "-----------------------------------------"]
+                for r in lb:
+                    sid = str(r["strategy_id"])[:16]
+                    tbl.append(
+                        f"{sid:<16} {r['return_pct']:>+6.2f}% {r['max_dd_pct']:>5.1f}% {r['profit_factor']:>5.2f} {r['trades']:>4d}"
+                    )
+                lines.append(f"<pre>{html.escape(chr(10).join(tbl))}</pre>")
+            else:
+                lines.append("No shadow challengers configured.")
+        if decay is not None:
+            dec = decay.decaying_symbols()
+            if dec:
+                lines.append(f"⚠ <b>CUSUM Throttled (25% size):</b> <code>{html.escape(', '.join(dec))}</code>")
+            else:
+                lines.append("CUSUM Alpha-Decay: <code>ALL PAIRS HEALTHY (100%)</code>")
+        return "\n".join(lines)
 
     async def _cmd_scorecard(self) -> str:
         bybit = self._runner._brokers.get("bybit")

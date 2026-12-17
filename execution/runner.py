@@ -40,12 +40,16 @@ from data.lead_lag import CrossVenueLeadLagWatcher
 from data.sentiment import BybitSentimentClient, SentimentSnapshot
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
+from execution.shadow_arena import ShadowArena
 from execution.state_db import StateDB
 from execution.telegram_control import TelegramController
 from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
+from risk.alpha_decay import CUSUMAlphaDecayGuard
 from risk.manager import RiskDecision, RiskManager
 from strategy.base import BaseStrategy
+from strategy.crypto_algos import SupertrendEnsembleConfig, SupertrendEnsembleStrategy
+from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.regime_allocator import RegimeAllocator
 
 logger = logging.getLogger(__name__)
@@ -196,6 +200,8 @@ class LiveRunner:
         alerter: WebhookAlerter | None = None,
         maker_executor: Any | None = None,
         stat_arb_pod: Any | None = None,
+        shadow_arena: ShadowArena | None = None,
+        alpha_decay_guard: CUSUMAlphaDecayGuard | None = None,
     ) -> None:
         if brokers:
             self._brokers: dict[str, BaseBroker] = {k.lower(): v for k, v in brokers.items()}
@@ -211,6 +217,13 @@ class LiveRunner:
         self._alerter = alerter or WebhookAlerter(settings)
         self._maker_executor = maker_executor
         self._stat_arb_pod = stat_arb_pod
+        self._alpha_decay = alpha_decay_guard or CUSUMAlphaDecayGuard()
+        self._shadow_arena: ShadowArena = shadow_arena or ShadowArena(
+            [
+                ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe="1h", trend_timeframe="4h")),
+                SupertrendEnsembleStrategy(SupertrendEnsembleConfig(entry_timeframe="1h", trend_timeframe="4h")),
+            ]
+        )
         self._trailing_stop = TrailingStopManager(
             TrailingStopConfig(enabled=settings.trailing_stop_enabled)
         )
@@ -325,6 +338,9 @@ class LiveRunner:
                 saved_sl = await self._db.load_state("trailing_stop_state")
                 if isinstance(saved_sl, dict):
                     self._trailing_stop.restore_state(saved_sl)
+                saved_decay = await self._db.load_state("alpha_decay_state")
+                if isinstance(saved_decay, dict):
+                    self._alpha_decay.restore_state(saved_decay)
             except Exception as exc:
                 logger.warning("Failed to restore persisted risk/SL state: %s", exc)
 
@@ -605,6 +621,9 @@ class LiveRunner:
 
         entry_notional = max(closed_pos.instrument.notional_value(abs(closed_pos.quantity), closed_pos.avg_entry_price), 1e-8)
         pnl_pct = (realized_pnl / entry_notional) * 100.0
+        decayed_now = self._alpha_decay.record_trade_return(symbol, realized_pnl / entry_notional)
+        if decayed_now:
+            logger.warning("CUSUM Alpha-Decay triggered on %s: throttling slot size to %.0f%%.", symbol, self._alpha_decay.size_multiplier(symbol) * 100.0)
         hold_sec = max(0, int((utc_now() - closed_pos.updated_at).total_seconds()))
         hold_str = f"{hold_sec // 3600}h {(hold_sec % 3600) // 60}m"
         side_lbl = "LONG" if closed_pos.quantity > 0 else "SHORT"
@@ -680,6 +699,14 @@ class LiveRunner:
                         )
                 except Exception as exc:
                     logger.warning("Failed to update trailing SL for %s: %s", symbol, exc)
+
+        # Feed zero-capital Live Shadow Arena challengers on identical live bar & L2 spread
+        if self._running and self._shadow_arena is not None:
+            self._shadow_arena.on_bar(
+                bar=bar,
+                bars_by_tf=bars_by_tf,
+                book=stream_mgr.get_orderbook(symbol),
+            )
 
         signal_obj = self._strategy.on_bars(
             instrument=entry.instrument,
@@ -926,7 +953,8 @@ class LiveRunner:
                                 max_corr,
                             )
 
-                combined_scale = round(max(0.35, min(1.35, corr_scale * vol_scale * sentiment_scale)), 4)
+                decay_scale = self._alpha_decay.size_multiplier(symbol) if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} else 1.0
+                combined_scale = round(max(0.25, min(1.35, corr_scale * vol_scale * sentiment_scale * decay_scale)), 4)
                 order = self._risk.build_order_from_signal(
                     signal_obj,
                     equity=broker_equity,
@@ -1412,6 +1440,8 @@ class LiveRunner:
                     "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
                     "tg_enabled": bool(self._telegram_controller.enabled),
                 }
+                state_batch["shadow_leaderboard"] = self._shadow_arena.leaderboard()
+                state_batch["alpha_decay_state"] = self._alpha_decay.export_state()
 
                 if batch_fn is not None:
                     await batch_fn(state_batch)

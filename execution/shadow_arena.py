@@ -1,0 +1,184 @@
+"""Live Shadow Execution Arena (Stage 3) — Zero-capital live challenger benchmarking.
+
+Evaluates challenger strategies in real time on identical live bars and live L2 order-book
+spreads alongside production, tracking realistic fees, stop-loss hits, equity, MaxDD, and
+Profit Factor without ever sending real broker orders.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+import pandas as pd
+
+from core.models import Bar, OrderBookSnapshot, Position, SignalAction
+from strategy.base import BaseStrategy
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _ShadowAccount:
+    strategy_id: str
+    strategy: BaseStrategy
+    initial_capital: float = 1_000.0
+    cash: float = 1_000.0
+    peak_equity: float = 1_000.0
+    max_drawdown_pct: float = 0.0
+    positions: dict[str, Position] = field(default_factory=dict)
+    closed_pnls: list[float] = field(default_factory=list)
+    total_fees: float = 0.0
+
+    def equity(self, marks: dict[str, float]) -> float:
+        upl = 0.0
+        for sym, pos in self.positions.items():
+            px = marks.get(sym, pos.market_price or pos.avg_entry_price)
+            upl += (px - pos.avg_entry_price) * pos.quantity * pos.instrument.contract_multiplier
+        return self.cash + upl
+
+    def summary(self, marks: dict[str, float]) -> dict[str, Any]:
+        eq = self.equity(marks)
+        ret_pct = ((eq - self.initial_capital) / self.initial_capital * 100.0) if self.initial_capital > 0 else 0.0
+        wins = [p for p in self.closed_pnls if p > 0]
+        losses = [abs(p) for p in self.closed_pnls if p <= 0]
+        pf = (sum(wins) / sum(losses)) if losses and sum(losses) > 0 else (9.99 if wins else 0.0)
+        wr = (len(wins) / len(self.closed_pnls) * 100.0) if self.closed_pnls else 0.0
+        return {
+            "strategy_id": self.strategy_id,
+            "equity": round(eq, 2),
+            "return_pct": round(ret_pct, 2),
+            "max_dd_pct": round(self.max_drawdown_pct * 100.0, 2),
+            "profit_factor": round(pf, 2),
+            "win_rate_pct": round(wr, 1),
+            "trades": len(self.closed_pnls),
+            "open_positions": len(self.positions),
+            "fees": round(self.total_fees, 4),
+        }
+
+
+class ShadowArena:
+    """Runs multiple zero-capital shadow challenger strategies on live bars & L2 spreads."""
+
+    def __init__(
+        self,
+        challengers: list[BaseStrategy],
+        *,
+        initial_capital: float = 1_000.0,
+        fee_bps: float = 2.0,
+        slot_equity_pct: float = 0.90,
+        max_open_positions: int = 3,
+    ) -> None:
+        self._accounts: dict[str, _ShadowAccount] = {
+            s.strategy_id: _ShadowAccount(
+                strategy_id=s.strategy_id,
+                strategy=s,
+                initial_capital=initial_capital,
+                cash=initial_capital,
+                peak_equity=initial_capital,
+            )
+            for s in challengers
+        }
+        self._fee_rate = fee_bps / 10_000.0
+        self._slot_equity_pct = slot_equity_pct
+        self._max_open_positions = max_open_positions
+        self._latest_marks: dict[str, float] = {}
+
+    @property
+    def challenger_ids(self) -> list[str]:
+        return list(self._accounts.keys())
+
+    def on_bar(
+        self,
+        *,
+        bar: Bar,
+        bars_by_tf: dict[str, pd.DataFrame],
+        book: OrderBookSnapshot | None = None,
+    ) -> None:
+        """Evaluate every shadow challenger on a newly closed bar (never raises into live loop)."""
+        sym = bar.instrument.symbol
+        self._latest_marks[sym] = bar.close
+        half_spread = ((book.spread_bps / 2.0) / 10_000.0) if (book is not None and book.spread_bps > 0) else 0.0001
+
+        for acc in self._accounts.values():
+            try:
+                self._step_account(acc, bar=bar, bars_by_tf=bars_by_tf, half_spread=half_spread)
+            except Exception as exc:
+                logger.debug("Shadow challenger %s error on %s: %s", acc.strategy_id, sym, exc)
+
+    def _close_shadow_pos(self, acc: _ShadowAccount, sym: str, exit_px: float) -> None:
+        pos = acc.positions.pop(sym, None)
+        if pos is None or pos.is_flat:
+            return
+        gross = (exit_px - pos.avg_entry_price) * pos.quantity * pos.instrument.contract_multiplier
+        fee = abs(pos.quantity) * exit_px * pos.instrument.contract_multiplier * self._fee_rate
+        net = gross - fee
+        acc.cash += net
+        acc.total_fees += fee
+        acc.closed_pnls.append(net)
+
+    def _step_account(
+        self,
+        acc: _ShadowAccount,
+        *,
+        bar: Bar,
+        bars_by_tf: dict[str, pd.DataFrame],
+        half_spread: float,
+    ) -> None:
+        sym = bar.instrument.symbol
+        pos = acc.positions.get(sym)
+
+        # 1. Check intrabar stop-loss hit first
+        if pos is not None and not pos.is_flat and pos.stop_loss is not None:
+            if pos.quantity > 0 and bar.low <= pos.stop_loss:
+                self._close_shadow_pos(acc, sym, pos.stop_loss)
+                pos = None
+            elif pos.quantity < 0 and bar.high >= pos.stop_loss:
+                self._close_shadow_pos(acc, sym, pos.stop_loss)
+                pos = None
+
+        if pos is not None:
+            pos.market_price = bar.close
+
+        # 2. Evaluate challenger strategy signal
+        sig = acc.strategy.on_bars(bar.instrument, bars_by_tf, pos)
+        if sig is not None:
+            if sig.action in {SignalAction.FLAT, SignalAction.EXIT} and pos is not None:
+                exit_px = bar.close * (1.0 - half_spread if pos.quantity > 0 else 1.0 + half_spread)
+                self._close_shadow_pos(acc, sym, exit_px)
+            elif sig.action in {SignalAction.LONG, SignalAction.SHORT} and pos is None:
+                if len(acc.positions) < self._max_open_positions:
+                    eq = max(acc.equity(self._latest_marks), 0.0)
+                    fill_px = bar.close * (1.0 + half_spread if sig.action == SignalAction.LONG else 1.0 - half_spread)
+                    notional = eq * self._slot_equity_pct
+                    if fill_px > 0 and notional > 0:
+                        qty = notional / (fill_px * bar.instrument.contract_multiplier)
+                        signed_qty = qty if sig.action == SignalAction.LONG else -qty
+                        fee = notional * self._fee_rate
+                        acc.cash -= fee
+                        acc.total_fees += fee
+                        acc.positions[sym] = Position(
+                            instrument=bar.instrument,
+                            quantity=signed_qty,
+                            avg_entry_price=fill_px,
+                            market_price=fill_px,
+                            stop_loss=sig.stop_loss,
+                            updated_at=bar.timestamp,
+                        )
+
+        # 3. Update peak equity & max drawdown
+        cur_eq = acc.equity(self._latest_marks)
+        if cur_eq > acc.peak_equity:
+            acc.peak_equity = cur_eq
+        if acc.peak_equity > 0:
+            dd = max(0.0, (acc.peak_equity - cur_eq) / acc.peak_equity)
+            if dd > acc.max_drawdown_pct:
+                acc.max_drawdown_pct = dd
+
+    def leaderboard(self) -> list[dict[str, Any]]:
+        """Return challenger scorecards sorted descending by return_pct."""
+        rows = [acc.summary(self._latest_marks) for acc in self._accounts.values()]
+        rows.sort(key=lambda r: (r["return_pct"], r["profit_factor"]), reverse=True)
+        return rows
