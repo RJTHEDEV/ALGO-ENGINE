@@ -18,7 +18,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
+
+logging.getLogger("ib_async").setLevel(logging.CRITICAL)
+logging.getLogger("eventkit").setLevel(logging.CRITICAL)
+logging.getLogger("brokers.ibkr_adapter").setLevel(logging.CRITICAL)
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
