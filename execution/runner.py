@@ -50,6 +50,7 @@ from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.alpha_decay import CUSUMAlphaDecayGuard
 from risk.beta_hedge import BetaHedgeConfig, PortfolioBetaHedger
+from risk.macro_shield import MacroEventShield
 from risk.manager import RiskDecision, RiskManager
 from risk.pipeline import OrderSizingPipeline
 from strategy.base import BaseStrategy
@@ -282,6 +283,8 @@ class LiveRunner:
         self._sentiment_cache: dict[str, tuple[float, SentimentSnapshot]] = {}
         self._dvol_client: DeribitDVOLClient = DeribitDVOLClient()
         self._market_breadth: MarketBreadthSnapshot | None = None
+        self._macro_shield: MacroEventShield = MacroEventShield.from_yaml(Path("config/macro_events.yaml"))
+        self._macro_locked_events: set[str] = set()
         self._beta_hedger: PortfolioBetaHedger = PortfolioBetaHedger(
             risk_manager,
             BetaHedgeConfig(
@@ -745,6 +748,12 @@ class LiveRunner:
             self._last_symbol_note[symbol] = "PAUSED"
             logger.info("Entries PAUSED: skipping %s %s signal.", signal_obj.action.value, symbol)
             return None
+        if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
+            macro_blocked, macro_reason = self._macro_shield.is_blackout(utc_now())
+            if macro_blocked:
+                self._last_symbol_note[symbol] = "MACRO"
+                logger.info("%s: skipping %s %s signal.", macro_reason, signal_obj.action.value, symbol)
+                return None
         t_sig_ns = time.perf_counter_ns()
         self._metrics.record_tick_to_signal((t_sig_ns - t0_ns) / 1_000_000.0)
 
@@ -1174,6 +1183,40 @@ class LiveRunner:
                 results.append(res)
         return results
 
+    async def _apply_macro_breakeven_locks(self) -> None:
+        """Ahead of a Tier-1 macro print, ratchet green trades (>= min R) to breakeven once per event."""
+        ev = self._macro_shield.should_lock_breakeven(utc_now())
+        if ev is None:
+            return
+        ev_key = f"{ev.name}@{ev.time_utc.isoformat()}"
+        if ev_key in self._macro_locked_events:
+            return
+        for symbol, pos in list(self._positions.items()):
+            if pos.is_flat or symbol in self._inflight_orders:
+                continue
+            entry = self._symbol_to_entry.get(symbol)
+            if entry is None:
+                continue
+            broker = self._brokers.get(entry.broker)
+            sm = self._streams.get(entry.broker)
+            if broker is None or sm is None or not hasattr(broker, "modify_position_sl"):
+                continue
+            book = sm.get_orderbook(symbol)
+            mark = book.mid_price if (book is not None and book.mid_price > 0) else pos.market_price
+            new_sl = self._macro_shield.breakeven_stop_for(pos, mark)
+            if new_sl is None:
+                continue
+            if await broker.modify_position_sl(entry.instrument, new_sl):
+                prev = pos.stop_loss
+                pos.stop_loss = new_sl
+                detail = f"{prev} -> {new_sl} (BE lock before {ev.name})"
+                logger.info("Macro breakeven lock %s: %s", symbol, detail)
+                self._recent_events.appendleft(
+                    {"ts": utc_now().strftime("%Y-%m-%d %H:%M"), "type": "MACRO_BE_LOCK", "symbol": symbol, "detail": detail}
+                )
+                await self._alerter.send("TRAILING_SL", f"{symbol} {detail}")
+        self._macro_locked_events.add(ev_key)
+
     async def _evaluate_beta_hedge(self) -> OrderResult | None:
         """Evaluate BTCUSDT crash-beta overlay hedge; every order is gated by RiskManager inside the hedger."""
         broker = self._brokers.get("bybit")
@@ -1362,6 +1405,10 @@ class LiveRunner:
 
         if self._running and status == "OK":
             await self._ratchet_open_stops_intrabar()
+            try:
+                await self._apply_macro_breakeven_locks()
+            except Exception as exc:
+                logger.debug("Macro breakeven lock skipped: %s", exc)
             if self._stat_arb_pod is not None and not self._entries_paused:
                 await self._evaluate_stat_arb_pod()
             if self._beta_hedger.config.enabled:
@@ -1482,6 +1529,7 @@ class LiveRunner:
                     "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
                     "tg_enabled": bool(self._telegram_controller.enabled),
                 }
+                state_batch["macro_shield"] = self._macro_shield.status()
                 state_batch["beta_hedge"] = {
                     "enabled": self._beta_hedger.config.enabled,
                     **self._beta_hedger.latest_snapshot.to_dict(),

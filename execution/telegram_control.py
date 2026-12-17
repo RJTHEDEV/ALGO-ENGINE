@@ -636,6 +636,18 @@ class TelegramController:
             intel_parts.append(f"Breadth: <code>{brd.regime} ({brd.bull_count}B/{brd.bear_count}S)</code>")
         if dvol_snap is not None:
             intel_parts.append(f"BTC DVOL: <code>{dvol_snap.dvol_now:.1f} ({dvol_snap.regime})</code>")
+        macro_shield = getattr(r, "_macro_shield", None)
+        if macro_shield is not None:
+            m_blocked, m_reason = macro_shield.is_blackout()
+            if m_blocked:
+                intel_parts.append(f"<b>{m_reason}</b>")
+            else:
+                nxt = macro_shield.next_event()
+                if nxt is not None:
+                    intel_parts.append(f"Next Macro: <code>{nxt.name} {nxt.time_utc.strftime('%m-%d %H:%M')}Z</code>")
+        hedger = getattr(r, "_beta_hedger", None)
+        if hedger is not None and hedger.latest_snapshot.hedge_active:
+            intel_parts.append(f"BTC Hedge: <code>${hedger.latest_snapshot.current_hedge_usd:+.0f}</code>")
         intel_line = ("\n" + " | ".join(intel_parts)) if intel_parts else ""
 
         return (

@@ -135,7 +135,7 @@ async def _fetch_dashboard_data(
                 cur = await conn.execute(
                     "SELECT key, value_json FROM bot_state WHERE key IN "
                     "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', "
-                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel')"
+                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel', 'macro_shield', 'beta_hedge')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -287,6 +287,8 @@ async def _fetch_dashboard_data(
         "meta_filter": bot_kv.get("meta_filter") if isinstance(bot_kv.get("meta_filter"), dict) else {},
         "active_drift": bot_kv.get("active_drift") if isinstance(bot_kv.get("active_drift"), list) else [],
         "market_intel": bot_kv.get("market_intel") if isinstance(bot_kv.get("market_intel"), dict) else {},
+        "macro_shield": bot_kv.get("macro_shield") if isinstance(bot_kv.get("macro_shield"), dict) else {},
+        "beta_hedge": bot_kv.get("beta_hedge") if isinstance(bot_kv.get("beta_hedge"), dict) else {},
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,
     }

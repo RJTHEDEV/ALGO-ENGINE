@@ -179,6 +179,21 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
         dv_col = "bold red" if dv_reg == "TAIL_STRESS" else ("yellow" if dv_reg == "ELEVATED" else "dim")
         h.append(" | DVOL:", style="dim")
         h.append(f"{float(dv['dvol']):.0f}({dv_reg[:4]})", style=dv_col)
+    macro = data.get("macro_shield") or {}
+    if isinstance(macro, dict) and macro.get("enabled"):
+        if macro.get("blackout"):
+            h.append(" | MACRO:", style="dim")
+            h.append(str(macro.get("reason", "BLACKOUT")).replace("MACRO_BLACKOUT: ", ""), style="bold yellow")
+        elif macro.get("next_event") and macro.get("minutes_to_next") is not None:
+            mins = float(macro["minutes_to_next"])
+            if mins <= 24 * 60:
+                nm = str((macro.get("next_event") or {}).get("name", "?"))
+                h.append(" | Next Macro:", style="dim")
+                h.append(f"{nm} in {int(mins // 60)}h{int(mins % 60):02d}m", style="yellow" if mins <= 120 else "dim")
+    bh = data.get("beta_hedge") or {}
+    if isinstance(bh, dict) and bh.get("hedge_active"):
+        h.append(" | HEDGE:", style="dim")
+        h.append(f"BTC ${float(bh.get('current_hedge_usd', 0.0)):+.0f}", style="bold magenta")
     h.append("\n")
 
     # Line 3: Microstructure & Execution Telemetry (with StateDB fallback if in-memory reset)
