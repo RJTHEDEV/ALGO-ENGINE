@@ -24,11 +24,13 @@ from core.models import (
     AssetClass,
     Bar,
     Instrument,
+    OrderRequest,
     OrderResult,
     OrderStatus,
     Position,
     PrivateExecutionEvent,
     Side,
+    Signal,
     SignalAction,
     TimeInForce,
     bars_to_dataframe,
@@ -204,12 +206,15 @@ class LiveRunner:
             name: LiveStreamManager(brk) for name, brk in self._brokers.items()
         }
         self._positions: dict[str, Position] = {}
+        self._inflight_orders: dict[str, OrderRequest] = {}
         self._broker_equities: dict[str, float] = {}
         self._last_health: dict[str, bool] = {}
         self._running = False
         self._tasks: list[asyncio.Task[Any]] = []
         self._stop_event = asyncio.Event()
         self._order_lock = asyncio.Lock()
+        self._signal_batch_queue: list[dict[str, Any]] = []
+        self._signal_batch_task: asyncio.Task[Any] | None = None
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -239,9 +244,49 @@ class LiveRunner:
             raise KeyError(f"Broker {entry.broker!r} for symbol {symbol} is not configured.")
         return self._brokers[entry.broker]
 
+    async def _on_htf_bar(self, _bar: Bar, _df: pd.DataFrame) -> None:
+        """No-op listener keeping higher-timeframe (e.g. 4h) buffers updated without firing entry logic."""
+        return None
+
+    async def _subscribe_entry_streams(self, entry: WatchlistEntry, *, resync_l2: bool = False) -> None:
+        """Subscribe primary + higher-timeframe bar streams and L2/trade streams for ``entry``."""
+        stream_mgr = self._streams[entry.broker]
+        brk = self._brokers[entry.broker]
+        await stream_mgr.subscribe(entry.instrument, entry.timeframe, self.handle_bar)
+        for htf in self._strategy.timeframes:
+            if htf != entry.timeframe:
+                try:
+                    await stream_mgr.subscribe(entry.instrument, htf, self._on_htf_bar)
+                except Exception as exc:
+                    logger.debug("HTF %s subscription skipped for %s: %s", htf, entry.instrument.symbol, exc)
+        if self._settings.enable_l2_streams:
+            try:
+                await stream_mgr.subscribe_orderbook(entry.instrument, depth=50)
+                await stream_mgr.subscribe_trades(entry.instrument)
+                if resync_l2 and hasattr(brk, "fetch_orderbook_snapshot"):
+                    snap = await brk.fetch_orderbook_snapshot(entry.instrument, depth=50)
+                    book = stream_mgr._orderbooks.get(entry.instrument.symbol)
+                    if book is not None:
+                        book.apply_snapshot(snap)
+            except Exception as exc:
+                logger.warning("L2/trade stream subscription failed for %s: %s", entry.instrument.symbol, exc)
+
     async def start(self) -> None:
-        """Initialize StateDB, connect all brokers concurrently, reconcile, and subscribe streams."""
+        """Initialize StateDB, restore persisted risk/SL state, connect brokers, reconcile, and subscribe streams."""
+        if hasattr(self._db, "enable_persistent_pool"):
+            self._db.enable_persistent_pool()
         await self._db.initialize()
+        if hasattr(self._db, "load_state"):
+            try:
+                saved_risk = await self._db.load_state("risk_runtime_state")
+                if isinstance(saved_risk, dict):
+                    self._risk.restore_runtime_state(saved_risk)
+                saved_sl = await self._db.load_state("trailing_stop_state")
+                if isinstance(saved_sl, dict):
+                    self._trailing_stop.restore_state(saved_sl)
+            except Exception as exc:
+                logger.warning("Failed to restore persisted risk/SL state: %s", exc)
+
         await asyncio.gather(*(brk.connect() for brk in self._brokers.values()))
         for name in self._brokers:
             self._last_health[name] = True
@@ -256,51 +301,49 @@ class LiveRunner:
             except Exception as exc:
                 logger.warning("Private execution WS subscription failed on %s: %s", name, exc)
 
-        # Pre-seed rolling bar windows so the strategy is ready on the very first closed candle
+        # Pre-seed rolling bar windows (primary + higher timeframes) so strategy is ready on bar 1
         warmup_bars = max(self._strategy.lookback_bars + 10, 50)
         end_utc = utc_now()
         for entry in self._entries:
             stream_mgr = self._streams[entry.broker]
             brk = self._brokers[entry.broker]
-            tf_delta = TIMEFRAME_TO_TIMEDELTA.get(entry.timeframe)
-            if tf_delta is not None:
-                # Pad lookback window (3x for equities/futures weekends, 1.5x for 24/7 crypto)
-                pad = 1.5 if entry.instrument.asset_class in {AssetClass.CRYPTO_SPOT, AssetClass.CRYPTO_PERP} else 4.0
-                start_utc = end_utc - tf_delta * int(warmup_bars * pad)
+            pad = 1.5 if entry.instrument.asset_class in {AssetClass.CRYPTO_SPOT, AssetClass.CRYPTO_PERP} else 4.0
+            seed_tfs = [entry.timeframe] + [tf for tf in self._strategy.timeframes if tf != entry.timeframe]
+            for tf in seed_tfs:
+                tf_delta = TIMEFRAME_TO_TIMEDELTA.get(tf)
+                if tf_delta is None:
+                    continue
+                tf_bars = warmup_bars if tf == entry.timeframe else max(45, warmup_bars // 2)
+                start_utc = end_utc - tf_delta * int(tf_bars * pad)
                 try:
                     hist_bars = await brk.fetch_historical_bars(
                         entry.instrument,
-                        entry.timeframe,
+                        tf,
                         start_utc,
                         end_utc,
                     )
                     if hist_bars:
                         stream_mgr.seed_bars(
                             entry.instrument,
-                            entry.timeframe,
+                            tf,
                             bars_to_dataframe(hist_bars),
                         )
                         logger.info(
                             "Seeded %d warmup %s bars for %s (%s)",
                             len(hist_bars),
-                            entry.timeframe,
+                            tf,
                             entry.instrument.symbol,
                             entry.broker,
                         )
                 except Exception as exc:
                     logger.warning(
-                        "Warmup seed failed for %s (%s): %s",
+                        "Warmup seed failed for %s %s (%s): %s",
                         entry.instrument.symbol,
+                        tf,
                         entry.broker,
                         exc,
                     )
-            await stream_mgr.subscribe(entry.instrument, entry.timeframe, self.handle_bar)
-            if self._settings.enable_l2_streams:
-                try:
-                    await stream_mgr.subscribe_orderbook(entry.instrument, depth=50)
-                    await stream_mgr.subscribe_trades(entry.instrument)
-                except Exception as exc:
-                    logger.warning("L2/trade stream subscription failed for %s: %s", entry.instrument.symbol, exc)
+            await self._subscribe_entry_streams(entry)
 
         if (
             self._settings.enable_lead_lag_guard
@@ -367,6 +410,12 @@ class LiveRunner:
                 await brk.disconnect()
             except Exception:
                 logger.exception("Error disconnecting broker %s", name)
+
+        if hasattr(self._db, "close"):
+            try:
+                await self._db.close()
+            except Exception:
+                pass
 
     async def run_forever(self) -> None:
         """Start the runner and block cleanly until SIGINT or SIGTERM triggers graceful shutdown."""
@@ -522,145 +571,268 @@ class LiveRunner:
         t_sig_ns = time.perf_counter_ns()
         self._metrics.record_tick_to_signal((t_sig_ns - t0_ns) / 1_000_000.0)
 
-        if hasattr(self._db, "log_signal"):
-            await self._db.log_signal(signal_obj)
+        # Cross-sectional top-of-hour batch ranking when multiple watchlist pairs compete for slots
+        should_batch = (
+            self._running
+            and self._settings.signal_batch_window_seconds > 0
+            and signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}
+            and len(self._entries) > self._risk.config.max_open_positions
+        )
+        if should_batch:
+            return await self._enqueue_ranked_entry(
+                bar=bar,
+                entry_df=entry_df,
+                signal_obj=signal_obj,
+                t_sig_ns=t_sig_ns,
+            )
 
-        balance = await broker.get_account_balance()
-        broker_equity = float(balance.get("equity", 0.0))
-        self._broker_equities[entry.broker] = broker_equity
-        total_equity = sum(self._broker_equities.values())
+        return await self._execute_signal(
+            bar=bar,
+            entry_df=entry_df,
+            signal_obj=signal_obj,
+            t_sig_ns=t_sig_ns,
+        )
 
-        # Evaluate daily drawdown kill switch against total portfolio equity across all brokers
-        was_killed = self._risk.kill_switch_active
-        is_killed = self._risk.update_equity(total_equity, now=bar.timestamp)
-        if is_killed and not was_killed:
-            logger.critical("KILL SWITCH TRIGGERED: %s", self._risk.kill_switch_reason)
-            for b_name, brk in self._brokers.items():
-                await self._risk.enforce_kill_switch(brk, now=bar.timestamp)
-            await self._alerter.send("KILL_SWITCH", self._risk.kill_switch_reason)
+    def _compute_signal_rank_score(self, symbol: str, entry: WatchlistEntry, signal_obj: Signal) -> tuple[float, float, float, float]:
+        """Score concurrent entry signals descending by MetaLabeler P(win), low toxicity, tight spread, and 4h ADX."""
+        meta_prob = float(signal_obj.metadata.get("meta_prob", 0.5))
+        htf_adx = float(signal_obj.metadata.get("htf_adx", 0.0))
+        micro = self._streams[entry.broker].get_microstructure(symbol)
+        tox = micro.toxicity_score if micro is not None else 0.0
+        sprd = micro.spread_bps if micro is not None else 0.0
+        return (round(meta_prob, 4), round(-tox, 3), round(-sprd, 2), round(htf_adx, 2))
 
-        # Pre-trade microstructure gate (spread & 8h funding rate) for new entries
-        if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and hasattr(
-            broker, "get_market_snapshot"
-        ):
+    async def _enqueue_ranked_entry(
+        self,
+        *,
+        bar: Bar,
+        entry_df: pd.DataFrame,
+        signal_obj: Signal,
+        t_sig_ns: int,
+    ) -> OrderResult | None:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[OrderResult | None] = loop.create_future()
+        symbol = bar.instrument.symbol
+        entry = self._symbol_to_entry[symbol]
+        item = {
+            "symbol": symbol,
+            "bar": bar,
+            "entry_df": entry_df,
+            "signal_obj": signal_obj,
+            "t_sig_ns": t_sig_ns,
+            "score": self._compute_signal_rank_score(symbol, entry, signal_obj),
+            "future": fut,
+        }
+        self._signal_batch_queue.append(item)
+        if self._signal_batch_task is None or self._signal_batch_task.done():
+            self._signal_batch_task = asyncio.create_task(
+                self._flush_signal_batch(),
+                name="flush_signal_batch",
+            )
+        return await fut
+
+    async def _flush_signal_batch(self) -> None:
+        """Collect simultaneous top-of-hour signals, rank highest-conviction first, and dispatch concurrently."""
+        await asyncio.sleep(self._settings.signal_batch_window_seconds)
+        batch = list(self._signal_batch_queue)
+        self._signal_batch_queue.clear()
+        if not batch:
+            return
+        batch.sort(key=lambda x: x["score"], reverse=True)
+        if len(batch) > 1:
+            ranked_str = ", ".join(f"{b['symbol']}(p={b['score'][0]:.2f})" for b in batch)
+            logger.info("Ranked %d concurrent signals: %s", len(batch), ranked_str)
+
+        ready_events = [asyncio.Event() for _ in batch]
+
+        async def _run_ranked(idx: int, item: dict[str, Any]) -> None:
+            if idx > 0:
+                await ready_events[idx - 1].wait()
             try:
-                snap = await broker.get_market_snapshot(entry.instrument)
-                cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
-                micro_ok, micro_reason = self._risk.check_microstructure(
-                    side=cand_side,
-                    spread_bps=snap.get("spread_bps"),
-                    funding_rate=snap.get("funding_rate"),
+                res = await self._execute_signal(
+                    bar=item["bar"],
+                    entry_df=item["entry_df"],
+                    signal_obj=item["signal_obj"],
+                    t_sig_ns=item["t_sig_ns"],
+                    slot_reserved_event=ready_events[idx],
                 )
-                if not micro_ok:
-                    logger.warning("Microstructure gate blocked %s: %s", symbol, micro_reason)
-                    dummy_order = self._risk.build_order_from_signal(
-                        signal_obj,
-                        equity=broker_equity,
-                        mark_price=bar.close,
-                        current_position=current_pos,
-                    )
-                    if dummy_order is not None and hasattr(self._db, "log_risk_decision"):
-                        await self._db.log_risk_decision(
-                            order=dummy_order,
-                            decision=RiskDecision(approved=False, reason=micro_reason),
-                            equity=total_equity,
-                            timestamp=bar.timestamp,
-                        )
-                    return None
+                if not item["future"].done():
+                    item["future"].set_result(res)
             except Exception as exc:
-                logger.debug("Market snapshot check skipped for %s: %s", symbol, exc)
+                ready_events[idx].set()
+                if not item["future"].done():
+                    item["future"].set_exception(exc)
 
-        # Serialize RiskManager gating + optimistic position reservation across concurrent
-        # top-of-the-hour bar closes so max_open_positions and leverage caps are never exceeded.
-        async with self._order_lock:
-            current_pos = self._positions.get(symbol)
-            corr_scale = 1.0
-            if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and self._positions:
-                cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
-                cand_rets = entry_df["close"].astype(float).pct_change().dropna().tail(48)
-                open_rets: dict[str, pd.Series] = {}
-                for open_sym, open_pos in self._positions.items():
-                    if open_pos.is_flat or open_sym == symbol:
-                        continue
-                    open_entry = self._symbol_to_entry.get(open_sym)
-                    if open_entry is not None:
-                        odf = self._streams[open_entry.broker].get_dataframe(
-                            open_entry.instrument, open_entry.timeframe
+        await asyncio.gather(*(_run_ranked(i, it) for i, it in enumerate(batch)), return_exceptions=True)
+
+    async def _execute_signal(
+        self,
+        *,
+        bar: Bar,
+        entry_df: pd.DataFrame,
+        signal_obj: Signal,
+        t_sig_ns: int,
+        slot_reserved_event: asyncio.Event | None = None,
+    ) -> OrderResult | None:
+        symbol = bar.instrument.symbol
+        entry = self._symbol_to_entry[symbol]
+        broker = self._brokers[entry.broker]
+        stream_mgr = self._streams[entry.broker]
+
+        try:
+            if hasattr(self._db, "log_signal"):
+                await self._db.log_signal(signal_obj)
+
+            balance = await broker.get_account_balance()
+            broker_equity = float(balance.get("equity", 0.0))
+            self._broker_equities[entry.broker] = broker_equity
+            total_equity = sum(self._broker_equities.values())
+
+            # Evaluate daily drawdown kill switch against total portfolio equity across all brokers
+            was_killed = self._risk.kill_switch_active
+            is_killed = self._risk.update_equity(total_equity, now=bar.timestamp)
+            if is_killed and not was_killed:
+                logger.critical("KILL SWITCH TRIGGERED: %s", self._risk.kill_switch_reason)
+                for _b_name, brk in self._brokers.items():
+                    await self._risk.enforce_kill_switch(brk, now=bar.timestamp)
+                await self._alerter.send("KILL_SWITCH", self._risk.kill_switch_reason)
+
+            # Pre-trade microstructure gate (spread & 8h funding rate) for new entries
+            if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and hasattr(
+                broker, "get_market_snapshot"
+            ):
+                try:
+                    snap = await broker.get_market_snapshot(entry.instrument)
+                    cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
+                    micro_ok, micro_reason = self._risk.check_microstructure(
+                        side=cand_side,
+                        spread_bps=snap.get("spread_bps"),
+                        funding_rate=snap.get("funding_rate"),
+                    )
+                    if not micro_ok:
+                        self._last_symbol_note[symbol] = micro_reason.split(":", 1)[0].strip()[:14]
+                        logger.warning("Microstructure gate blocked %s: %s", symbol, micro_reason)
+                        dummy_order = self._risk.build_order_from_signal(
+                            signal_obj,
+                            equity=broker_equity,
+                            mark_price=bar.close,
+                            current_position=self._positions.get(symbol),
                         )
-                        if not odf.empty:
-                            open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
-                corr_scale, max_corr = self._risk.compute_correlation_scale(
-                    candidate_returns=cand_rets,
-                    open_returns=open_rets,
-                    candidate_side=cand_side,
-                    open_positions=list(self._positions.values()),
+                        if dummy_order is not None and hasattr(self._db, "log_risk_decision"):
+                            await self._db.log_risk_decision(
+                                order=dummy_order,
+                                decision=RiskDecision(approved=False, reason=micro_reason),
+                                equity=total_equity,
+                                timestamp=bar.timestamp,
+                            )
+                        return None
+                except Exception as exc:
+                    logger.debug("Market snapshot check skipped for %s: %s", symbol, exc)
+
+            # Serialize RiskManager gating + optimistic position & inflight reservation across concurrent
+            # top-of-the-hour bar closes so max_open_positions and leverage caps are never exceeded.
+            async with self._order_lock:
+                current_pos = self._positions.get(symbol)
+                corr_scale = 1.0
+                if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and self._positions:
+                    cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
+                    cand_rets = entry_df["close"].astype(float).pct_change().dropna().tail(48)
+                    open_rets: dict[str, pd.Series] = {}
+                    for open_sym, open_pos in self._positions.items():
+                        if open_pos.is_flat or open_sym == symbol:
+                            continue
+                        open_entry = self._symbol_to_entry.get(open_sym)
+                        if open_entry is not None:
+                            odf = self._streams[open_entry.broker].get_dataframe(
+                                open_entry.instrument, open_entry.timeframe
+                            )
+                            if not odf.empty:
+                                open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
+                    corr_scale, max_corr = self._risk.compute_correlation_scale(
+                        candidate_returns=cand_rets,
+                        open_returns=open_rets,
+                        candidate_side=cand_side,
+                        open_positions=list(self._positions.values()),
+                    )
+                    if corr_scale < 1.0:
+                        logger.info(
+                            "Correlation guard scaled %s to %.0f%% (max same-dir corr=%.2f)",
+                            symbol,
+                            corr_scale * 100.0,
+                            max_corr,
+                        )
+
+                order = self._risk.build_order_from_signal(
+                    signal_obj,
+                    equity=broker_equity,
+                    mark_price=bar.close,
+                    current_position=current_pos,
+                    size_multiplier=corr_scale,
                 )
-                if corr_scale < 1.0:
-                    logger.info(
-                        "Correlation guard scaled %s to %.0f%% (max same-dir corr=%.2f)",
-                        symbol,
-                        corr_scale * 100.0,
-                        max_corr,
+                if order is None:
+                    return None
+
+                decision = self._risk.evaluate(
+                    order,
+                    equity=total_equity,
+                    open_positions=list(self._positions.values()),
+                    mark_price=bar.close,
+                    now=bar.timestamp,
+                )
+                if hasattr(self._db, "log_risk_decision"):
+                    await self._db.log_risk_decision(
+                        order=order,
+                        decision=decision,
+                        equity=total_equity,
+                        timestamp=bar.timestamp,
                     )
 
-            order = self._risk.build_order_from_signal(
-                signal_obj,
-                equity=broker_equity,
-                mark_price=bar.close,
-                current_position=current_pos,
-                size_multiplier=corr_scale,
-            )
-            if order is None:
-                return None
+                if not decision.approved or decision.order is None:
+                    self._last_symbol_note[symbol] = str(decision.reason).split(":", 1)[0].strip()[:14]
+                    logger.warning("Order rejected by RiskManager: %s", decision.reason)
+                    await self._log_order(
+                        broker_name=broker.name,
+                        order=order,
+                        status=OrderStatus.REJECTED,
+                        risk_reason=decision.reason,
+                    )
+                    return None
 
-            decision = self._risk.evaluate(
-                order,
-                equity=total_equity,
-                open_positions=list(self._positions.values()),
-                mark_price=bar.close,
-                now=bar.timestamp,
-            )
-            if hasattr(self._db, "log_risk_decision"):
-                await self._db.log_risk_decision(
-                    order=order,
-                    decision=decision,
-                    equity=total_equity,
-                    timestamp=bar.timestamp,
-                )
+                # Optimistically reserve slot + mark symbol in-flight so 5s reconcile never clobbers a resting maker quote
+                prev_pos = self._positions.get(symbol)
+                self._inflight_orders[symbol] = decision.order
+                if decision.order.reduce_only:
+                    self._positions.pop(symbol, None)
+                else:
+                    signed_qty = (
+                        decision.order.quantity
+                        if decision.order.side.value == "BUY"
+                        else -decision.order.quantity
+                    )
+                    self._positions[symbol] = Position(
+                        instrument=entry.instrument,
+                        quantity=signed_qty,
+                        avg_entry_price=bar.close,
+                        market_price=bar.close,
+                        stop_loss=decision.order.stop_loss,
+                        updated_at=bar.timestamp,
+                    )
+        finally:
+            if slot_reserved_event is not None:
+                slot_reserved_event.set()
 
-            if not decision.approved or decision.order is None:
-                self._last_symbol_note[symbol] = str(decision.reason).split(":", 1)[0].strip()[:14]
-                logger.warning("Order rejected by RiskManager: %s", decision.reason)
-                await self._log_order(
-                    broker_name=broker.name,
-                    order=order,
-                    status=OrderStatus.REJECTED,
-                    risk_reason=decision.reason,
-                )
-                return None
-
-            # Optimistically reserve/clear slot immediately before releasing lock
-            prev_pos = self._positions.get(symbol)
-            if decision.order.reduce_only:
-                self._positions.pop(symbol, None)
+        try:
+            if self._maker_executor is not None:
+                try:
+                    result = await self._maker_executor.execute(broker, decision.order, equity=total_equity)
+                except TypeError:
+                    result = await self._maker_executor.execute(broker, decision.order)
             else:
-                signed_qty = (
-                    decision.order.quantity
-                    if decision.order.side.value == "BUY"
-                    else -decision.order.quantity
-                )
-                self._positions[symbol] = Position(
-                    instrument=entry.instrument,
-                    quantity=signed_qty,
-                    avg_entry_price=bar.close,
-                    market_price=bar.close,
-                    updated_at=bar.timestamp,
-                )
+                result = await broker.place_order(decision.order)
+        finally:
+            async with self._order_lock:
+                self._inflight_orders.pop(symbol, None)
 
-        if self._maker_executor is not None:
-            result = await self._maker_executor.execute(broker, decision.order)
-        else:
-            result = await broker.place_order(decision.order)
         t_ack_ns = time.perf_counter_ns()
         self._metrics.record_signal_to_ack((t_ack_ns - t_sig_ns) / 1_000_000.0)
         if result.filled_qty > 0:
@@ -685,6 +857,7 @@ class LiveRunner:
                     quantity=signed_fill,
                     avg_entry_price=result.avg_fill_price or bar.close,
                     market_price=result.avg_fill_price or bar.close,
+                    stop_loss=decision.order.stop_loss,
                     updated_at=result.timestamp,
                 )
         await self._log_order(
@@ -723,32 +896,57 @@ class LiveRunner:
         return result
 
     async def reconcile_once(self) -> list[dict[str, Any]]:
-        """Reconcile actual broker positions against internal state across all brokers."""
-        all_discrepancies: list[dict[str, Any]] = []
-        new_positions: dict[str, Position] = {}
+        """Reconcile actual broker positions against internal state across all brokers.
 
+        Protects active in-flight orders (e.g. resting 30s PostOnly maker quotes) from being
+        overwritten or flagged as false STATE_DRIFT mid-execution.
+        """
+        broker_maps: dict[str, dict[str, Position]] = {}
         for name, brk in self._brokers.items():
             broker_positions = await brk.get_positions()
-            broker_map = {p.instrument.symbol: p for p in broker_positions if not p.is_flat}
-            local_symbols = {
-                sym for sym, e in self._symbol_to_entry.items() if e.broker == name
-            } | set(broker_map.keys())
+            broker_maps[name] = {p.instrument.symbol: p for p in broker_positions if not p.is_flat}
 
-            broker_discrepancies: list[dict[str, Any]] = []
-            for symbol in sorted(local_symbols):
-                b_qty = broker_map[symbol].quantity if symbol in broker_map else 0.0
-                l_pos = self._positions.get(symbol)
-                l_qty = l_pos.quantity if (l_pos is not None and not l_pos.is_flat) else 0.0
-                if abs(b_qty - l_qty) > 1e-8:
-                    broker_discrepancies.append(
-                        {"broker": name, "symbol": symbol, "local_qty": l_qty, "broker_qty": b_qty}
-                    )
+        all_discrepancies: list[dict[str, Any]] = []
+        per_broker_discs: dict[str, list[dict[str, Any]]] = {}
 
-            new_positions.update(broker_map)
+        async with self._order_lock:
+            new_positions: dict[str, Position] = {}
+            for name, broker_map in broker_maps.items():
+                local_symbols = {
+                    sym for sym, e in self._symbol_to_entry.items() if e.broker == name
+                } | set(broker_map.keys())
+
+                broker_discrepancies: list[dict[str, Any]] = []
+                for symbol in sorted(local_symbols):
+                    if symbol in self._inflight_orders:
+                        # Preserve optimistic reservation while order is actively working
+                        if symbol in broker_map:
+                            new_positions[symbol] = broker_map[symbol]
+                        elif symbol in self._positions:
+                            new_positions[symbol] = self._positions[symbol]
+                        continue
+
+                    b_qty = broker_map[symbol].quantity if symbol in broker_map else 0.0
+                    l_pos = self._positions.get(symbol)
+                    l_qty = l_pos.quantity if (l_pos is not None and not l_pos.is_flat) else 0.0
+                    if abs(b_qty - l_qty) > 1e-8:
+                        broker_discrepancies.append(
+                            {"broker": name, "symbol": symbol, "local_qty": l_qty, "broker_qty": b_qty}
+                        )
+                    if symbol in broker_map:
+                        new_positions[symbol] = broker_map[symbol]
+
+                per_broker_discs[name] = broker_discrepancies
+                all_discrepancies.extend(broker_discrepancies)
+
+            self._positions = new_positions
+            self._active_drift = list(all_discrepancies) if self._running else []
+
+        for name, broker_discrepancies in per_broker_discs.items():
+            brk = self._brokers[name]
             await self._db.log_reconciliation(broker=brk.name, discrepancies=broker_discrepancies)
             if broker_discrepancies:
                 logger.warning("Reconciliation discrepancies on %s: %s", name, broker_discrepancies)
-                all_discrepancies.extend(broker_discrepancies)
                 # Suppress noisy startup sync alerts; only alert on runtime position drift
                 if self._running:
                     summary_lines = [
@@ -769,9 +967,66 @@ class LiveRunner:
                             }
                         )
 
-        self._positions = new_positions
-        self._active_drift = list(all_discrepancies) if self._running else []
         return all_discrepancies
+
+    async def _ratchet_open_stops_intrabar(self) -> None:
+        """Evaluate intra-hour +1.5R breakeven & ATR trailing stops every heartbeat using live L2 mid-price."""
+        if not self._trailing_stop.config.enabled or not self._positions:
+            return
+        for symbol, current_pos in list(self._positions.items()):
+            if current_pos.is_flat or symbol in self._inflight_orders:
+                continue
+            entry = self._symbol_to_entry.get(symbol)
+            if entry is None:
+                continue
+            broker = self._brokers.get(entry.broker)
+            stream_mgr = self._streams.get(entry.broker)
+            if broker is None or stream_mgr is None or not hasattr(broker, "modify_position_sl"):
+                continue
+            entry_df = stream_mgr.get_dataframe(entry.instrument, entry.timeframe)
+            if entry_df.empty:
+                continue
+            book = stream_mgr.get_orderbook(symbol)
+            live_px = (
+                book.mid_price
+                if (book is not None and book.mid_price > 0)
+                else (current_pos.market_price if current_pos.market_price > 0 else None)
+            )
+            if live_px is None or live_px <= 0:
+                continue
+            new_sl, sl_reason = self._trailing_stop.compute_new_stop(
+                current_pos,
+                entry_df,
+                live_mark_price=live_px,
+            )
+            if new_sl is not None:
+                try:
+                    updated = await broker.modify_position_sl(entry.instrument, new_sl)
+                    if updated:
+                        prev_sl = current_pos.stop_loss
+                        current_pos.stop_loss = new_sl
+                        logger.info(
+                            "Intra-bar ratcheted server-side SL for %s: %s -> %s (%s @ %.5f)",
+                            symbol,
+                            prev_sl,
+                            new_sl,
+                            sl_reason,
+                            live_px,
+                        )
+                        await self._alerter.send(
+                            "TRAILING_SL",
+                            f"{broker.name.upper()} {symbol} intra-bar SL tightened: {prev_sl} -> {new_sl} ({sl_reason})",
+                        )
+                        self._recent_events.appendleft(
+                            {
+                                "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                                "type": "TRAILING_SL",
+                                "symbol": symbol,
+                                "detail": f"{prev_sl} -> {new_sl} ({sl_reason})",
+                            }
+                        )
+                except Exception as exc:
+                    logger.debug("Intra-bar trailing SL check skipped for %s: %s", symbol, exc)
 
     async def _capture_post_fill_markout(
         self,
@@ -836,15 +1091,22 @@ class LiveRunner:
         if self._broker_equities:
             self._risk.update_equity(sum(self._broker_equities.values()))
 
+        if self._running and status == "OK":
+            await self._ratchet_open_stops_intrabar()
+
+        batch_fn = getattr(self._db, "save_states_batch", None)
         save_fn = getattr(self._db, "save_state", None) or getattr(self._db, "set_state", None)
-        if save_fn is not None:
+        if batch_fn is not None or save_fn is not None:
             try:
-                await save_fn(
-                    "risk_throttle",
-                    f"{'PAUSED' if self._entries_paused else ('THROTTLED' if self._risk.throttle_active else 'FULL')}|"
-                    f"{self._risk.current_risk_scale:.2f}|"
-                    f"{self._risk.current_peak_drawdown:.4f}",
-                )
+                state_batch: dict[str, Any] = {
+                    "risk_throttle": (
+                        f"{'PAUSED' if self._entries_paused else ('THROTTLED' if self._risk.throttle_active else 'FULL')}|"
+                        f"{self._risk.current_risk_scale:.2f}|"
+                        f"{self._risk.current_peak_drawdown:.4f}"
+                    ),
+                    "risk_runtime_state": self._risk.export_runtime_state(),
+                    "trailing_stop_state": self._trailing_stop.export_state(),
+                }
                 # Persist L2 microstructure, lead-lag & feed health snapshot
                 live_l2 = 0
                 stale_l2 = 0
@@ -878,20 +1140,17 @@ class LiveRunner:
                             "note": self._last_symbol_note.get(sym, ""),
                         }
 
-                await save_fn(
-                    "l2_telemetry",
-                    {
-                        "live": live_l2,
-                        "total": len(self._entries),
-                        "stale": stale_l2,
-                        "avg_obi": round(sum(obis) / len(obis), 3) if obis else 0.0,
-                        "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
-                        "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
-                        "per_sym_obi": per_sym_obi,
-                        "per_sym": per_sym_matrix,
-                    },
-                )
-                await save_fn("active_drift", self._active_drift)
+                state_batch["l2_telemetry"] = {
+                    "live": live_l2,
+                    "total": len(self._entries),
+                    "stale": stale_l2,
+                    "avg_obi": round(sum(obis) / len(obis), 3) if obis else 0.0,
+                    "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
+                    "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
+                    "per_sym_obi": per_sym_obi,
+                    "per_sym": per_sym_matrix,
+                }
+                state_batch["active_drift"] = self._active_drift
 
                 # Persist execution latency, maker fill ratio, amends, pulls & markouts
                 m_sum = dict(self._metrics.summary())
@@ -903,7 +1162,7 @@ class LiveRunner:
                 else:
                     m_sum["amends"] = 0
                     m_sum["pulls"] = 0
-                await save_fn("exec_metrics", m_sum)
+                state_batch["exec_metrics"] = m_sum
 
                 # Classify live market regime from first active watchlist symbol
                 if self._entries:
@@ -914,20 +1173,23 @@ class LiveRunner:
                         micro = sm.get_microstructure(first_e.instrument.symbol)
                         spread = micro.spread_bps if micro is not None else 2.0
                         reg = self._regime_allocator.classify(bars_df=df, current_spread_bps=spread)
-                        await save_fn("market_regime", reg.regime.value)
+                        state_batch["market_regime"] = reg.regime.value
 
                 if self._recent_events:
-                    await save_fn("recent_events", list(self._recent_events))
+                    state_batch["recent_events"] = list(self._recent_events)
 
-                await save_fn(
-                    "meta_filter",
-                    {
-                        "enabled": hasattr(self._strategy, "signals_filtered"),
-                        "evaluated": int(getattr(self._strategy, "signals_evaluated", 0)),
-                        "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
-                        "tg_enabled": bool(self._telegram_controller.enabled),
-                    },
-                )
+                state_batch["meta_filter"] = {
+                    "enabled": hasattr(self._strategy, "signals_filtered"),
+                    "evaluated": int(getattr(self._strategy, "signals_evaluated", 0)),
+                    "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
+                    "tg_enabled": bool(self._telegram_controller.enabled),
+                }
+
+                if batch_fn is not None:
+                    await batch_fn(state_batch)
+                elif save_fn is not None:
+                    for k, v in state_batch.items():
+                        await save_fn(k, v)
             except Exception as exc:
                 logger.debug("Failed to persist bot_state telemetry: %s", exc)
 
@@ -968,11 +1230,15 @@ class LiveRunner:
                         logger.warning("Watchdog detected unhealthy broker '%s'; reconnecting...", name)
                         await self._alerter.send("DISCONNECT", f"Watchdog reconnecting broker '{name}'...")
                         await brk.connect()
+                        try:
+                            await brk.subscribe_private_executions(self._on_private_execution)
+                        except Exception as exc:
+                            logger.warning("Watchdog private WS re-subscribe failed on '%s': %s", name, exc)
                         for entry in self._entries:
                             if entry.broker == name:
-                                await self._streams[name].subscribe(entry.instrument, entry.timeframe, self.handle_bar)
+                                await self._subscribe_entry_streams(entry, resync_l2=True)
                         await self.reconcile_once()
-                        logger.info("Watchdog successfully restored broker '%s'.", name)
+                        logger.info("Watchdog successfully restored broker '%s' (bars + L2 + private WS).", name)
                 except (ConnectionError, OSError, TimeoutError) as exc:
                     logger.warning("Watchdog reconnect pending for '%s' (network unavailable: %s)", name, exc)
                 except Exception as exc:
@@ -988,6 +1254,9 @@ class LiveRunner:
             if not self._running:
                 break
             try:
+                if hasattr(self._db, "prune_old_records"):
+                    pruned = await self._db.prune_old_records(keep_days=7)
+                    logger.info("Daily StateDB maintenance pruned: %s", pruned)
                 db_path = getattr(self._db, "db_path", self._settings.execution_sqlite_path)
                 report = await TelemetryAnalyzer(db_path).generate_report(window_hours=24)
                 digest = report.format_text()

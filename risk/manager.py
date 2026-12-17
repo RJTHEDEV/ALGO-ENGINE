@@ -227,6 +227,43 @@ class RiskManager:
         if new_start_equity is not None:
             self._daily_start_equity = new_start_equity
 
+    def export_runtime_state(self) -> dict[str, Any]:
+        """Serialize daily kill-switch baseline and peak-drawdown state for crash/restart persistence."""
+        return {
+            "utc_day": self._current_utc_day.isoformat() if self._current_utc_day else None,
+            "daily_start_equity": self._daily_start_equity,
+            "peak_equity": self._peak_equity,
+            "last_equity": self._last_equity,
+            "throttle_active": self._throttle_active,
+            "kill_switch_active": self._kill_switch_active,
+            "kill_switch_reason": self._kill_switch_reason,
+        }
+
+    def restore_runtime_state(self, payload: dict[str, Any] | None, *, now: datetime | None = None) -> None:
+        """Restore persisted risk state; preserves peak equity always and daily baseline on the same UTC day."""
+        if not isinstance(payload, dict):
+            return
+        ts = ensure_utc(now) if now is not None else utc_now()
+        today_iso = ts.date().isoformat()
+
+        peak = float(payload.get("peak_equity") or 0.0)
+        if peak > self._peak_equity:
+            self._peak_equity = peak
+        last_eq = float(payload.get("last_equity") or 0.0)
+        if last_eq > 0 and self._last_equity <= 0:
+            self._last_equity = last_eq
+        if payload.get("throttle_active") is not None:
+            self._throttle_active = bool(payload["throttle_active"])
+
+        if payload.get("utc_day") == today_iso:
+            d_start = payload.get("daily_start_equity")
+            if d_start is not None and float(d_start) > 0:
+                self._current_utc_day = ts.date()
+                self._daily_start_equity = float(d_start)
+            if payload.get("kill_switch_active"):
+                self._kill_switch_active = True
+                self._kill_switch_reason = str(payload.get("kill_switch_reason") or "Restored active kill switch")
+
     @staticmethod
     def build_flatten_orders(
         open_positions: list[Position],

@@ -152,7 +152,13 @@ class MakerOrderExecutor:
 
         return ""
 
-    async def execute(self, broker: Any, order: OrderRequest) -> OrderResult:
+    async def execute(
+        self,
+        broker: Any,
+        order: OrderRequest,
+        *,
+        equity: float | None = None,
+    ) -> OrderResult:
         """Execute ``order`` via Dynamic BBO Pegging with toxicity & queue-evaporation guards."""
         self._last_pull_reason = ""
         is_urgent_exit = bool(
@@ -275,11 +281,27 @@ class MakerOrderExecutor:
                     else ((anchor_price - target_price) / anchor_price * 10_000.0)
                 )
                 if chase_bps <= self._config.max_chase_bps:
-                    # Validate amended notional against RiskManager if wired
+                    # Validate amended notional against dynamic equity-based RiskManager cap if wired
                     if self._risk_manager is not None and not order.reduce_only:
                         notional = order.instrument.notional_value(order.quantity, target_price)
-                        if notional > self._risk_manager.config.max_position_notional_usd * 1.0001:
-                            logger.warning("Skipping amend on %s: notional exceeds risk cap.", order.instrument.symbol)
+                        eff_eq = (
+                            equity
+                            if (equity is not None and equity > 0)
+                            else float(getattr(self._risk_manager, "_last_equity", 0.0) or 0.0)
+                        )
+                        max_notional = (
+                            self._risk_manager.effective_max_position_notional(eff_eq)
+                            * float(getattr(self._risk_manager, "current_risk_scale", 1.0))
+                            if eff_eq > 0 and hasattr(self._risk_manager, "effective_max_position_notional")
+                            else self._risk_manager.config.max_position_notional_usd
+                        )
+                        if notional > max_notional * 1.0001:
+                            logger.warning(
+                                "Skipping amend on %s: notional $%.2f exceeds dynamic risk cap $%.2f.",
+                                order.instrument.symbol,
+                                notional,
+                                max_notional,
+                            )
                             continue
                     amend_res = await broker.amend_order(
                         placed.broker_order_id,
@@ -293,9 +315,20 @@ class MakerOrderExecutor:
                         if cur_book is not None:
                             initial_queue_vol = cur_book.volume_at_price(order.side, current_quote_price)
 
-        # Cancel remaining resting order
+        # Cancel remaining resting order, then re-poll status once to capture any in-flight partial/full fill
         if hasattr(broker, "cancel_order"):
             await broker.cancel_order(placed.broker_order_id, order.instrument)
+            if hasattr(broker, "get_order_status"):
+                try:
+                    post_cancel = await broker.get_order_status(placed.broker_order_id, order.instrument)
+                    if post_cancel.filled_qty >= latest.filled_qty:
+                        latest = post_cancel
+                except Exception:
+                    pass
+
+        if latest.status == OrderStatus.FILLED or latest.filled_qty >= order.quantity - 1e-9:
+            self._total_maker_fills += 1
+            return latest.model_copy(update={"status": OrderStatus.FILLED})
 
         remaining_qty = order.instrument.round_qty(max(0.0, order.quantity - latest.filled_qty))
         should_fallback = (
@@ -320,9 +353,29 @@ class MakerOrderExecutor:
                     "time_in_force": TimeInForce.IOC,
                 }
             )
-            return await broker.place_order(fallback_order)
+            fb_res = await broker.place_order(fallback_order)
+            if latest.filled_qty > 0 and fb_res.filled_qty > 0:
+                tot_qty = latest.filled_qty + fb_res.filled_qty
+                vwap = (
+                    (latest.filled_qty * latest.avg_fill_price)
+                    + (fb_res.filled_qty * fb_res.avg_fill_price)
+                ) / tot_qty
+                return fb_res.model_copy(
+                    update={
+                        "quantity": order.quantity,
+                        "filled_qty": tot_qty,
+                        "avg_fill_price": vwap,
+                        "commission": latest.commission + fb_res.commission,
+                    }
+                )
+            return fb_res if fb_res.filled_qty > 0 else (
+                latest.model_copy(update={"status": OrderStatus.PARTIALLY_FILLED})
+                if latest.filled_qty > 0
+                else fb_res
+            )
 
         raw = dict(latest.raw)
         if pulled_reason:
             raw["pull_reason"] = pulled_reason
-        return latest.model_copy(update={"status": OrderStatus.CANCELLED, "raw": raw})
+        final_status = OrderStatus.PARTIALLY_FILLED if latest.filled_qty > 0 else OrderStatus.CANCELLED
+        return latest.model_copy(update={"status": final_status, "raw": raw})

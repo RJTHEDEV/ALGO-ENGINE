@@ -31,16 +31,26 @@ def _fast_std_df(df: pd.DataFrame) -> pd.DataFrame:
     return standardize_ohlcv_df(df)
 
 
-def _resample_ohlcv(df: pd.DataFrame, target_tf: str) -> pd.DataFrame:
+def _resample_ohlcv(df: pd.DataFrame, target_tf: str, *, drop_incomplete: bool = True) -> pd.DataFrame:
     rule = _RESAMPLE_MAP[target_tf]
+    clean_in = _fast_std_df(df)
     out = (
-        df.set_index("timestamp")
+        clean_in.set_index("timestamp")
         .resample(rule)
         .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
         .dropna(subset=["open", "high", "low", "close"])
         .reset_index()
     )
-    return standardize_ohlcv_df(out)
+    out = standardize_ohlcv_df(out)
+    if drop_incomplete and len(out) > 18 and len(clean_in) >= 2:
+        src_step = clean_in["timestamp"].iloc[-1] - clean_in["timestamp"].iloc[-2]
+        tgt_step = pd.to_timedelta(rule)
+        if src_step > pd.Timedelta(0) and tgt_step > src_step:
+            last_src_end = clean_in["timestamp"].iloc[-1] + src_step
+            last_bin_end = out["timestamp"].iloc[-1] + tgt_step
+            if last_src_end < last_bin_end:
+                out = out.iloc[:-1].reset_index(drop=True)
+    return out
 
 
 def compute_atr_series(df: pd.DataFrame, period: int = 14) -> np.ndarray:

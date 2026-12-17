@@ -69,12 +69,33 @@ class TrailingStopManager:
     def clear_symbol(self, symbol: str) -> None:
         self._initial_risk_per_unit.pop(symbol, None)
 
+    def export_state(self) -> dict[str, float]:
+        """Export anchored per-symbol ``1R`` distances for SQLite persistence across restarts."""
+        return {k: float(v) for k, v in self._initial_risk_per_unit.items() if v > 0}
+
+    def restore_state(self, state: dict[str, Any] | None) -> None:
+        """Restore anchored per-symbol ``1R`` distances from persisted state."""
+        if not isinstance(state, dict):
+            return
+        for sym, val in state.items():
+            try:
+                fval = float(val)
+                if fval > 0:
+                    self._initial_risk_per_unit[str(sym)] = fval
+            except (TypeError, ValueError):
+                continue
+
     def compute_new_stop(
         self,
         position: Position,
         bars_df: pd.DataFrame,
+        *,
+        live_mark_price: float | None = None,
     ) -> tuple[float | None, str]:
         """Return ``(new_stop_loss, reason)`` if SL should ratchet tighter, else ``(None, '')``.
+
+        Supports intra-bar evaluation via ``live_mark_price`` (e.g. live L2 mid-price) while
+        computing ATR from closed bars in ``bars_df``.
 
         Guarantees:
         - Never widens an existing stop-loss.
@@ -85,7 +106,11 @@ class TrailingStopManager:
             return None, ""
 
         entry = float(position.avg_entry_price)
-        current_price = float(bars_df["close"].iloc[-1])
+        current_price = (
+            float(live_mark_price)
+            if (live_mark_price is not None and live_mark_price > 0)
+            else float(bars_df["close"].iloc[-1])
+        )
         if entry <= 0 or current_price <= 0:
             return None, ""
 

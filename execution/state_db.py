@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from datetime import datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,19 +17,92 @@ from risk.manager import RiskDecision
 
 
 class StateDB:
-    """Async SQLite audit and state store using ``aiosqlite``."""
+    """Async SQLite audit and state store using ``aiosqlite`` with connection pooling and fill deduplication."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, persistent: bool = False) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._persistent: bool = persistent
+        self._conn: aiosqlite.Connection | None = None
+        self._conn_loop: asyncio.AbstractEventLoop | None = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def db_path(self) -> Path:
         return self._db_path
 
+    def enable_persistent_pool(self) -> None:
+        """Enable persistent single-connection WAL pooling for long-lived ``LiveRunner`` sessions."""
+        self._persistent = True
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    async def _open_configured_conn(self) -> aiosqlite.Connection:
+        conn_ctx = aiosqlite.connect(self._db_path)
+        conn_ctx._thread.daemon = True
+        conn = await conn_ctx
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    async def _get_conn(self) -> tuple[aiosqlite.Connection, bool]:
+        """Return ``(connection, should_close_after_op)``."""
+        if not self._persistent:
+            return await self._open_configured_conn(), True
+        loop = asyncio.get_running_loop()
+        if self._conn is not None and self._conn_loop is loop:
+            return self._conn, False
+        if self._conn is not None:
+            try:
+                if self._conn_loop is not None and self._conn_loop.is_closed():
+                    self._conn.stop()
+                else:
+                    await self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        conn = await self._open_configured_conn()
+        self._conn = conn
+        self._conn_loop = loop
+        return conn, False
+
+    async def close(self) -> None:
+        """Close the pooled SQLite connection cleanly."""
+        self._persistent = False
+        if self._conn is not None:
+            conn = self._conn
+            conn_loop = self._conn_loop
+            self._conn = None
+            self._conn_loop = None
+            try:
+                if conn_loop is not None and conn_loop.is_closed():
+                    conn.stop()
+                else:
+                    await conn.close()
+            except Exception:
+                pass
+
+    @asynccontextmanager
+    async def _session(self) -> AsyncIterator[aiosqlite.Connection]:
+        async with self._get_lock():
+            db, close_after = await self._get_conn()
+            try:
+                yield db
+            finally:
+                if close_after:
+                    await db.close()
+
     async def initialize(self) -> None:
-        """Create schema tables and indexes if they do not exist."""
-        async with aiosqlite.connect(self._db_path) as db:
+        """Create schema tables, migrations, and indexes if they do not exist."""
+        async with self._session() as db:
             await db.executescript(
                 """
                 PRAGMA journal_mode=WAL;
@@ -82,6 +158,7 @@ class StateDB:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     client_order_id TEXT NOT NULL,
                     broker_order_id TEXT,
+                    exec_id TEXT,
                     broker TEXT NOT NULL,
                     symbol TEXT NOT NULL,
                     asset_class TEXT NOT NULL,
@@ -120,14 +197,24 @@ class StateDB:
                 CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals (symbol, timestamp);
                 CREATE INDEX IF NOT EXISTS idx_orders_client_id ON orders (client_order_id);
                 CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts ON fills (symbol, timestamp);
+                CREATE INDEX IF NOT EXISTS idx_fills_broker_order ON fills (broker, broker_order_id);
                 CREATE INDEX IF NOT EXISTS idx_heartbeats_broker_ts ON heartbeats (broker, timestamp);
                 """
+            )
+            # Backward-compatible migration for existing SQLite files created before exec_id column
+            cursor = await db.execute("PRAGMA table_info(fills)")
+            cols = {row[1] for row in await cursor.fetchall()}
+            if "exec_id" not in cols:
+                await db.execute("ALTER TABLE fills ADD COLUMN exec_id TEXT")
+            await db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_unique_exec "
+                "ON fills (broker, exec_id) WHERE exec_id IS NOT NULL AND exec_id != ''"
             )
             await db.commit()
 
     async def log_signal(self, signal: Signal, *, timestamp: datetime | None = None) -> None:
         ts = ensure_utc(timestamp) if timestamp is not None else ensure_utc(signal.timestamp)
-        async with aiosqlite.connect(self._db_path) as db:
+        async with self._session() as db:
             await db.execute(
                 """
                 INSERT INTO signals (
@@ -159,7 +246,7 @@ class StateDB:
         timestamp: datetime | None = None,
     ) -> None:
         ts = ensure_utc(timestamp) if timestamp is not None else utc_now()
-        async with aiosqlite.connect(self._db_path) as db:
+        async with self._session() as db:
             await db.execute(
                 """
                 INSERT INTO risk_decisions (
@@ -194,7 +281,7 @@ class StateDB:
     ) -> None:
         ts = ensure_utc(timestamp) if timestamp is not None else utc_now()
         final_status = (result.status if result is not None else status or OrderStatus.PENDING).value
-        async with aiosqlite.connect(self._db_path) as db:
+        async with self._session() as db:
             await db.execute(
                 """
                 INSERT INTO orders (
@@ -233,19 +320,61 @@ class StateDB:
         result: OrderResult,
         timestamp: datetime | None = None,
     ) -> None:
+        """Persist an execution fill idempotently across concurrent REST and Private WS callbacks."""
         ts = ensure_utc(timestamp) if timestamp is not None else ensure_utc(result.timestamp)
-        async with aiosqlite.connect(self._db_path) as db:
+        raw = result.raw if isinstance(result.raw, dict) else {}
+        exec_id = str(raw.get("execId") or raw.get("exec_id") or "").strip() or None
+        b_oid = (result.broker_order_id or "").strip() or None
+
+        async with self._session() as db:
+            if b_oid:
+                cur = await db.execute(
+                    "SELECT id, exec_id, filled_qty, commission FROM fills WHERE broker = ? AND broker_order_id = ?",
+                    (broker, b_oid),
+                )
+                existing = await cur.fetchall()
+                if exec_id:
+                    # Private WS execution with authoritative execId + commission:
+                    # 1. Skip if exact execId already stored
+                    if any(str(r["exec_id"] or "") == exec_id for r in existing):
+                        return
+                    # 2. If REST already logged an un-keyed summary row, upgrade it in-place rather than double-counting
+                    unkeyed = [r for r in existing if not r["exec_id"]]
+                    if unkeyed and abs(float(unkeyed[0]["filled_qty"]) - result.filled_qty) <= 1e-8:
+                        await db.execute(
+                            """
+                            UPDATE fills
+                            SET exec_id = ?, avg_fill_price = ?, commission = ?, timestamp = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                exec_id,
+                                result.avg_fill_price or 0.0,
+                                result.commission,
+                                ts.isoformat(),
+                                unkeyed[0]["id"],
+                            ),
+                        )
+                        await db.commit()
+                        return
+                else:
+                    # Cumulative REST summary (no execId): skip if Private WS/REST already recorded >= filled_qty
+                    recorded_qty = sum(float(r["filled_qty"] or 0.0) for r in existing)
+                    if recorded_qty >= result.filled_qty - 1e-8:
+                        return
+
             await db.execute(
                 """
-                INSERT INTO fills (
-                    client_order_id, broker_order_id, broker, symbol, asset_class,
+                INSERT OR IGNORE INTO fills (
+                    client_order_id, broker_order_id, exec_id, broker, symbol, asset_class,
                     side, filled_qty, avg_fill_price, commission, timestamp
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result.client_order_id,
-                    result.broker_order_id,
+                    b_oid,
+                    exec_id,
                     broker,
                     result.instrument.symbol,
                     result.instrument.asset_class.value,
@@ -270,7 +399,7 @@ class StateDB:
         timestamp: datetime | None = None,
     ) -> None:
         ts = ensure_utc(timestamp) if timestamp is not None else utc_now()
-        async with aiosqlite.connect(self._db_path) as db:
+        async with self._session() as db:
             await db.execute(
                 """
                 INSERT INTO heartbeats
@@ -289,7 +418,7 @@ class StateDB:
         timestamp: datetime | None = None,
     ) -> None:
         ts = ensure_utc(timestamp) if timestamp is not None else utc_now()
-        async with aiosqlite.connect(self._db_path) as db:
+        async with self._session() as db:
             await db.execute(
                 """
                 INSERT INTO reconciliations (broker, discrepancy_count, discrepancies_json, timestamp)
@@ -301,9 +430,21 @@ class StateDB:
 
     async def save_state(self, key: str, value: Any, *, timestamp: datetime | None = None) -> None:
         """Persist arbitrary JSON-serializable bot state (e.g., active trailing stops) across restarts."""
-        ts = ensure_utc(timestamp) if timestamp is not None else utc_now()
-        async with aiosqlite.connect(self._db_path) as db:
-            await db.execute(
+        await self.save_states_batch({key: value}, timestamp=timestamp)
+
+    async def save_states_batch(
+        self,
+        items: dict[str, Any],
+        *,
+        timestamp: datetime | None = None,
+    ) -> None:
+        """Atomically persist multiple ``bot_state`` keys in a single SQLite transaction."""
+        if not items:
+            return
+        ts_iso = (ensure_utc(timestamp) if timestamp is not None else utc_now()).isoformat()
+        rows = [(k, json.dumps(v, default=str), ts_iso) for k, v in items.items()]
+        async with self._session() as db:
+            await db.executemany(
                 """
                 INSERT INTO bot_state (key, value_json, updated_at)
                 VALUES (?, ?, ?)
@@ -311,9 +452,24 @@ class StateDB:
                     value_json = excluded.value_json,
                     updated_at = excluded.updated_at
                 """,
-                (key, json.dumps(value, default=str), ts.isoformat()),
+                rows,
             )
             await db.commit()
+
+    async def prune_old_records(self, *, keep_days: int = 7, now: datetime | None = None) -> dict[str, int]:
+        """Prune high-frequency heartbeats and clean reconciliations older than ``keep_days``.
+
+        Never deletes orders, fills, signals, risk_decisions, or non-zero drift reconciliations.
+        """
+        cutoff = ((ensure_utc(now) if now is not None else utc_now()) - timedelta(days=max(1, keep_days))).isoformat()
+        async with self._session() as db:
+            cur1 = await db.execute("DELETE FROM heartbeats WHERE timestamp < ?", (cutoff,))
+            cur2 = await db.execute(
+                "DELETE FROM reconciliations WHERE discrepancy_count = 0 AND timestamp < ?",
+                (cutoff,),
+            )
+            await db.commit()
+            return {"heartbeats_deleted": cur1.rowcount or 0, "reconciliations_deleted": cur2.rowcount or 0}
 
     async def set_state(self, key: str, value: Any, *, timestamp: datetime | None = None) -> None:
         """Alias for ``save_state``."""
@@ -352,8 +508,7 @@ class StateDB:
         return rows[0] if rows else None
 
     async def _fetch_rows(self, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-        async with aiosqlite.connect(self._db_path) as db:
-            db.row_factory = aiosqlite.Row
+        async with self._session() as db:
             cursor = await db.execute(query, params)
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
