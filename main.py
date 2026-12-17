@@ -36,6 +36,7 @@ from strategy.crypto_algos import (
     TrendPullbackStrategy,
 )
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
+from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
 from strategy.meta_labeler import MetaLabeledStrategy, MetaLabelerModel, MetaLabelFilterConfig
 from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
@@ -92,6 +93,14 @@ def _build_strategy(name: str, timeframe: str, settings: Settings) -> BaseStrate
                 range_adx_max=18.0,
             )
         )
+    if name == "scalper":
+        return L2MakerScalperStrategy(
+            L2MakerScalperConfig(
+                entry_timeframe=timeframe,
+                trend_timeframe=trend_tf,
+                target_risk_pct=settings.risk_max_risk_per_trade_pct,
+            )
+        )
     if name == "microflow":
         return MicrostructureFlowStrategy(
             MicrostructureFlowConfig(
@@ -134,9 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy",
-        choices=["chandelier", "supertrend", "ensemble", "microflow", "mtf", "pullback", "starter"],
+        choices=["chandelier", "supertrend", "ensemble", "scalper", "microflow", "mtf", "pullback", "starter"],
         default="supertrend",
-        help="Strategy: 'chandelier', 'supertrend' (default), 'ensemble', 'microflow', 'mtf', 'pullback', or 'starter'.",
+        help="Strategy: 'supertrend' (default), 'chandelier', 'ensemble', 'scalper', 'microflow', 'mtf', 'pullback', or 'starter'.",
     )
     parser.add_argument(
         "--maker",
