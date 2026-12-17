@@ -843,6 +843,15 @@ class TelegramController:
 
         alerter = getattr(r, "_alerter", None)
         amode = str(getattr(alerter, "alert_mode", "all")).upper()
+        brd = getattr(r, "_market_breadth", None)
+        dvol_client = getattr(r, "_dvol_client", None)
+        dvol_snap = dvol_client.latest if dvol_client is not None else None
+        intel_parts: list[str] = []
+        if brd is not None and brd.total_pairs > 0:
+            intel_parts.append(f"Breadth: <code>{brd.regime} ({brd.bull_count}B/{brd.bear_count}S)</code>")
+        if dvol_snap is not None:
+            intel_parts.append(f"BTC DVOL: <code>{dvol_snap.dvol_now:.1f} ({dvol_snap.regime})</code>")
+        intel_line = ("\n" + " | ".join(intel_parts)) if intel_parts else ""
 
         return (
             f"<b>ALGO-ENGINE [{mode} | {state_tag}]</b>\n"
@@ -852,6 +861,7 @@ class TelegramController:
             f"Kill Switch: <code>[{ks_bar}] {dd * 100:.1f}%/{ks_lim * 100:.0f}%</code>\n"
             f"Risk: <code>{risk_tag}</code> | Alerts: <code>{amode}</code>\n"
             f"L2 Feed: <code>{live_l2}/{len(r._entries)} LIVE</code> (stale={stale_l2} | OBI {avg_obi:+.2f} | Tox {avg_tox:.2f})"
+            f"{intel_line}"
             f"{meta_line}\n"
             f"<i>UTC: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}</i>"
         )

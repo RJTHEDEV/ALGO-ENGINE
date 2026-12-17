@@ -234,7 +234,7 @@ async def _fetch_dashboard_data(
                 cur = await conn.execute(
                     "SELECT key, value_json FROM bot_state WHERE key IN "
                     "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', "
-                    "'recent_events', 'meta_filter', 'active_drift')"
+                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -385,6 +385,7 @@ async def _fetch_dashboard_data(
         "recent_events": bot_kv.get("recent_events") if isinstance(bot_kv.get("recent_events"), list) else [],
         "meta_filter": bot_kv.get("meta_filter") if isinstance(bot_kv.get("meta_filter"), dict) else {},
         "active_drift": bot_kv.get("active_drift") if isinstance(bot_kv.get("active_drift"), list) else [],
+        "market_intel": bot_kv.get("market_intel") if isinstance(bot_kv.get("market_intel"), dict) else {},
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,
     }
@@ -482,6 +483,19 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
         btc_col = "green" if btc["change_24h_pct"] >= 0 else "red"
         h.append(" | BTC:", style="dim")
         h.append(f"${btc['price']:,.0f}({btc['change_24h_pct']:+.1f}%)", style=btc_col)
+    m_intel = data.get("market_intel") or {}
+    brd = m_intel.get("breadth") if isinstance(m_intel.get("breadth"), dict) else None
+    if brd and int(brd.get("total", 0)) > 0:
+        b_reg = str(brd.get("regime", "ROTATION"))
+        b_col = "green" if b_reg == "RISK_ON" else ("red" if b_reg == "RISK_OFF" else "dim")
+        h.append(" | Brd:", style="dim")
+        h.append(f"{b_reg}({int(brd.get('bull', 0))}B/{int(brd.get('bear', 0))}S)", style=b_col)
+    dv = m_intel.get("dvol") if isinstance(m_intel.get("dvol"), dict) else None
+    if dv and dv.get("dvol"):
+        dv_reg = str(dv.get("regime", "CALM"))
+        dv_col = "bold red" if dv_reg == "TAIL_STRESS" else ("yellow" if dv_reg == "ELEVATED" else "dim")
+        h.append(" | DVOL:", style="dim")
+        h.append(f"{float(dv['dvol']):.0f}({dv_reg[:4]})", style=dv_col)
     h.append("\n")
 
     # Line 3: Microstructure & Execution Telemetry (with StateDB fallback if in-memory reset)

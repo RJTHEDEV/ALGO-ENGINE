@@ -322,9 +322,14 @@ class MicrostructureTracker:
             vpin = 0.0
 
         # Composite adverse-selection toxicity score in [0, 1]
-        # Blends VPIN (50%), absolute OBI extremity (25%), and cross-venue lead-lag shock (25%)
+        # Blends VPIN (45%), OBI extremity (20%), lead-lag shock (20%), and forced liquidation cascade share (15%)
         lead_lag_component = min(1.0, abs(self._lead_lag_bps) / 15.0)
-        toxicity = min(1.0, max(0.0, 0.50 * vpin + 0.25 * abs(obi) + 0.25 * lead_lag_component))
+        total_vol = buy_vol + sell_vol
+        liq_share = min(1.0, (abs(liq_imb) / total_vol) * 3.0) if total_vol > 0 else 0.0
+        toxicity = min(
+            1.0,
+            max(0.0, 0.45 * vpin + 0.20 * abs(obi) + 0.20 * lead_lag_component + 0.15 * liq_share),
+        )
 
         return MicrostructureState(
             symbol=self.symbol,
@@ -358,6 +363,7 @@ class LiveStreamManager:
         self._orderbooks: dict[str, LocalOrderBook] = {}
         self._trackers: dict[str, MicrostructureTracker] = {}
         self._trade_subscribed: set[str] = set()
+        self._liq_subscribed: set[str] = set()
         self._book_listeners: dict[str, list[OrderBookListener]] = defaultdict(list)
         self._trade_listeners: dict[str, list[TradeTickListener]] = defaultdict(list)
         self._resync_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -454,6 +460,15 @@ class LiveStreamManager:
         if first and hasattr(self._broker, "subscribe_trades"):
             self._trade_subscribed.add(sym)
             await self._broker.subscribe_trades(instrument, self._handle_trade_tick)
+
+    async def subscribe_liquidations(self, instrument: Instrument) -> None:
+        """Subscribe to real-time forced liquidation prints and route into ``MicrostructureTracker``."""
+        sym = instrument.symbol
+        if sym in self._liq_subscribed or not hasattr(self._broker, "subscribe_liquidations"):
+            return
+        self._trackers.setdefault(sym, MicrostructureTracker(sym))
+        self._liq_subscribed.add(sym)
+        await self._broker.subscribe_liquidations(instrument, self._handle_trade_tick)
 
     async def _handle_orderbook_frame(self, instrument: Instrument, frame: dict[str, Any]) -> None:
         sym = instrument.symbol

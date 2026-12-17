@@ -37,6 +37,7 @@ from core.models import (
     utc_now,
 )
 from data.lead_lag import CrossVenueLeadLagWatcher
+from data.market_intel import DeribitDVOLClient, MarketBreadthSnapshot, compute_market_breadth
 from data.sentiment import BybitSentimentClient, SentimentSnapshot
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
@@ -273,6 +274,8 @@ class LiveRunner:
             BybitSentimentClient(settings) if "bybit" in self._brokers else None
         )
         self._sentiment_cache: dict[str, tuple[float, SentimentSnapshot]] = {}
+        self._dvol_client: DeribitDVOLClient = DeribitDVOLClient()
+        self._market_breadth: MarketBreadthSnapshot | None = None
 
     @property
     def positions(self) -> dict[str, Position]:
@@ -321,6 +324,7 @@ class LiveRunner:
             try:
                 await stream_mgr.subscribe_orderbook(entry.instrument, depth=50)
                 await stream_mgr.subscribe_trades(entry.instrument)
+                await stream_mgr.subscribe_liquidations(entry.instrument)
                 if resync_l2 and hasattr(brk, "fetch_orderbook_snapshot"):
                     snap = await brk.fetch_orderbook_snapshot(entry.instrument, depth=50)
                     book = stream_mgr._orderbooks.get(entry.instrument.symbol)
@@ -958,7 +962,25 @@ class LiveRunner:
                             )
 
                 decay_scale = self._alpha_decay.size_multiplier(symbol) if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} else 1.0
-                combined_scale = round(max(0.25, min(1.35, corr_scale * vol_scale * sentiment_scale * decay_scale)), 4)
+                breadth_scale = (
+                    self._market_breadth.size_multiplier(cand_side)
+                    if (
+                        signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}
+                        and self._market_breadth is not None
+                        and self._market_breadth.total_pairs >= 5
+                    )
+                    else 1.0
+                )
+                dvol_snap = self._dvol_client.latest
+                dvol_scale = (
+                    dvol_snap.size_multiplier
+                    if (signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and dvol_snap is not None)
+                    else 1.0
+                )
+                combined_scale = round(
+                    max(0.25, min(1.35, corr_scale * vol_scale * sentiment_scale * decay_scale * breadth_scale * dvol_scale)),
+                    4,
+                )
                 # Small-account exchange-minimum floor: prevent soft multipliers from shrinking notional below Bybit's ~$5-$6.50 min order floor
                 slot_cap_usd = self._risk.effective_max_position_notional(broker_equity)
                 if 6.50 < slot_cap_usd < 60.0 and not self._alpha_decay.is_decaying(symbol):
@@ -1488,6 +1510,14 @@ class LiveRunner:
                 }
                 state_batch["shadow_leaderboard"] = self._shadow_arena.leaderboard()
                 state_batch["alpha_decay_state"] = self._alpha_decay.export_state()
+
+                # 23-pair Cross-Market Breadth + cached Deribit Options DVOL stress index
+                self._market_breadth = compute_market_breadth(per_sym_matrix)
+                dvol_now = await self._dvol_client.fetch_dvol() if self._running else self._dvol_client.latest
+                state_batch["market_intel"] = {
+                    "breadth": self._market_breadth.to_dict(),
+                    "dvol": dvol_now.to_dict() if dvol_now is not None else None,
+                }
 
                 if batch_fn is not None:
                     await batch_fn(state_batch)

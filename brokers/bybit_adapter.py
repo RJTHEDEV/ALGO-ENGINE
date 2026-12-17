@@ -619,6 +619,47 @@ class BybitAdapter(BaseBroker):
 
         ws.trade_stream(symbol=instrument.symbol, callback=_on_message)
 
+    async def subscribe_liquidations(
+        self,
+        instrument: Instrument,
+        callback: Any,
+    ) -> None:
+        """Subscribe to Bybit v5 real-time forced liquidation stream (``allLiquidation``)."""
+        self.validate_instrument(instrument)
+        if instrument.asset_class != AssetClass.CRYPTO_PERP:
+            return
+        category = self._category_for(instrument.asset_class)
+        # Share the low-traffic kline socket so liquidations never add L2 congestion
+        ws = self._ensure_ws(category, pool_key=f"{category}:kline")
+        if not hasattr(ws, "all_liquidation_stream"):
+            return
+        loop = asyncio.get_running_loop()
+
+        def _on_message(raw_msg: Any) -> None:
+            msg = _fast_loads(raw_msg)
+            items = msg.get("data") or []
+            if isinstance(items, dict):
+                items = [items]
+            for item in items:
+                px = float(item.get("p") or item.get("price") or 0.0)
+                sz = float(item.get("v") or item.get("size") or 0.0)
+                if px <= 0 or sz <= 0:
+                    continue
+                side_raw = str(item.get("S") or item.get("side") or "").lower()
+                tick = TradeTick(
+                    symbol=str(item.get("s") or item.get("symbol") or instrument.symbol),
+                    timestamp_utc=ensure_utc(int(item.get("T") or item.get("updatedTime") or int(utc_now().timestamp() * 1000))),
+                    price=px,
+                    size=sz,
+                    side=Side.BUY if side_raw == "buy" else Side.SELL,
+                    is_liquidation=True,
+                )
+                res = callback(tick)
+                if inspect.isawaitable(res):
+                    loop.call_soon_threadsafe(asyncio.create_task, res)
+
+        ws.all_liquidation_stream(symbol=instrument.symbol, callback=_on_message)
+
     def _ensure_private_ws(self) -> Any:
         if "private" not in self._ws_clients:
             from pybit.unified_trading import WebSocket
