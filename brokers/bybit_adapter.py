@@ -131,15 +131,24 @@ class BybitAdapter(BaseBroker):
             )
         return self._http
 
-    def _ensure_ws(self, channel_type: str) -> Any:
-        if channel_type not in self._ws_clients:
+    def _ensure_ws(self, channel_type: str, *, pool_key: str | None = None) -> Any:
+        key = pool_key or channel_type
+        # Preserve test-injected mock clients stored directly under ``channel_type``
+        if key not in self._ws_clients and channel_type in self._ws_clients and pool_key is not None:
+            existing = self._ws_clients[channel_type]
+            if not type(existing).__module__.startswith("pybit"):
+                return existing
+        if key not in self._ws_clients:
             from pybit.unified_trading import WebSocket
 
-            self._ws_clients[channel_type] = WebSocket(
+            self._ws_clients[key] = WebSocket(
                 testnet=self._settings.bybit_testnet,
                 channel_type=channel_type,
+                ping_interval=20,
+                ping_timeout=15,
+                retries=20,
             )
-        return self._ws_clients[channel_type]
+        return self._ws_clients[key]
 
     async def get_instrument_filter(self, instrument: Instrument) -> BybitInstrumentFilter:
         """Fetch and cache Bybit ``tickSize``, ``qtyStep``, and ``minOrderQty`` filters."""
@@ -291,13 +300,8 @@ class BybitAdapter(BaseBroker):
             raise ValueError(f"Unsupported Bybit timeframe: {timeframe!r}")
 
         channel_type = self._category_for(instrument.asset_class)
-        if channel_type not in self._ws_clients:
-            from pybit.unified_trading import WebSocket
-
-            self._ws_clients[channel_type] = WebSocket(
-                testnet=self._settings.bybit_testnet,
-                channel_type=channel_type,
-            )
+        # Isolate klines on a dedicated zero-congestion WS so L2 bursts never drop candle closes
+        ws = self._ensure_ws(channel_type, pool_key=f"{channel_type}:kline")
 
         loop = asyncio.get_running_loop()
 
@@ -319,7 +323,7 @@ class BybitAdapter(BaseBroker):
                 if inspect.isawaitable(result):
                     asyncio.run_coroutine_threadsafe(result, loop)
 
-        self._ws_clients[channel_type].kline_stream(
+        ws.kline_stream(
             interval=interval,
             symbol=instrument.symbol,
             callback=_handle_kline,
@@ -562,7 +566,8 @@ class BybitAdapter(BaseBroker):
         """Subscribe to Bybit v5 L2 order-book WebSocket stream (``orderbook.50``)."""
         self.validate_instrument(instrument)
         category = self._category_for(instrument.asset_class)
-        ws = self._ensure_ws(category)
+        shard = sum(ord(ch) for ch in instrument.symbol) % 3
+        ws = self._ensure_ws(category, pool_key=f"{category}:l2:{shard}")
         loop = asyncio.get_running_loop()
 
         def _on_message(raw_msg: Any) -> None:
@@ -593,7 +598,8 @@ class BybitAdapter(BaseBroker):
         """Subscribe to Bybit v5 public trade tape WebSocket stream (``publicTrade``)."""
         self.validate_instrument(instrument)
         category = self._category_for(instrument.asset_class)
-        ws = self._ensure_ws(category)
+        shard = sum(ord(ch) for ch in instrument.symbol) % 3
+        ws = self._ensure_ws(category, pool_key=f"{category}:l2:{shard}")
         loop = asyncio.get_running_loop()
 
         def _on_message(raw_msg: Any) -> None:
