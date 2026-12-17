@@ -860,6 +860,16 @@ class LiveRunner:
 
                 if self._recent_events:
                     await save_fn("recent_events", list(self._recent_events))
+
+                await save_fn(
+                    "meta_filter",
+                    {
+                        "enabled": hasattr(self._strategy, "signals_filtered"),
+                        "evaluated": int(getattr(self._strategy, "signals_evaluated", 0)),
+                        "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
+                        "tg_enabled": bool(self._telegram_controller.enabled),
+                    },
+                )
             except Exception as exc:
                 logger.debug("Failed to persist bot_state telemetry: %s", exc)
 

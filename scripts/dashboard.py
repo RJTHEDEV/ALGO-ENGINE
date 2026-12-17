@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+from rich.columns import Columns
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
@@ -162,7 +163,7 @@ async def _fetch_dashboard_data(
             async with aiosqlite.connect(db_path) as conn:
                 cur = await conn.execute(
                     "SELECT key, value_json FROM bot_state WHERE key IN "
-                    "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', 'recent_events')"
+                    "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', 'recent_events', 'meta_filter')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -196,10 +197,11 @@ async def _fetch_dashboard_data(
         "exec_metrics": bot_kv.get("exec_metrics") if isinstance(bot_kv.get("exec_metrics"), dict) else {},
         "market_regime": str(bot_kv.get("market_regime") or ""),
         "recent_events": bot_kv.get("recent_events") if isinstance(bot_kv.get("recent_events"), list) else [],
+        "meta_filter": bot_kv.get("meta_filter") if isinstance(bot_kv.get("meta_filter"), dict) else {},
     }
 
 
-def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
+def _render_dashboard(data: dict[str, Any], settings: Settings, *, console_width: int = 120) -> Group:
     report = data["report"]
     hb = data["heartbeat"]
     positions: list[Position] = data["positions"]
@@ -241,7 +243,18 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
     header.append(f"ALGO-ENGINE [{mode_label}]  ", style="bold cyan")
     header.append(f"[{hb_status} | {hb_age_str}]  ", style=status_color)
     header.append(f"Next 1h Close: {_next_hour_countdown()}  ", style="bold yellow")
-    header.append(f"| Watchlist: {data['watchlist_count']} pairs\n", style="dim")
+    header.append(f"| Watchlist: {data['watchlist_count']} pairs  ", style="dim")
+    mf = data.get("meta_filter") or {}
+    tg_on = bool(mf.get("tg_enabled")) or bool(
+        settings.telegram_bot_token.get_secret_value().strip() and settings.telegram_chat_id.strip()
+    )
+    header.append("| TG: ", style="dim")
+    header.append("ON " if tg_on else "OFF ", style="bold green" if tg_on else "dim")
+    if mf.get("enabled"):
+        ev_cnt = int(mf.get("evaluated", 0))
+        flt_cnt = int(mf.get("filtered", 0))
+        header.append(f"| Meta: ON({flt_cnt}/{ev_cnt} cut)", style="cyan")
+    header.append("\n")
 
     header.append(f"Equity: ${eq:,.2f} ", style="bold white")
     header.append(f"({report.equity_change_pct:+.2f}% / 24h)  ", style=eq_color)
@@ -362,7 +375,12 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
                     else (p.stop_loss - p.market_price) / p.market_price * 100.0
                 )
                 sl_color = "green" if dist_pct >= 2.0 else ("yellow" if dist_pct >= 1.0 else "red")
-                sl_str = f"[{sl_color}]{_fmt_price(p.stop_loss)}({dist_pct:.1f}%)[/{sl_color}]"
+                is_be_locked = (
+                    (is_long and p.avg_entry_price > 0 and p.stop_loss >= p.avg_entry_price)
+                    or (not is_long and p.avg_entry_price > 0 and p.stop_loss <= p.avg_entry_price)
+                )
+                be_tag = " [bold green]BE✓[/bold green]" if is_be_locked else ""
+                sl_str = f"[{sl_color}]{_fmt_price(p.stop_loss)}({dist_pct:.1f}%)[/{sl_color}]{be_tag}"
             else:
                 sl_str = "[bold red]NONE![/bold red]"
 
@@ -437,7 +455,12 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
         dec_table.add_row(ts_short, d["symbol"], badge, str(d["reason"]))
     dec_panel = Panel(dec_table, border_style="magenta")
 
-    return Group(header_panel, pos_panel, ord_panel, dec_panel)
+    bottom: Any = (
+        Columns([ord_panel, dec_panel], equal=True, expand=True)
+        if console_width >= 120
+        else Group(ord_panel, dec_panel)
+    )
+    return Group(header_panel, pos_panel, bottom)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -458,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         data = asyncio.run(
             _fetch_dashboard_data(db_path, settings, hours=args.hours, fetch_live=fetch_live)
         )
-        console.print(_render_dashboard(data, settings))
+        console.print(_render_dashboard(data, settings, console_width=console.size.width))
         return 0
 
     try:
@@ -467,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
                 data = asyncio.run(
                     _fetch_dashboard_data(db_path, settings, hours=args.hours, fetch_live=fetch_live)
                 )
-                live.update(_render_dashboard(data, settings))
+                live.update(_render_dashboard(data, settings, console_width=console.size.width))
                 time.sleep(args.refresh)
     except KeyboardInterrupt:
         return 0
