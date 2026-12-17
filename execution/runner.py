@@ -955,6 +955,11 @@ class LiveRunner:
 
                 decay_scale = self._alpha_decay.size_multiplier(symbol) if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} else 1.0
                 combined_scale = round(max(0.25, min(1.35, corr_scale * vol_scale * sentiment_scale * decay_scale)), 4)
+                # Small-account exchange-minimum floor: prevent soft multipliers from shrinking notional below Bybit's ~$5-$6.50 min order floor
+                slot_cap_usd = self._risk.effective_max_position_notional(broker_equity)
+                if 6.50 < slot_cap_usd < 60.0 and not self._alpha_decay.is_decaying(symbol):
+                    min_exchange_scale = min(1.0, 6.75 / slot_cap_usd)
+                    combined_scale = max(combined_scale, round(min_exchange_scale, 4))
                 order = self._risk.build_order_from_signal(
                     signal_obj,
                     equity=broker_equity,

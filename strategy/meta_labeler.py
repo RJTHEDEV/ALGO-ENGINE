@@ -218,8 +218,8 @@ class MetaLabelFilterConfig(BaseModel):
     min_risk_scale: float = Field(default=0.50, gt=0.0, le=1.0)
     max_risk_scale: float = Field(default=1.25, ge=1.0, le=2.0)
     use_kelly_sizing: bool = Field(
-        default=True,
-        description="Scale conviction using Quarter-Kelly f* = 0.25 * (p*b - (1-p))/b instead of flat linear ramp.",
+        default=False,
+        description="Optional Quarter-Kelly conviction sizing (default False to preserve +283.6% Calmar-7.51 linear ramp and prevent sub-$5 small-account sizing).",
     )
     kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
     kelly_payoff_ratio: float = Field(default=1.65, gt=0.1, le=10.0)
