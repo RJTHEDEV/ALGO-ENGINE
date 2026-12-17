@@ -23,6 +23,7 @@ from strategy.crypto_algos import (
 )
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
+from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
 from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
@@ -179,3 +180,10 @@ def _make_starter(tf: str, _trend_tf: str, risk: float, params: dict[str, Any]) 
     cfg_kwargs = {"timeframe": tf, "target_risk_pct": risk}
     cfg_kwargs.update(params)
     return StarterDonchianATRStrategy(StarterDonchianATRConfig(**cfg_kwargs))
+
+
+@register_strategy("liq_sniper")
+def _make_liq_sniper(tf: str, _trend_tf: str, risk: float, params: dict[str, Any]) -> BaseStrategy:
+    cfg_kwargs = {"entry_timeframe": tf, "target_risk_pct": min(risk, 0.03)}
+    cfg_kwargs.update(params)
+    return LiquidationExhaustionStrategy(LiquidationExhaustionConfig(**cfg_kwargs))

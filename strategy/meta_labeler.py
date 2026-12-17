@@ -333,6 +333,10 @@ class MetaLabeledStrategy(BaseStrategy):
     def lookback_bars(self) -> int:
         return max(self._base.lookback_bars, 65)
 
+    def update_microstructure(self, symbol: str, state: object, mark_price: float | None = None) -> None:
+        if hasattr(self._base, "update_microstructure"):
+            self._base.update_microstructure(symbol, state, mark_price)
+
     def on_bars(
         self,
         instrument: Instrument,

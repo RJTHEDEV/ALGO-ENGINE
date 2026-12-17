@@ -300,15 +300,18 @@ class MicrostructureTracker:
         buy_vol = 0.0
         sell_vol = 0.0
         liq_imb = 0.0
+        liq_usd = 0.0
         for t in self._trades:
             if t.side == Side.BUY:
                 buy_vol += t.size
                 if t.is_liquidation:
                     liq_imb += t.size
+                    liq_usd += t.size * t.price
             else:
                 sell_vol += t.size
                 if t.is_liquidation:
                     liq_imb -= t.size
+                    liq_usd += t.size * t.price
 
         cvd = buy_vol - sell_vol
         window_secs = max(1.0, self._window.total_seconds())
@@ -344,6 +347,7 @@ class MicrostructureTracker:
             micro_price_edge_bps=micro_edge_bps,
             book_slope=book_slope,
             liquidation_imbalance=liq_imb,
+            liquidation_usd_60s=liq_usd,
             is_feed_stale=self._is_feed_stale,
         )
 

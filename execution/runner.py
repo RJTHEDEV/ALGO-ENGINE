@@ -58,6 +58,7 @@ from strategy.crypto_algos import (
     compute_pair_scanner_snapshot,
 )
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
+from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
 from strategy.regime_allocator import RegimeAllocator
 
 logger = logging.getLogger(__name__)
@@ -231,6 +232,7 @@ class LiveRunner:
             [
                 ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe="1h", trend_timeframe="4h")),
                 SupertrendEnsembleStrategy(SupertrendEnsembleConfig(entry_timeframe="1h", trend_timeframe="4h")),
+                LiquidationExhaustionStrategy(LiquidationExhaustionConfig(entry_timeframe="1h")),
             ]
         )
         self._trailing_stop = TrailingStopManager(
@@ -712,11 +714,15 @@ class LiveRunner:
                     logger.warning("Failed to update trailing SL for %s: %s", symbol, exc)
 
         # Feed zero-capital Live Shadow Arena challengers on identical live bar & L2 spread
+        micro_bar = stream_mgr.get_microstructure(symbol)
+        if micro_bar is not None and hasattr(self._strategy, "update_microstructure"):
+            self._strategy.update_microstructure(symbol, micro_bar, bar.close)
         if self._running and self._shadow_arena is not None:
             self._shadow_arena.on_bar(
                 bar=bar,
                 bars_by_tf=bars_by_tf,
                 book=stream_mgr.get_orderbook(symbol),
+                microstructure=micro_bar,
             )
 
         signal_obj = self._strategy.on_bars(

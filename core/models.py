@@ -555,6 +555,7 @@ class MicrostructureState:
     micro_price_edge_bps: float = 0.0  # Stoikov micro-price vs mid-price (bps)
     book_slope: float = 0.0  # Distance-weighted 20-level liquidity asymmetry in [-1, +1]
     liquidation_imbalance: float = 0.0  # Signed liquidation volume (buy_liq - sell_liq)
+    liquidation_usd_60s: float = 0.0  # Rolling window USD forced-liquidation notional
     is_feed_stale: bool = False
 
     def __post_init__(self) -> None:

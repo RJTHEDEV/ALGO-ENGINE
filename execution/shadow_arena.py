@@ -96,6 +96,7 @@ class ShadowArena:
         bar: Bar,
         bars_by_tf: dict[str, pd.DataFrame],
         book: OrderBookSnapshot | None = None,
+        microstructure: Any | None = None,
     ) -> None:
         """Evaluate every shadow challenger on a newly closed bar (never raises into live loop)."""
         sym = bar.instrument.symbol
@@ -104,6 +105,8 @@ class ShadowArena:
 
         for acc in self._accounts.values():
             try:
+                if microstructure is not None and hasattr(acc.strategy, "update_microstructure"):
+                    acc.strategy.update_microstructure(sym, microstructure, bar.close)
                 self._step_account(acc, bar=bar, bars_by_tf=bars_by_tf, half_spread=half_spread)
             except Exception as exc:
                 logger.debug("Shadow challenger %s error on %s: %s", acc.strategy_id, sym, exc)
