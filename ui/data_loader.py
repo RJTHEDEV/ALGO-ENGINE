@@ -1,0 +1,297 @@
+"""Read-only SQLite + live Bybit/IBKR telemetry data loader for the terminal cockpit."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+logging.getLogger("ib_async").setLevel(logging.CRITICAL)
+logging.getLogger("eventkit").setLevel(logging.CRITICAL)
+logging.getLogger("brokers.ibkr_adapter").setLevel(logging.CRITICAL)
+
+from brokers.bybit_adapter import BybitAdapter
+from brokers.ibkr_adapter import IBKRAdapter
+from config.settings import Settings
+from core.models import Position, bars_to_dataframe, utc_now
+from execution.runner import load_watchlist
+from execution.telemetry import TelemetryAnalyzer
+from strategy.crypto_algos import compute_pair_scanner_snapshot
+
+_FALLBACK_SCAN_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
+
+
+def _deduplicate_decisions(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse consecutive identical rejection reasons into one row with count & time span."""
+    out: list[dict[str, Any]] = []
+    for d in decisions:
+        approved = int(d.get("approved", 0))
+        reason = str(d.get("reason") or "")
+        ts = str(d.get("timestamp") or "")[:16].replace("T", " ")
+        sym = str(d.get("symbol") or "")
+        if (
+            out
+            and approved == 0
+            and out[-1]["approved"] == 0
+            and out[-1]["reason"] == reason
+        ):
+            out[-1]["count"] += 1
+            out[-1]["symbols"].add(sym)
+            out[-1]["oldest_ts"] = ts
+        else:
+            out.append(
+                {
+                    "newest_ts": ts,
+                    "oldest_ts": ts,
+                    "symbol": sym,
+                    "symbols": {sym},
+                    "approved": approved,
+                    "reason": reason,
+                    "count": 1,
+                }
+            )
+    return out
+
+
+
+async def _fetch_dashboard_data(
+    db_path: Path,
+    settings: Settings,
+    *,
+    hours: int = 24,
+    fetch_live: bool = True,
+) -> dict[str, Any]:
+    analyzer = TelemetryAnalyzer(db_path)
+    report = await analyzer.generate_report(window_hours=hours)
+
+    orders: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    heartbeat: dict[str, Any] | None = None
+    equity_series: list[float] = []
+    strategy_fills: list[dict[str, Any]] = []
+    db_last_write: str = "N/A"
+    bot_kv: dict[str, Any] = {}
+
+    if db_path.exists():
+        try:
+            wal_path = Path(f"{db_path}-wal")
+            latest_ts = db_path.stat().st_mtime
+            if wal_path.exists():
+                latest_ts = max(latest_ts, wal_path.stat().st_mtime)
+            mtime = datetime.fromtimestamp(latest_ts, tz=timezone.utc)
+            age_s = max(0, int((datetime.now(timezone.utc) - mtime).total_seconds()))
+            db_last_write = f"{age_s}s ago"
+        except Exception:
+            pass
+
+        async with aiosqlite.connect(db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            # Active lifecycle orders (exclude pure risk-gate rejections so Orders stays clean)
+            orders = [
+                dict(r)
+                for r in await (
+                    await conn.execute(
+                        "SELECT * FROM orders WHERE UPPER(status) != 'REJECTED' ORDER BY id DESC LIMIT 12"
+                    )
+                ).fetchall()
+            ]
+            decisions = [
+                dict(r)
+                for r in await (
+                    await conn.execute("SELECT * FROM risk_decisions ORDER BY id DESC LIMIT 30")
+                ).fetchall()
+            ]
+            hb_rows = await (
+                await conn.execute("SELECT * FROM heartbeats ORDER BY id DESC LIMIT 1")
+            ).fetchall()
+            heartbeat = dict(hb_rows[0]) if hb_rows else None
+
+            eq_rows = await (
+                await conn.execute(
+                    "SELECT equity FROM heartbeats WHERE equity > 0 ORDER BY id DESC LIMIT 48"
+                )
+            ).fetchall()
+            equity_series = [float(r["equity"]) for r in reversed(eq_rows)]
+
+            strategy_fills = [
+                dict(r)
+                for r in await (
+                    await conn.execute(
+                        "SELECT o.strategy_id, o.order_type, o.symbol, f.side, f.filled_qty, "
+                        "f.avg_fill_price, f.commission, f.timestamp "
+                        "FROM fills f LEFT JOIN orders o ON f.client_order_id = o.client_order_id "
+                        "ORDER BY f.id DESC LIMIT 200"
+                    )
+                ).fetchall()
+            ]
+
+            try:
+                cur = await conn.execute(
+                    "SELECT key, value_json FROM bot_state WHERE key IN "
+                    "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', "
+                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel')"
+                )
+                for k, raw_val in await cur.fetchall():
+                    if k and raw_val is not None:
+                        try:
+                            val = json.loads(raw_val)
+                        except Exception:
+                            val = raw_val
+                        if isinstance(val, str) and val.startswith(("{", "[")):
+                            try:
+                                val = json.loads(val)
+                            except Exception:
+                                pass
+                        bot_kv[str(k)] = val
+            except Exception:
+                pass
+
+    watchlist_entries: list[Any] = []
+    try:
+        watchlist_entries = load_watchlist(settings.watchlist_path)
+    except Exception:
+        pass
+    watchlist_symbols = [e.instrument.symbol for e in watchlist_entries]
+
+    positions: list[Position] = []
+    closed_pnl_rows: list[dict[str, Any]] = []
+    btc_macro: dict[str, float] | None = None
+    funding_by_sym: dict[str, float] = {}
+    pending_orders_count: int = 0
+    live_pos_error: str | None = None
+    ibkr_status: dict[str, Any] = {"connected": False, "equity": 0.0, "positions": 0}
+
+    if fetch_live and settings.bybit_api_key.get_secret_value():
+        bybit = BybitAdapter(settings)
+        try:
+            positions = await bybit.get_positions()
+            http = bybit._ensure_http()
+
+            # Single bulk ticker call gives BTC macro + live 8h funding for every watchlist pair
+            tick_resp = await asyncio.to_thread(http.get_tickers, category="linear")
+            for item in tick_resp.get("result", {}).get("list", []) or []:
+                sym = str(item.get("symbol", "")).upper()
+                fr = float(item.get("fundingRate") or 0.0) * 100.0
+                if sym in watchlist_symbols or sym == "BTCUSDT":
+                    funding_by_sym[sym] = fr
+                if sym == "BTCUSDT":
+                    btc_macro = {
+                        "price": float(item.get("lastPrice") or 0.0),
+                        "change_24h_pct": float(item.get("price24hPcnt") or 0.0) * 100.0,
+                        "funding_8h_pct": fr,
+                    }
+
+            if hasattr(http, "get_open_orders"):
+                oo = await asyncio.to_thread(http.get_open_orders, category="linear", settleCoin="USDT")
+                pending_orders_count = len(oo.get("result", {}).get("list", []) or [])
+
+            if hasattr(http, "get_closed_pnl"):
+                cp_resp = await asyncio.to_thread(http.get_closed_pnl, category="linear", limit=50)
+                closed_pnl_rows = cp_resp.get("result", {}).get("list", []) or []
+
+            # Zero-restart fallback: if running bot hasn't published per-symbol scan_state yet,
+            # compute 4h ADX & 1h Supertrend flip distances directly (cached for 90s)
+            global _FALLBACK_SCAN_CACHE
+            l2_raw = bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {}
+            per_sym_cur = l2_raw.get("per_sym") if isinstance(l2_raw.get("per_sym"), dict) else {}
+            has_live_scan = any("scan_state" in (v or {}) for v in per_sym_cur.values())
+            if not has_live_scan and watchlist_entries:
+                now_m = time.monotonic()
+                if (now_m - _FALLBACK_SCAN_CACHE[0]) > 90.0 or not _FALLBACK_SCAN_CACHE[1]:
+                    sem = asyncio.Semaphore(8)
+                    pos_qty_map = {p.instrument.symbol: p.quantity for p in positions if not p.is_flat}
+                    end_dt = utc_now()
+
+                    async def _scan_one(w_entry: Any) -> tuple[str, dict[str, Any] | None]:
+                        async with sem:
+                            try:
+                                b1 = await bybit.fetch_historical_bars(
+                                    w_entry.instrument, "1h", end_dt - timedelta(hours=90), end_dt
+                                )
+                                b4 = await bybit.fetch_historical_bars(
+                                    w_entry.instrument, "4h", end_dt - timedelta(hours=360), end_dt
+                                )
+                                if len(b1) < 25 or len(b4) < 25:
+                                    return w_entry.instrument.symbol, None
+                                snap = compute_pair_scanner_snapshot(
+                                    bars_to_dataframe(b1),
+                                    bars_to_dataframe(b4),
+                                    in_position_qty=pos_qty_map.get(w_entry.instrument.symbol, 0.0),
+                                )
+                                return w_entry.instrument.symbol, snap
+                            except Exception:
+                                return w_entry.instrument.symbol, None
+
+                    scanned = await asyncio.gather(*(_scan_one(we) for we in watchlist_entries[:25]))
+                    _FALLBACK_SCAN_CACHE = (now_m, {s: info for s, info in scanned if info is not None})
+
+                if _FALLBACK_SCAN_CACHE[1]:
+                    merged_ps = {k: dict(v) for k, v in per_sym_cur.items()}
+                    for s, info in _FALLBACK_SCAN_CACHE[1].items():
+                        merged_ps.setdefault(s, {}).update(info)
+                    l2_copy = dict(l2_raw)
+                    l2_copy["per_sym"] = merged_ps
+                    bot_kv["l2_telemetry"] = l2_copy
+        except Exception as exc:
+            live_pos_error = str(exc)[:60]
+        finally:
+            await bybit.disconnect()
+
+    if fetch_live:
+        ibkr_dash_settings = settings.model_copy(update={"ibkr_client_id": settings.ibkr_client_id + 99})
+        ibkr = IBKRAdapter(settings=ibkr_dash_settings, max_reconnect_attempts=1)
+        try:
+            await asyncio.wait_for(ibkr.connect(), timeout=3.0)
+            ib_bal = await asyncio.wait_for(ibkr.get_account_balance(), timeout=3.0)
+            ib_pos = await asyncio.wait_for(ibkr.get_positions(), timeout=3.0)
+            ibkr_status = {
+                "connected": True,
+                "equity": float(ib_bal.get("equity") or 0.0),
+                "positions": len([p for p in ib_pos if not p.is_flat]),
+            }
+            positions.extend(p for p in ib_pos if not p.is_flat)
+        except Exception:
+            pass
+        finally:
+            try:
+                await ibkr.disconnect()
+            except Exception:
+                pass
+
+    return {
+        "report": report,
+        "orders": orders,
+        "decisions": decisions,
+        "heartbeat": heartbeat,
+        "equity_series": equity_series,
+        "strategy_fills": strategy_fills,
+        "positions": positions,
+        "pending_orders_count": pending_orders_count,
+        "closed_pnl_rows": closed_pnl_rows,
+        "btc_macro": btc_macro,
+        "funding_by_sym": funding_by_sym,
+        "watchlist_symbols": watchlist_symbols,
+        "watchlist_count": len(watchlist_symbols),
+        "live_pos_error": live_pos_error,
+        "risk_throttle": str(bot_kv.get("risk_throttle") or "FULL|1.00|0.0000"),
+        "l2_telemetry": bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {},
+        "exec_metrics": bot_kv.get("exec_metrics") if isinstance(bot_kv.get("exec_metrics"), dict) else {},
+        "market_regime": str(bot_kv.get("market_regime") or ""),
+        "recent_events": bot_kv.get("recent_events") if isinstance(bot_kv.get("recent_events"), list) else [],
+        "meta_filter": bot_kv.get("meta_filter") if isinstance(bot_kv.get("meta_filter"), dict) else {},
+        "active_drift": bot_kv.get("active_drift") if isinstance(bot_kv.get("active_drift"), list) else [],
+        "market_intel": bot_kv.get("market_intel") if isinstance(bot_kv.get("market_intel"), dict) else {},
+        "ibkr_status": ibkr_status,
+        "db_last_write": db_last_write,
+    }
+
+
+
+deduplicate_decisions = _deduplicate_decisions
+fetch_dashboard_data = _fetch_dashboard_data

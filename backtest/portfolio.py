@@ -22,6 +22,7 @@ from core.models import (
     standardize_ohlcv_df,
 )
 from risk.manager import RiskManager
+from risk.pipeline import OrderSizingPipeline
 from strategy.base import BaseStrategy
 
 
@@ -126,6 +127,7 @@ class PortfolioBacktestEngine:
     ) -> None:
         self._strategy = strategy
         self._risk = risk_manager
+        self._sizing_pipeline = OrderSizingPipeline(risk_manager)
         self._config = config or PortfolioBacktestConfig()
         self._helper = BacktestEngine(strategy, risk_manager, self._config)
 
@@ -367,20 +369,22 @@ class PortfolioBacktestEngine:
                     continue
 
                 mark = float(closes_arr[sym][idx])
-                vol_scale = 1.0
-                if sig.action in {SignalAction.LONG, SignalAction.SHORT} and self._risk.config.vol_target_enabled:
+                cand_rets_s: pd.Series | None = None
+                if sig.action in {SignalAction.LONG, SignalAction.SHORT}:
                     lb_v = min(idx, 72)
                     if lb_v >= 20:
                         win_px = closes_arr[sym][idx - lb_v : idx + 1]
-                        rets_s = pd.Series(np.diff(win_px) / np.where(win_px[:-1] > 0, win_px[:-1], 1.0))
-                        vol_scale, _ = self._risk.compute_vol_target_scale(rets_s)
+                        cand_rets_s = pd.Series(np.diff(win_px) / np.where(win_px[:-1] > 0, win_px[:-1], 1.0))
 
-                order = self._risk.build_order_from_signal(
+                order, decision_pre, _ = self._sizing_pipeline.size_and_evaluate(
                     sig,
-                    equity=equity,
+                    broker_equity=equity,
+                    total_equity=equity,
                     mark_price=mark,
                     current_position=cur_pos,
-                    size_multiplier=vol_scale,
+                    open_positions=list(positions.values()),
+                    now=ts,
+                    candidate_returns_72h=cand_rets_s,
                 )
                 if order is None:
                     continue
@@ -393,15 +397,16 @@ class PortfolioBacktestEngine:
                         if scaled_qty <= 0:
                             continue
                         order = order.model_copy(update={"quantity": scaled_qty})
+                        decision_pre = self._risk.evaluate(
+                            order,
+                            equity=equity,
+                            open_positions=list(positions.values()),
+                            mark_price=mark,
+                            now=ts,
+                        )
 
-                decision = self._risk.evaluate(
-                    order,
-                    equity=equity,
-                    open_positions=list(positions.values()),
-                    mark_price=mark,
-                    now=ts,
-                )
-                if decision.approved and decision.order is not None:
+                decision = decision_pre
+                if decision is not None and decision.approved and decision.order is not None:
                     pending_orders[sym] = decision.order
 
             prev_ts = ts

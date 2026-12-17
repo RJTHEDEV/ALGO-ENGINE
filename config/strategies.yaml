@@ -1,0 +1,49 @@
+# =============================================================================
+# Declarative Strategy Hyperparameter Registry
+# Loaded automatically by strategy/registry.py (no main.py edits required).
+# =============================================================================
+
+default_trend_timeframe_map:
+  "1m": "15m"
+  "5m": "30m"
+  "15m": "1h"
+  "30m": "4h"
+  "1h": "4h"
+  "4h": "1d"
+
+strategies:
+  supertrend:
+    st_period: 10
+    st_multiplier: 2.5
+    adx_period: 14
+    adx_threshold: 20.0
+    atr_period: 14
+    atr_stop_multiplier: 2.0
+
+  chandelier:
+    ema_period: 20
+    atr_period: 22
+    entry_atr_mult: 1.5
+    chandelier_mult: 3.0
+
+  ensemble:
+    st_multiplier: 2.5
+    trend_adx_min: 20.0
+    range_adx_max: 18.0
+
+  scalper: {}
+
+  microflow: {}
+
+  pullback: {}
+
+  mtf:
+    trend_ema_fast: 10
+    trend_ema_slow: 30
+    breakout_lookback: 20
+    exit_lookback: 10
+    atr_period: 14
+    atr_stop_multiplier: 2.0
+    atr_tp_multiplier: 3.0
+
+  starter: {}

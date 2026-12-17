@@ -36,11 +36,13 @@ from core.models import (
     bars_to_dataframe,
     utc_now,
 )
+from core.telemetry_models import RiskThrottleState
 from data.lead_lag import CrossVenueLeadLagWatcher
 from data.market_intel import DeribitDVOLClient, MarketBreadthSnapshot, compute_market_breadth
 from data.sentiment import BybitSentimentClient, SentimentSnapshot
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
+from execution.batch_ranker import SignalBatchRanker, score_entry_signal
 from execution.shadow_arena import ShadowArena
 from execution.state_db import StateDB
 from execution.telegram_control import TelegramController
@@ -48,6 +50,7 @@ from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.alpha_decay import CUSUMAlphaDecayGuard
 from risk.manager import RiskDecision, RiskManager
+from risk.pipeline import OrderSizingPipeline
 from strategy.base import BaseStrategy
 from strategy.crypto_algos import (
     SupertrendEnsembleConfig,
@@ -218,6 +221,7 @@ class LiveRunner:
         self._settings = settings
         self._strategy = strategy
         self._risk = risk_manager
+        self._sizing_pipeline = OrderSizingPipeline(risk_manager)
         self._db: Any = state_db or trade_logger or StateDB(settings.execution_sqlite_path)
         self._alerter = alerter or WebhookAlerter(settings)
         self._maker_executor = maker_executor
@@ -267,8 +271,7 @@ class LiveRunner:
         self._tasks: list[asyncio.Task[Any]] = []
         self._stop_event = asyncio.Event()
         self._order_lock = asyncio.Lock()
-        self._signal_batch_queue: list[dict[str, Any]] = []
-        self._signal_batch_task: asyncio.Task[Any] | None = None
+        self._batch_ranker = SignalBatchRanker(window_seconds=settings.signal_batch_window_seconds)
         self._last_close_receipt_ts: dict[str, float] = {}
         self._sentiment_client: BybitSentimentClient | None = (
             BybitSentimentClient(settings) if "bybit" in self._brokers else None
@@ -739,11 +742,15 @@ class LiveRunner:
             and len(self._entries) > self._risk.config.max_open_positions
         )
         if should_batch:
-            return await self._enqueue_ranked_entry(
+            micro_now = stream_mgr.get_microstructure(symbol)
+            return await self._batch_ranker.submit(
+                symbol=symbol,
                 bar=bar,
                 entry_df=entry_df,
                 signal_obj=signal_obj,
                 t_sig_ns=t_sig_ns,
+                score=score_entry_signal(signal_obj, micro_now),
+                execute_fn=self._execute_signal,
             )
 
         return await self._execute_signal(
@@ -752,78 +759,6 @@ class LiveRunner:
             signal_obj=signal_obj,
             t_sig_ns=t_sig_ns,
         )
-
-    def _compute_signal_rank_score(self, symbol: str, entry: WatchlistEntry, signal_obj: Signal) -> tuple[float, float, float, float]:
-        """Score concurrent entry signals descending by MetaLabeler P(win), low toxicity, tight spread, and 4h ADX."""
-        meta_prob = float(signal_obj.metadata.get("meta_prob", 0.5))
-        htf_adx = float(signal_obj.metadata.get("htf_adx", 0.0))
-        micro = self._streams[entry.broker].get_microstructure(symbol)
-        tox = micro.toxicity_score if micro is not None else 0.0
-        sprd = micro.spread_bps if micro is not None else 0.0
-        return (round(meta_prob, 4), round(-tox, 3), round(-sprd, 2), round(htf_adx, 2))
-
-    async def _enqueue_ranked_entry(
-        self,
-        *,
-        bar: Bar,
-        entry_df: pd.DataFrame,
-        signal_obj: Signal,
-        t_sig_ns: int,
-    ) -> OrderResult | None:
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[OrderResult | None] = loop.create_future()
-        symbol = bar.instrument.symbol
-        entry = self._symbol_to_entry[symbol]
-        item = {
-            "symbol": symbol,
-            "bar": bar,
-            "entry_df": entry_df,
-            "signal_obj": signal_obj,
-            "t_sig_ns": t_sig_ns,
-            "score": self._compute_signal_rank_score(symbol, entry, signal_obj),
-            "future": fut,
-        }
-        self._signal_batch_queue.append(item)
-        if self._signal_batch_task is None or self._signal_batch_task.done():
-            self._signal_batch_task = asyncio.create_task(
-                self._flush_signal_batch(),
-                name="flush_signal_batch",
-            )
-        return await fut
-
-    async def _flush_signal_batch(self) -> None:
-        """Collect simultaneous top-of-hour signals, rank highest-conviction first, and dispatch concurrently."""
-        await asyncio.sleep(self._settings.signal_batch_window_seconds)
-        batch = list(self._signal_batch_queue)
-        self._signal_batch_queue.clear()
-        if not batch:
-            return
-        batch.sort(key=lambda x: x["score"], reverse=True)
-        if len(batch) > 1:
-            ranked_str = ", ".join(f"{b['symbol']}(p={b['score'][0]:.2f})" for b in batch)
-            logger.info("Ranked %d concurrent signals: %s", len(batch), ranked_str)
-
-        ready_events = [asyncio.Event() for _ in batch]
-
-        async def _run_ranked(idx: int, item: dict[str, Any]) -> None:
-            if idx > 0:
-                await ready_events[idx - 1].wait()
-            try:
-                res = await self._execute_signal(
-                    bar=item["bar"],
-                    entry_df=item["entry_df"],
-                    signal_obj=item["signal_obj"],
-                    t_sig_ns=item["t_sig_ns"],
-                    slot_reserved_event=ready_events[idx],
-                )
-                if not item["future"].done():
-                    item["future"].set_result(res)
-            except Exception as exc:
-                ready_events[idx].set()
-                if not item["future"].done():
-                    item["future"].set_exception(exc)
-
-        await asyncio.gather(*(_run_ranked(i, it) for i, it in enumerate(batch)), return_exceptions=True)
 
     async def _execute_signal(
         self,
@@ -893,21 +828,12 @@ class LiveRunner:
             # top-of-the-hour bar closes so max_open_positions and leverage caps are never exceeded.
             async with self._order_lock:
                 current_pos = self._positions.get(symbol)
-                corr_scale = 1.0
-                vol_scale = 1.0
+                cand_rets: pd.Series | None = None
+                open_rets: dict[str, pd.Series] = {}
                 sentiment_scale = 1.0
                 if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
                     cand_side = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
                     cand_rets = entry_df["close"].astype(float).pct_change().dropna().tail(72)
-                    vol_scale, ann_vol = self._risk.compute_vol_target_scale(cand_rets)
-                    if vol_scale != 1.0:
-                        logger.info(
-                            "Vol-target risk parity scaled %s to %.0f%% (ann_vol=%.0f%% vs target=%.0f%%)",
-                            symbol,
-                            vol_scale * 100.0,
-                            ann_vol * 100.0,
-                            self._risk.config.target_annual_vol * 100.0,
-                        )
 
                     if (
                         self._sentiment_client is not None
@@ -924,85 +850,49 @@ class LiveRunner:
                                 snap_sent = await self._sentiment_client.fetch_sentiment(entry.instrument)
                                 self._sentiment_cache[symbol] = (now_m, snap_sent)
                             sentiment_scale = snap_sent.size_multiplier(cand_side)
-                            if sentiment_scale != 1.0:
-                                logger.info(
-                                    "Derivatives positioning scaled %s to %.0f%% (funding=%s, oi_price=%s)",
-                                    symbol,
-                                    sentiment_scale * 100.0,
-                                    snap_sent.regime,
-                                    snap_sent.oi_price_regime,
-                                )
                         except Exception as exc:
                             logger.debug("Sentiment scaling skipped for %s: %s", symbol, exc)
 
-                    if self._positions:
-                        open_rets: dict[str, pd.Series] = {}
-                        for open_sym, open_pos in self._positions.items():
-                            if open_pos.is_flat or open_sym == symbol:
-                                continue
-                            open_entry = self._symbol_to_entry.get(open_sym)
-                            if open_entry is not None:
-                                odf = self._streams[open_entry.broker].get_dataframe(
-                                    open_entry.instrument, open_entry.timeframe
-                                )
-                                if not odf.empty:
-                                    open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
-                        corr_scale, max_corr = self._risk.compute_correlation_scale(
-                            candidate_returns=cand_rets.tail(48),
-                            open_returns=open_rets,
-                            candidate_side=cand_side,
-                            open_positions=list(self._positions.values()),
-                        )
-                        if corr_scale < 1.0:
-                            logger.info(
-                                "Correlation guard scaled %s to %.0f%% (max same-dir corr=%.2f)",
-                                symbol,
-                                corr_scale * 100.0,
-                                max_corr,
+                    for open_sym, open_pos in self._positions.items():
+                        if open_pos.is_flat or open_sym == symbol:
+                            continue
+                        open_entry = self._symbol_to_entry.get(open_sym)
+                        if open_entry is not None:
+                            odf = self._streams[open_entry.broker].get_dataframe(
+                                open_entry.instrument, open_entry.timeframe
                             )
+                            if not odf.empty:
+                                open_rets[open_sym] = odf["close"].astype(float).pct_change().dropna().tail(48)
 
-                decay_scale = self._alpha_decay.size_multiplier(symbol) if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} else 1.0
+                is_entry = signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}
+                cand_side_e = Side.BUY if signal_obj.action == SignalAction.LONG else Side.SELL
+                decay_scale = self._alpha_decay.size_multiplier(symbol) if is_entry else 1.0
                 breadth_scale = (
-                    self._market_breadth.size_multiplier(cand_side)
-                    if (
-                        signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}
-                        and self._market_breadth is not None
-                        and self._market_breadth.total_pairs >= 5
-                    )
+                    self._market_breadth.size_multiplier(cand_side_e)
+                    if (is_entry and self._market_breadth is not None and self._market_breadth.total_pairs >= 5)
                     else 1.0
                 )
                 dvol_snap = self._dvol_client.latest
-                dvol_scale = (
-                    dvol_snap.size_multiplier
-                    if (signal_obj.action in {SignalAction.LONG, SignalAction.SHORT} and dvol_snap is not None)
-                    else 1.0
-                )
-                combined_scale = round(
-                    max(0.25, min(1.35, corr_scale * vol_scale * sentiment_scale * decay_scale * breadth_scale * dvol_scale)),
-                    4,
-                )
-                # Small-account exchange-minimum floor: prevent soft multipliers from shrinking notional below Bybit's ~$5-$6.50 min order floor
-                slot_cap_usd = self._risk.effective_max_position_notional(broker_equity)
-                if 6.50 < slot_cap_usd < 60.0 and not self._alpha_decay.is_decaying(symbol):
-                    min_exchange_scale = min(1.0, 6.75 / slot_cap_usd)
-                    combined_scale = max(combined_scale, round(min_exchange_scale, 4))
-                order = self._risk.build_order_from_signal(
+                dvol_scale = dvol_snap.size_multiplier if (is_entry and dvol_snap is not None) else 1.0
+
+                order, decision, _sizing = self._sizing_pipeline.size_and_evaluate(
                     signal_obj,
-                    equity=broker_equity,
+                    broker_equity=broker_equity,
+                    total_equity=total_equity,
                     mark_price=bar.close,
                     current_position=current_pos,
-                    size_multiplier=combined_scale,
-                )
-                if order is None:
-                    return None
-
-                decision = self._risk.evaluate(
-                    order,
-                    equity=total_equity,
                     open_positions=list(self._positions.values()),
-                    mark_price=bar.close,
                     now=bar.timestamp,
+                    candidate_returns_72h=cand_rets,
+                    open_returns_48h=open_rets,
+                    sentiment_scale=sentiment_scale,
+                    decay_scale=decay_scale,
+                    is_symbol_decaying=self._alpha_decay.is_decaying(symbol),
+                    breadth_scale=breadth_scale,
+                    dvol_scale=dvol_scale,
                 )
+                if order is None or decision is None:
+                    return None
                 if hasattr(self._db, "log_risk_decision"):
                     await self._db.log_risk_decision(
                         order=order,
@@ -1401,12 +1291,13 @@ class LiveRunner:
         save_fn = getattr(self._db, "save_state", None) or getattr(self._db, "set_state", None)
         if batch_fn is not None or save_fn is not None:
             try:
+                throttle_model = RiskThrottleState(
+                    mode="PAUSED" if self._entries_paused else ("THROTTLED" if self._risk.throttle_active else "FULL"),
+                    scale=self._risk.current_risk_scale,
+                    peak_drawdown=self._risk.current_peak_drawdown,
+                )
                 state_batch: dict[str, Any] = {
-                    "risk_throttle": (
-                        f"{'PAUSED' if self._entries_paused else ('THROTTLED' if self._risk.throttle_active else 'FULL')}|"
-                        f"{self._risk.current_risk_scale:.2f}|"
-                        f"{self._risk.current_peak_drawdown:.4f}"
-                    ),
+                    "risk_throttle": throttle_model.to_wire_string(),
                     "risk_runtime_state": self._risk.export_runtime_state(),
                     "trailing_stop_state": self._trailing_stop.export_state(),
                 }

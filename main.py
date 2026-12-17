@@ -28,106 +28,17 @@ from execution.state_db import StateDB
 from risk.manager import RiskConfig, RiskManager
 from strategy.base import BaseStrategy
 from strategy.beta_neutral_stat_arb import BetaNeutralStatArbConfig, BetaNeutralStatArbStrategy
-from strategy.crypto_algos import (
-    SupertrendADXConfig,
-    SupertrendADXStrategy,
-    SupertrendEnsembleConfig,
-    SupertrendEnsembleStrategy,
-    TrendPullbackConfig,
-    TrendPullbackStrategy,
-)
-from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
-from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
 from strategy.meta_labeler import MetaLabeledStrategy, MetaLabelerModel, MetaLabelFilterConfig
-from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
-from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
-from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
+from strategy.registry import build_strategy, list_strategies
 
 logger = logging.getLogger("algo_engine")
 
-_DEFAULT_TREND_TF: dict[str, str] = {
-    "1m": "15m",
-    "5m": "30m",
-    "15m": "1h",
-    "30m": "4h",
-    "1h": "4h",
-    "4h": "1d",
-}
-
 
 def _build_strategy(name: str, timeframe: str, settings: Settings) -> BaseStrategy:
-    trend_tf = _DEFAULT_TREND_TF.get(timeframe, "4h")
-    if name == "starter":
-        return StarterDonchianATRStrategy(
-            StarterDonchianATRConfig(
-                timeframe=timeframe,
-                target_risk_pct=settings.risk_max_risk_per_trade_pct,
-            )
-        )
-    if name == "chandelier":
-        return ChandelierTrendStrategy(
-            ChandelierTrendConfig(
-                entry_timeframe=timeframe,
-                trend_timeframe=trend_tf,
-                ema_period=20,
-                atr_period=22,
-                entry_atr_mult=1.5,
-                chandelier_mult=3.0,
-            )
-        )
-    if name == "supertrend":
-        return SupertrendADXStrategy(
-            SupertrendADXConfig(
-                entry_timeframe=timeframe,
-                trend_timeframe=trend_tf,
-                st_multiplier=2.5,
-                adx_threshold=20.0,
-            )
-        )
-    if name == "ensemble":
-        return SupertrendEnsembleStrategy(
-            SupertrendEnsembleConfig(
-                entry_timeframe=timeframe,
-                trend_timeframe=trend_tf,
-                st_multiplier=2.5,
-                trend_adx_min=20.0,
-                range_adx_max=18.0,
-            )
-        )
-    if name == "scalper":
-        return L2MakerScalperStrategy(
-            L2MakerScalperConfig(
-                entry_timeframe=timeframe,
-                trend_timeframe=trend_tf,
-                target_risk_pct=settings.risk_max_risk_per_trade_pct,
-            )
-        )
-    if name == "microflow":
-        return MicrostructureFlowStrategy(
-            MicrostructureFlowConfig(
-                timeframe=timeframe,
-                target_risk_pct=settings.risk_max_risk_per_trade_pct,
-            )
-        )
-    if name == "pullback":
-        return TrendPullbackStrategy(
-            TrendPullbackConfig(
-                entry_timeframe=timeframe,
-                trend_timeframe=trend_tf,
-            )
-        )
-    return MTFTrendBreakoutStrategy(
-        MTFTrendBreakoutConfig(
-            entry_timeframe=timeframe,
-            trend_timeframe=trend_tf,
-            trend_ema_fast=10,
-            trend_ema_slow=30,
-            breakout_lookback=20,
-            exit_lookback=10,
-            atr_period=14,
-            atr_stop_multiplier=2.0,
-            atr_tp_multiplier=3.0,
-        )
+    return build_strategy(
+        name,
+        timeframe,
+        target_risk_pct=settings.risk_max_risk_per_trade_pct,
     )
 
 
@@ -144,9 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy",
-        choices=["chandelier", "supertrend", "ensemble", "scalper", "microflow", "mtf", "pullback", "starter"],
+        choices=list(list_strategies()),
         default="supertrend",
-        help="Strategy: 'supertrend' (default), 'chandelier', 'ensemble', 'scalper', 'microflow', 'mtf', 'pullback', or 'starter'.",
+        help=f"Registered strategy ({', '.join(list_strategies())}).",
     )
     parser.add_argument(
         "--maker",
