@@ -37,6 +37,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from brokers.bybit_adapter import BybitAdapter
+from brokers.ibkr_adapter import IBKRAdapter
 from config.settings import Settings
 from core.models import Position
 from execution.runner import load_watchlist
@@ -129,6 +130,7 @@ async def _fetch_dashboard_data(
     closed_pnl_rows: list[dict[str, Any]] = []
     btc_macro: dict[str, float] | None = None
     live_pos_error: str | None = None
+    ibkr_status: dict[str, Any] = {"connected": False, "equity": 0.0, "positions": 0}
 
     if fetch_live and settings.bybit_api_key.get_secret_value():
         bybit = BybitAdapter(settings)
@@ -155,6 +157,28 @@ async def _fetch_dashboard_data(
             live_pos_error = str(exc)[:60]
         finally:
             await bybit.disconnect()
+
+    if fetch_live:
+        # Lightweight read-only IBKR probe using dedicated client_id (+99) so it never collides with LiveRunner
+        ibkr_dash_settings = settings.model_copy(update={"ibkr_client_id": settings.ibkr_client_id + 99})
+        ibkr = IBKRAdapter(settings=ibkr_dash_settings, max_reconnect_attempts=1)
+        try:
+            await asyncio.wait_for(ibkr.connect(), timeout=3.0)
+            ib_bal = await asyncio.wait_for(ibkr.get_account_balance(), timeout=3.0)
+            ib_pos = await asyncio.wait_for(ibkr.get_positions(), timeout=3.0)
+            ibkr_status = {
+                "connected": True,
+                "equity": float(ib_bal.get("equity") or 0.0),
+                "positions": len([p for p in ib_pos if not p.is_flat]),
+            }
+            positions.extend(p for p in ib_pos if not p.is_flat)
+        except Exception:
+            pass
+        finally:
+            try:
+                await ibkr.disconnect()
+            except Exception:
+                pass
 
     # Read live institutional telemetry persisted by LiveRunner in bot_state
     bot_kv: dict[str, Any] = {}
@@ -198,6 +222,7 @@ async def _fetch_dashboard_data(
         "market_regime": str(bot_kv.get("market_regime") or ""),
         "recent_events": bot_kv.get("recent_events") if isinstance(bot_kv.get("recent_events"), list) else [],
         "meta_filter": bot_kv.get("meta_filter") if isinstance(bot_kv.get("meta_filter"), dict) else {},
+        "ibkr_status": ibkr_status,
     }
 
 
@@ -250,6 +275,12 @@ def _render_dashboard(data: dict[str, Any], settings: Settings, *, console_width
     )
     header.append("| TG: ", style="dim")
     header.append("ON " if tg_on else "OFF ", style="bold green" if tg_on else "dim")
+    ib = data.get("ibkr_status") or {}
+    header.append("| IBKR: ", style="dim")
+    if ib.get("connected"):
+        header.append(f"ON(${float(ib.get('equity', 0.0)):,.2f}) ", style="bold green")
+    else:
+        header.append("OFF ", style="dim")
     if mf.get("enabled"):
         ev_cnt = int(mf.get("evaluated", 0))
         flt_cnt = int(mf.get("filtered", 0))
