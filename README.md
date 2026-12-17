@@ -63,6 +63,7 @@ Algo-engine/
 │   ├── maker_executor.py      # Dynamic BBO-pegged PostOnly maker engine (amend_order chase, queue-evap, toxicity & lead-lag pull)
 │   ├── trailing_stop.py       # Strictly monotonic server-side trailing SL & +1.5R breakeven ratchet manager
 │   ├── runner.py              # Multi-broker LiveRunner: private WS execs, 5s reconciliation, feed-stale pause, watchdog, external heartbeat & digest
+│   ├── telegram_control.py    # Interactive Telegram remote control (/status, /positions, /pause, /resume, /flatten CONFIRM)
 │   └── telemetry.py           # Implementation shortfall, latency percentiles (p50/p95/p99), maker-fill ratio & 1s/5s/30s markouts
 ├── scripts/
 │   ├── run_overnight.ps1      # Windows overnight launcher with sleep prevention (defaults to live + supertrend + maker)
@@ -131,7 +132,7 @@ Dynamic BBO-pegged `PostOnly` maker execution (`2.0 bps` maker vs `5.5 bps` take
 - **L2 Sequence-Gap Protection:** Strict `update_id` / CRC32 validation pauses new entries on feed gaps and auto-resyncs via REST snapshot.
 - **Server-Side Trailing SL Ratchet:** Automatically moves Bybit server-side stop-losses to breakeven (+0.10% fee buffer) at `+1.5R` and trails at `2.0x ATR` thereafter — strictly monotonic (never widens), and preserved across restarts (`orderFilter="Order"`).
 - **Equity-Curve Drawdown Throttle & Directional Cap:** Halves sizing (`50%`) at `8%` peak-to-trough drawdown (before the `-10%` hard daily kill switch), caps same-direction positions at `2` of `3` slots, scales correlated entries (`corr >= 0.75`) by `50%`, and blocks entries when spread > `25 bps` or adverse 8h funding > `0.05%`.
-- **Real-Time Private WS + 5s Reconciliation & External Dead-Man's Switch:** Sub-second fill/position updates via authenticated private WebSocket, 5s REST drift checks, and optional `HEARTBEAT_PING_URL` (Healthchecks.io) uptime monitoring.
+- **Real-Time Private WS + 5s Reconciliation & Remote Mobile Control:** Sub-second fill/position updates via authenticated private WebSocket, 5s REST drift checks, optional `HEARTBEAT_PING_URL` (Healthchecks.io), and interactive Telegram commands (`/status`, `/positions`, `/pause`, `/resume`, `/flatten CONFIRM`) locked to your `TELEGRAM_CHAT_ID`.
 
 ### Monitoring, Data & Emergency Controls
 ```powershell

@@ -38,6 +38,7 @@ from data.lead_lag import CrossVenueLeadLagWatcher
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
 from execution.state_db import StateDB
+from execution.telegram_control import TelegramController
 from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.manager import RiskDecision, RiskManager
@@ -180,6 +181,8 @@ class LiveRunner:
         self._regime_allocator = RegimeAllocator()
         self._recent_events: deque[dict[str, str]] = deque(maxlen=8)
         self._lead_lag_watcher: CrossVenueLeadLagWatcher | None = None
+        self._entries_paused: bool = False
+        self._telegram_controller: TelegramController = TelegramController(settings, self)
 
         self._entries: list[WatchlistEntry] = []
         if watchlist is not None:
@@ -213,6 +216,20 @@ class LiveRunner:
     @property
     def metrics(self) -> ExecutionMetricsTracker:
         return self._metrics
+
+    @property
+    def entries_paused(self) -> bool:
+        return self._entries_paused
+
+    def pause_entries(self) -> None:
+        """Pause new entries while keeping exits, trailing SLs, and kill switch active."""
+        self._entries_paused = True
+        logger.warning("LiveRunner new entries PAUSED via remote/operator control.")
+
+    def resume_entries(self) -> None:
+        """Resume normal new entry evaluation."""
+        self._entries_paused = False
+        logger.info("LiveRunner new entries RESUMED.")
 
     def _broker_for_symbol(self, symbol: str) -> BaseBroker:
         entry = self._symbol_to_entry[symbol]
@@ -300,6 +317,9 @@ class LiveRunner:
                 )
                 await self._lead_lag_watcher.start()
 
+        if self._telegram_controller.enabled:
+            await self._telegram_controller.start()
+
         self._running = True
         self._stop_event.clear()
         self._tasks = [
@@ -316,6 +336,8 @@ class LiveRunner:
             pass
         self._running = False
         self._stop_event.set()
+
+        await self._telegram_controller.stop()
 
         if self._lead_lag_watcher is not None:
             await self._lead_lag_watcher.stop()
@@ -489,6 +511,9 @@ class LiveRunner:
             current_position=current_pos,
         )
         if signal_obj is None:
+            return None
+        if self._entries_paused and signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
+            logger.info("Entries PAUSED: skipping %s %s signal.", signal_obj.action.value, symbol)
             return None
         t_sig_ns = time.perf_counter_ns()
         self._metrics.record_tick_to_signal((t_sig_ns - t0_ns) / 1_000_000.0)
@@ -765,7 +790,7 @@ class LiveRunner:
             try:
                 await save_fn(
                     "risk_throttle",
-                    f"{'THROTTLED' if self._risk.throttle_active else 'FULL'}|"
+                    f"{'PAUSED' if self._entries_paused else ('THROTTLED' if self._risk.throttle_active else 'FULL')}|"
                     f"{self._risk.current_risk_scale:.2f}|"
                     f"{self._risk.current_peak_drawdown:.4f}",
                 )

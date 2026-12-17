@@ -265,7 +265,7 @@ def _render_dashboard(data: dict[str, Any], settings: Settings) -> Group:
     header.append(" | Risk: ", style="dim")
     header.append(
         f"{rt_state}({rt_scale * 100:.0f}%)",
-        style="bold yellow" if rt_state == "THROTTLED" else "green",
+        style="bold red" if rt_state == "PAUSED" else ("bold yellow" if rt_state == "THROTTLED" else "green"),
     )
     regime_raw = str(data.get("market_regime") or "")
     if regime_raw:
