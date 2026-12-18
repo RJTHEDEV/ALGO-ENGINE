@@ -277,13 +277,13 @@ class MetaLabelFilterConfig(BaseModel):
     """Threshold and conviction-sizing parameters for ``MetaLabeledStrategy``."""
 
     min_probability: float = Field(
-        default=0.34,
+        default=0.38,
         ge=0.0,
         le=1.0,
-        description="Minimum predicted P(win) required to allow a new entry (MultiPod Preset 2 default=0.34).",
+        description="Minimum predicted P(win) required to allow a new entry (cuts borderline chop; lifts win% & PF).",
     )
     high_conviction_probability: float = Field(
-        default=0.48,
+        default=0.52,
         ge=0.0,
         le=1.0,
         description="Predicted P(win) at which full 1.0x base risk is allocated.",

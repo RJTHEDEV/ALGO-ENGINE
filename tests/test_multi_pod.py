@@ -87,3 +87,31 @@ def test_multipod_registered_in_strategy_registry() -> None:
     strat = build_strategy("multipod", "1h")
     assert isinstance(strat, MultiPodStrategy)
     assert strat.timeframes == ("1h", "4h")
+
+
+def test_chandelier_never_emits_inverted_stop_loss_after_wick() -> None:
+    """Regression: a spike wick inside the 22-bar window must never place a LONG SL above entry."""
+    import numpy as np
+    from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
+
+    t0 = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    n = 140
+    closes = np.linspace(100.0, 112.0, n)
+    highs = closes + 0.3
+    lows = closes - 0.3
+    # Inject an older high spike wick so max(high[-22:]) - 3*ATR would exceed current close
+    highs[-10] = 120.0
+    df_1h = pd.DataFrame(
+        {
+            "timestamp": [t0 + timedelta(hours=i) for i in range(n)],
+            "open": closes - 0.1,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    strat = ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe="1h", trend_timeframe="4h"))
+    sig = strat.on_bars(_inst(), {"1h": df_1h})
+    if sig is not None and sig.action == SignalAction.LONG:
+        assert sig.stop_loss_price is not None and sig.stop_loss_price < sig.entry_price

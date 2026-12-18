@@ -605,23 +605,25 @@ class ChandelierTrendStrategy(BaseStrategy):
         if pos_qty != 0.0:
             return None
 
-        if bias > 0 and c_now > ema_val + cfg.entry_atr_mult * atr_now:
+        if bias > 0 and c_now > ema_val + cfg.entry_atr_mult * atr_now and c_now > chand_long_stop:
+            safe_sl = min(chand_long_stop, c_now - 1.5 * atr_now)
             return Signal(
                 strategy_id=self.strategy_id,
                 instrument=instrument,
                 action=SignalAction.LONG,
                 timestamp=ts,
                 entry_price=c_now,
-                stop_loss_price=max(1e-8, chand_long_stop),
+                stop_loss_price=max(1e-8, safe_sl),
             )
-        if bias < 0 and c_now < ema_val - cfg.entry_atr_mult * atr_now:
+        if bias < 0 and c_now < ema_val - cfg.entry_atr_mult * atr_now and c_now < chand_short_stop:
+            safe_sl = max(chand_short_stop, c_now + 1.5 * atr_now)
             return Signal(
                 strategy_id=self.strategy_id,
                 instrument=instrument,
                 action=SignalAction.SHORT,
                 timestamp=ts,
                 entry_price=c_now,
-                stop_loss_price=chand_short_stop,
+                stop_loss_price=safe_sl,
             )
         return None
 
