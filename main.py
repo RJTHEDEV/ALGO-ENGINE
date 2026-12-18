@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strategy",
         choices=list(list_strategies()),
-        default="supertrend",
+        default="multipod",
         help=f"Registered strategy ({', '.join(list_strategies())}).",
     )
     parser.add_argument(

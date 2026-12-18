@@ -277,13 +277,13 @@ class MetaLabelFilterConfig(BaseModel):
     """Threshold and conviction-sizing parameters for ``MetaLabeledStrategy``."""
 
     min_probability: float = Field(
-        default=0.34,
+        default=0.38,
         ge=0.0,
         le=1.0,
-        description="Minimum predicted P(win) required to allow a new entry (OOS-validated default=0.34).",
+        description="Minimum predicted P(win) required to allow a new entry (MultiPod Strict Meta default=0.38).",
     )
     high_conviction_probability: float = Field(
-        default=0.48,
+        default=0.52,
         ge=0.0,
         le=1.0,
         description="Predicted P(win) at which full 1.0x base risk is allocated.",
@@ -296,7 +296,7 @@ class MetaLabelFilterConfig(BaseModel):
     )
     kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
     kelly_payoff_ratio: float = Field(default=1.65, gt=0.1, le=10.0)
-    base_risk_pct: float = Field(default=0.045, gt=0.0, le=0.25)
+    base_risk_pct: float = Field(default=0.03, gt=0.0, le=0.25)
     entry_timeframe: str = "1h"
     trend_timeframe: str = "4h"
 

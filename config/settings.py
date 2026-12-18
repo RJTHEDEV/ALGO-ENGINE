@@ -46,11 +46,11 @@ class Settings(BaseSettings):
     bybit_api_key: SecretStr = Field(default=SecretStr(""))
     bybit_api_secret: SecretStr = Field(default=SecretStr(""))
 
-    # --- Risk management (quantitatively tuned optimal defaults) ---
-    risk_max_risk_per_trade_pct: float = Field(default=0.045, gt=0.0, le=0.25)
+    # --- Risk management (quantitatively tuned MultiPod Strict Meta defaults) ---
+    risk_max_risk_per_trade_pct: float = Field(default=0.03, gt=0.0, le=0.25)
     risk_max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
     risk_max_position_equity_pct: float | None = Field(
-        default=0.90,
+        default=0.60,
         gt=0.0,
         le=5.0,
         description="Percentage of live equity per position slot for auto-compounding.",
@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     risk_max_open_positions: int = Field(default=3, ge=1)
     risk_duplicate_order_window_seconds: int = Field(default=30, ge=0)
     risk_soft_drawdown_throttle_pct: float = Field(
-        default=0.08,
+        default=0.05,
         gt=0.0,
         le=0.50,
         description="Peak-to-trough drawdown threshold that halves position sizing until recovery.",
@@ -97,10 +97,10 @@ class Settings(BaseSettings):
         description="Scale position sizes inversely to realized asset volatility (Volatility-Targeted Risk Parity).",
     )
     risk_target_annual_vol: float = Field(
-        default=0.80,
+        default=0.60,
         gt=0.05,
         le=3.0,
-        description="Target annualized volatility per slot for inverse-volatility risk parity sizing (1-year backtest optimal=0.80).",
+        description="Target annualized volatility per slot for inverse-volatility risk parity sizing (Strict Meta MultiPod optimal=0.60).",
     )
     risk_kelly_fraction: float = Field(
         default=0.25,

@@ -8,8 +8,8 @@
 param(
     [ValidateSet("live", "paper")]
     [string]$Mode = "live",
-    [ValidateSet("chandelier", "supertrend", "ensemble", "microflow", "mtf", "pullback", "starter")]
-    [string]$Strategy = "supertrend",
+    [ValidateSet("multipod", "supertrend", "chandelier", "ensemble", "liq_sniper", "microflow", "mtf", "pullback", "starter")]
+    [string]$Strategy = "multipod",
     [switch]$NoMaker,
     [switch]$NoAutoRestart,
     [int]$RestartDelaySeconds = 15

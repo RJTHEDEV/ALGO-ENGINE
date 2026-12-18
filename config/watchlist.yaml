@@ -1,5 +1,5 @@
 # Watchlist orchestrated by execution/runner.py
-# Active: 23 full-year (365-day) profitable, liquid, low-minimum Bybit linear perpetuals on 1h bars
+# Active: 33 full-year (365-day) profitable, liquid, low-minimum Bybit linear perpetuals on 1h bars
 # Screened across 92 liquid Bybit perps on 365-day 1h/4h data with SupertrendADX (2bps Maker, 8% Soft Throttle):
 # 23/23 profitable (+0.66% to +84.73%, avg +21.28%, avg PF 1.35, all min_notional <= $6.57).
 
@@ -254,6 +254,118 @@ instruments:
     tick_size: 0.001
     qty_step: 0.1
     min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+
+  # --- Added for $63+ Balance (365d MultiPod Strict Meta Winners, MinNotional <= $4.10) ---
+  - broker: bybit
+    symbol: 1000PEPEUSDT        # 365d MultiPod: +55.51% (DD 17.32%, PF 1.56, Min $0.38)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-06
+    qty_step: 100.0
+    min_qty: 100.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: RIVERUSDT        # 365d MultiPod: +49.06% (DD 16.88%, PF 1.51, Min $0.10)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: LTCUSDT        # 365d MultiPod: +20.32% (DD 14.24%, PF 1.43, Min $4.07)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.01
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: ADAUSDT        # 365d MultiPod: +23.17% (DD 12.31%, PF 1.42, Min $0.13)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: DOGEUSDT        # 365d MultiPod: +22.16% (DD 15.51%, PF 1.42, Min $0.05)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: NEARUSDT        # 365d MultiPod: +31.33% (DD 12.06%, PF 1.40, Min $0.22)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: WLDUSDT        # 365d MultiPod: +21.25% (DD 11.28%, PF 1.30, Min $0.02)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: BLESSUSDT        # 365d MultiPod: +34.46% (DD 18.52%, PF 1.29, Min $0.10)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-06
+    qty_step: 10.0
+    min_qty: 10.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: NOTUSDT        # 365d MultiPod: +16.82% (DD 10.57%, PF 1.27, Min $0.00)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-07
+    qty_step: 10.0
+    min_qty: 10.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: EGLDUSDT        # 365d MultiPod: +12.55% (DD 16.50%, PF 1.22, Min $0.02)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.001
+    qty_step: 0.01
+    min_qty: 0.01
     contract_multiplier: 1.0
     timeframe: 1h
 
