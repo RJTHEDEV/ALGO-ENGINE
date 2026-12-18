@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from collections import deque
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from core.models import (
+    OHLCV_COLUMNS,
     AssetClass,
     Bar,
     Instrument,
@@ -516,6 +518,7 @@ class BacktestEngine:
         ticks: Sequence[TradeTick] | None = None,
         maker_queue_fill_alpha: float = 0.85,
         seed: int = 42,
+        eval_interval_seconds: float = 0.0,
     ) -> BacktestResult:
         """Replay chronological L2 ``OrderBookSnapshot`` frames with maker queue-fill probability & funding accruals.
 
@@ -559,7 +562,8 @@ class BacktestEngine:
         equity_curve: list[dict[str, Any]] = []
         pending_maker: OrderRequest | None = None
         last_funding_bucket: int | None = None
-        synth_rows: list[dict[str, Any]] = []
+        last_eval_ts: datetime | None = None
+        synth_rows: deque[dict[str, Any]] = deque(maxlen=60)
 
         for snap in sorted_snaps:
             ts = snap.timestamp_utc
@@ -659,6 +663,10 @@ class BacktestEngine:
 
             if len(synth_rows) < 20 or pending_maker is not None:
                 continue
+            if eval_interval_seconds > 0.0 and last_eval_ts is not None:
+                if (ts - last_eval_ts).total_seconds() < eval_interval_seconds:
+                    continue
+            last_eval_ts = ts
 
             cur_pos = (
                 Position(
@@ -673,7 +681,8 @@ class BacktestEngine:
                 else None
             )
             tf = self._strategy.timeframes[0]
-            window_df = standardize_ohlcv_df(pd.DataFrame(synth_rows[-60:]))
+            window_df = pd.DataFrame(list(synth_rows), columns=list(OHLCV_COLUMNS))
+            window_df["timestamp"] = pd.to_datetime(window_df["timestamp"], utc=True)
             if hasattr(self._strategy, "on_microstructure"):
                 sig = self._strategy.on_microstructure(instrument, micro, {tf: window_df}, cur_pos)
             else:
