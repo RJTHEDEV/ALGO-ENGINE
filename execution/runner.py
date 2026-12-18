@@ -1528,6 +1528,7 @@ class LiveRunner:
                     "tg_enabled": bool(self._telegram_controller.enabled),
                 }
                 state_batch["macro_shield"] = self._macro_shield.status()
+                state_batch["active_strategy"] = self._strategy.strategy_id
                 state_batch["beta_hedge"] = {
                     "enabled": self._beta_hedger.config.enabled,
                     **self._beta_hedger.latest_snapshot.to_dict(),

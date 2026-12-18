@@ -107,7 +107,14 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     total_notional = sum(p.notional_value for p in positions)
     eq = report.latest_equity
     used_lev = (total_notional / eq) if eq > 0 else 0.0
-    drawdown_pct = max(0.0, -report.equity_change_pct / 100.0)
+    # Prefer RiskManager's authoritative UTC-day baseline from risk_runtime_state so KS matches real enforcement
+    rrs = data.get("risk_runtime_state") or {}
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+    d_start = float(rrs.get("daily_start_equity") or 0.0) if rrs.get("utc_day") == today_utc else 0.0
+    if d_start > 0 and eq > 0:
+        drawdown_pct = max(0.0, (d_start - eq) / d_start)
+    else:
+        drawdown_pct = max(0.0, -report.equity_change_pct / 100.0)
     open_count = len(positions) if positions else (hb["open_positions"] if hb else 0)
     pending_cnt = int(data.get("pending_orders_count", 0))
     long_cnt = sum(1 for p in positions if p.quantity > 0)
@@ -130,7 +137,15 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     ib_txt = f"ON(${float(ib.get('equity', 0.0)):,.2f})" if ib.get("connected") else "OFF"
     h.append(f"| IBKR:{ib_txt} ", style="cyan" if ib.get("connected") else "dim")
     if mf.get("enabled"):
-        h.append(f"| Meta:{int(mf.get('filtered', 0))}/{int(mf.get('evaluated', 0))} cut", style="cyan")
+        h.append(f"| Meta:{int(mf.get('filtered', 0))}/{int(mf.get('evaluated', 0))} cut ", style="cyan")
+    active_strat = str(data.get("active_strategy") or "").strip()
+    if active_strat:
+        short_strat = (
+            active_strat.replace("multipod_st_chand", "MultiPod")
+            .replace("supertrend_adx", "ST")
+            .replace("_meta", "+Meta")
+        )
+        h.append(f"| {short_strat}", style="dim")
     h.append("\n")
 
     # Line 2: Capital & Risk
@@ -381,6 +396,10 @@ def _build_risk_events_panel(data: dict[str, Any], *, max_rows: int = 8) -> Pane
         ev_type = str(ev.get("type", "EVENT"))
         if ev_type == "TRAILING_SL":
             badge = "[cyan]TRAIL_SL[/cyan]"
+        elif ev_type == "MACRO_BE_LOCK":
+            badge = "[yellow]MACRO_BE[/yellow]"
+        elif ev_type == "BETA_HEDGE":
+            badge = "[magenta]BETA_HDG[/magenta]"
         elif ev_type == "CLOSED_WIN":
             badge = "[bold green]CLOSED_WIN[/bold green]"
         elif ev_type == "CLOSED_LOSS":
@@ -605,7 +624,13 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
             f"${report.total_commissions:.3f}",
         )
     else:
-        t.add_row("strend", "0", "-", "-", "$0.00", "-", f"${report.total_commissions:.3f}")
+        fallback_lbl = (
+            str(data.get("active_strategy") or "multipod")
+            .replace("multipod_st_chand", "multipod")
+            .replace("supertrend_adx", "strend")
+            .replace("_meta", "")[:10]
+        )
+        t.add_row(fallback_lbl, "0", "-", "-", "$0.00", "-", f"${report.total_commissions:.3f}")
 
     # 2. 24h Equity Sparkline + Peak / MaxDD Summary
     eq_txt = Text("\n24h Equity Curve: ", style="dim")
@@ -618,6 +643,23 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
         eq_txt.append(f"{max_dd:.2f}%", style="yellow" if max_dd >= 5.0 else "white")
     else:
         eq_txt.append("\nPeak: N/A  |  Waiting for heartbeats...", style="dim")
+
+    shadow = data.get("shadow_leaderboard") or []
+    if shadow:
+        eq_txt.append("\nShadow Arena: ", style="dim")
+        for idx, row in enumerate(shadow[:3]):
+            sid = (
+                str(row.get("strategy_id", ""))
+                .replace("chandelier_trend", "chand")
+                .replace("supertrend_ensemble", "ens")
+                .replace("liq_exhaustion_sniper", "liq")[:8]
+            )
+            ret_p = float(row.get("return_pct", 0.0))
+            tr_c = int(row.get("trades", 0))
+            col = "green" if ret_p > 0 else ("red" if ret_p < 0 else "dim")
+            if idx > 0:
+                eq_txt.append(" | ", style="dim")
+            eq_txt.append(f"{sid} {ret_p:+.1f}%({tr_c}t)", style=col)
 
     return Panel(Group(t, eq_txt), border_style="cyan", padding=(0, 1))
 
@@ -650,7 +692,7 @@ def _render_dashboard(
     risk_panel = _build_risk_events_panel(data, max_rows=20 if view_mode == "3" else 7)
     watch_panel = _build_watchlist_matrix_panel(
         data,
-        max_rows=30 if view_mode == "2" else 13,
+        max_rows=max(40, int(data.get("watchlist_count") or 33)) if view_mode == "2" else 13,
         full_width=(view_mode == "2"),
     )
     score_panel = _build_scorecard_panel(data)

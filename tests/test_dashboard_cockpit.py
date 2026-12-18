@@ -89,6 +89,18 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
             },
         )
         await db.save_state("market_regime", "TRENDING_HIGH_VOL")
+        await db.save_state("active_strategy", "multipod_st_chand_meta")
+        await db.save_state(
+            "shadow_leaderboard",
+            [
+                {"strategy_id": "chandelier_trend", "return_pct": 1.4, "trades": 3},
+                {"strategy_id": "liq_exhaustion_sniper", "return_pct": 0.0, "trades": 0},
+            ],
+        )
+        await db.save_state(
+            "macro_shield",
+            {"enabled": True, "blackout": False, "next_event": {"name": "CPI"}, "minutes_to_next": 95.0},
+        )
 
     asyncio.run(_seed())
     data = asyncio.run(_fetch_dashboard_data(db_path, settings, fetch_live=False))
@@ -121,3 +133,6 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
     assert "BE✓" in output
     assert "Watchlist Microstructure Matrix" in output
     assert "Strategy Scorecard" in output
+    assert "MultiPod+Meta" in output
+    assert "Shadow Arena:" in output
+    assert "Next Macro:" in output

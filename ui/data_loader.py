@@ -134,8 +134,9 @@ async def _fetch_dashboard_data(
             try:
                 cur = await conn.execute(
                     "SELECT key, value_json FROM bot_state WHERE key IN "
-                    "('risk_throttle', 'l2_telemetry', 'exec_metrics', 'market_regime', "
-                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel', 'macro_shield', 'beta_hedge')"
+                    "('risk_throttle', 'risk_runtime_state', 'l2_telemetry', 'exec_metrics', 'market_regime', "
+                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel', 'macro_shield', "
+                    "'beta_hedge', 'shadow_leaderboard', 'active_strategy')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -228,7 +229,7 @@ async def _fetch_dashboard_data(
                             except Exception:
                                 return w_entry.instrument.symbol, None
 
-                    scanned = await asyncio.gather(*(_scan_one(we) for we in watchlist_entries[:25]))
+                    scanned = await asyncio.gather(*(_scan_one(we) for we in watchlist_entries))
                     _FALLBACK_SCAN_CACHE = (now_m, {s: info for s, info in scanned if info is not None})
 
                 if _FALLBACK_SCAN_CACHE[1]:
@@ -280,6 +281,8 @@ async def _fetch_dashboard_data(
         "watchlist_count": len(watchlist_symbols),
         "live_pos_error": live_pos_error,
         "risk_throttle": str(bot_kv.get("risk_throttle") or "FULL|1.00|0.0000"),
+        "risk_runtime_state": bot_kv.get("risk_runtime_state") if isinstance(bot_kv.get("risk_runtime_state"), dict) else {},
+        "active_strategy": str(bot_kv.get("active_strategy") or ""),
         "l2_telemetry": bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {},
         "exec_metrics": bot_kv.get("exec_metrics") if isinstance(bot_kv.get("exec_metrics"), dict) else {},
         "market_regime": str(bot_kv.get("market_regime") or ""),
@@ -289,6 +292,7 @@ async def _fetch_dashboard_data(
         "market_intel": bot_kv.get("market_intel") if isinstance(bot_kv.get("market_intel"), dict) else {},
         "macro_shield": bot_kv.get("macro_shield") if isinstance(bot_kv.get("macro_shield"), dict) else {},
         "beta_hedge": bot_kv.get("beta_hedge") if isinstance(bot_kv.get("beta_hedge"), dict) else {},
+        "shadow_leaderboard": bot_kv.get("shadow_leaderboard") if isinstance(bot_kv.get("shadow_leaderboard"), list) else [],
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,
     }
