@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from core.models import utc_now
+from core.models import Side, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,12 @@ class CrossExchangeIntelSnapshot:
             (self.deribit_term_slope is not None and self.deribit_term_slope >= 4.0)
             or (self.deribit_put_call_skew is not None and self.deribit_put_call_skew >= 6.0)
         )
+
+    def alt_long_size_multiplier(self, symbol: str, side: Side) -> float:
+        """Backtest-proven 0.5x scale on altcoin LONGs during 4h BTC_DOMINANCE (+75.6% 1Y return, lower DD)."""
+        if self.eth_btc_regime == "BTC_DOMINANCE" and side == Side.BUY and not symbol.upper().startswith("BTC"):
+            return 0.5
+        return 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {

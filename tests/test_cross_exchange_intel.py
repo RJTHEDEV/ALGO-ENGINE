@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+from core.models import Side
 from data.cross_exchange_intel import (
     CrossExchangeIntelClient,
     CrossExchangeIntelSnapshot,
@@ -58,3 +59,8 @@ def test_snapshot_alerts_and_live_smoke_non_fatal() -> None:
     # Offline/fail-safe check: client never raises even if endpoints are unreachable
     client = CrossExchangeIntelClient(timeout_seconds=0.01)
     assert client.latest is None
+
+    dom_snap = CrossExchangeIntelSnapshot(timestamp_utc=NOW, eth_btc_regime="BTC_DOMINANCE")
+    assert dom_snap.alt_long_size_multiplier("SOLUSDT", Side.BUY) == 0.5
+    assert dom_snap.alt_long_size_multiplier("SOLUSDT", Side.SELL) == 1.0
+    assert dom_snap.alt_long_size_multiplier("BTCUSDT", Side.BUY) == 1.0

@@ -899,6 +899,9 @@ class LiveRunner:
                 )
                 dvol_snap = self._dvol_client.latest
                 dvol_scale = dvol_snap.size_multiplier if (is_entry and dvol_snap is not None) else 1.0
+                cx_snap = self._cross_intel_client.latest
+                if is_entry and cx_snap is not None:
+                    dvol_scale *= cx_snap.alt_long_size_multiplier(symbol, cand_side_e)
 
                 order, decision, _sizing = self._sizing_pipeline.size_and_evaluate(
                     signal_obj,
