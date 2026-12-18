@@ -604,49 +604,80 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
     t.add_column("Mkr%", justify="right", no_wrap=True)
     t.add_column("Fees", justify="right", style="dim", no_wrap=True)
 
-    # Compute maker ratio per strategy from StateDB fills
+    # Compute maker ratio & lookup table per strategy from StateDB fills
+    def _short_sid(raw: str) -> str:
+        s = (raw or "supertrend_adx").strip().lower()
+        if "multipod" in s:
+            return "multipod"
+        if "chandelier" in s:
+            return "chand"
+        if "liq" in s:
+            return "liqsniper"
+        return s.replace("_adx", "").replace("supertrend", "strend").replace("_meta", "")[:10]
+
     strat_fees: dict[str, float] = defaultdict(float)
     strat_total_fills: dict[str, int] = defaultdict(int)
     strat_maker_fills: dict[str, int] = defaultdict(int)
+    sym_strat_times: dict[str, list[tuple[float, str]]] = defaultdict(list)
     for f in fills:
-        sid = str(f.get("strategy_id") or "supertrend_adx")[:14]
-        strat_fees[sid] += float(f.get("commission") or 0.0)
-        strat_total_fills[sid] += 1
+        raw_sid = str(f.get("strategy_id") or "")
+        if not raw_sid:
+            continue
+        short = _short_sid(raw_sid)
+        strat_fees[short] += float(f.get("commission") or 0.0)
+        strat_total_fills[short] += 1
         if str(f.get("order_type") or "").upper() == "LIMIT":
-            strat_maker_fills[sid] += 1
+            strat_maker_fills[short] += 1
+        sym_k = str(f.get("symbol") or "").upper()
+        if sym_k and f.get("timestamp"):
+            try:
+                ts_s = datetime.fromisoformat(str(f["timestamp"]).replace("Z", "+00:00")).timestamp()
+                sym_strat_times[sym_k].append((ts_s, short))
+            except Exception:
+                pass
+    for lst in sym_strat_times.values():
+        lst.sort(key=lambda x: x[0])
 
     if closed_rows:
-        pnls = [float(r.get("closedPnl") or 0.0) for r in closed_rows]
-        wins = [x for x in pnls if x > 0]
-        losses = [x for x in pnls if x <= 0]
-        wr = len(wins) / len(pnls) * 100.0
-        avg_w = (sum(wins) / len(wins)) if wins else 0.0
-        avg_l = (sum(losses) / len(losses)) if losses else 0.0
-        net = sum(pnls)
-        col = "green" if net >= 0 else "red"
-        primary_sid = next(iter(strat_total_fills.keys()), "supertrend")
-        short_sid = primary_sid.replace("_adx", "").replace("supertrend", "strend")[:10]
-        mkr_pct = (
-            strat_maker_fills[primary_sid] / strat_total_fills[primary_sid] * 100.0
-            if strat_total_fills.get(primary_sid, 0) > 0
-            else 0.0
-        )
-        t.add_row(
-            short_sid,
-            str(len(pnls)),
-            f"{wr:.0f}%",
-            f"+{avg_w:.2f}/-{abs(avg_l):.2f}",
-            f"[{col}]${net:+.2f}[/{col}]",
-            f"{mkr_pct:.0f}%",
-            f"${report.total_commissions:.3f}",
-        )
+        grouped_pnls: dict[str, list[float]] = defaultdict(list)
+        for r in closed_rows:
+            sym_k = str(r.get("symbol") or "").upper()
+            pnl_v = float(r.get("closedPnl") or 0.0)
+            c_ms = float(r.get("createdTime") or 0.0)
+            c_s = c_ms / 1000.0 if c_ms > 1e11 else c_ms
+            matched = "strend"
+            for f_ts, s_lbl in sym_strat_times.get(sym_k, ()):
+                if c_s <= 0 or f_ts <= c_s + 5.0:
+                    matched = s_lbl
+            if sym_k not in sym_strat_times and strat_total_fills:
+                matched = next(iter(strat_total_fills.keys()))
+            grouped_pnls[matched].append(pnl_v)
+
+        for s_lbl, pnls in grouped_pnls.items():
+            wins = [x for x in pnls if x > 0]
+            losses = [x for x in pnls if x <= 0]
+            wr = len(wins) / len(pnls) * 100.0
+            avg_w = (sum(wins) / len(wins)) if wins else 0.0
+            avg_l = (sum(losses) / len(losses)) if losses else 0.0
+            net = sum(pnls)
+            col = "green" if net >= 0 else "red"
+            mkr_pct = (
+                strat_maker_fills[s_lbl] / strat_total_fills[s_lbl] * 100.0
+                if strat_total_fills.get(s_lbl, 0) > 0
+                else 0.0
+            )
+            fee_val = strat_fees[s_lbl] if strat_fees.get(s_lbl, 0.0) > 0 else report.total_commissions
+            t.add_row(
+                s_lbl,
+                str(len(pnls)),
+                f"{wr:.0f}%",
+                f"+{avg_w:.2f}/-{abs(avg_l):.2f}",
+                f"[{col}]${net:+.2f}[/{col}]",
+                f"{mkr_pct:.0f}%",
+                f"${fee_val:.3f}",
+            )
     else:
-        fallback_lbl = (
-            str(data.get("active_strategy") or "multipod")
-            .replace("multipod_st_chand", "multipod")
-            .replace("supertrend_adx", "strend")
-            .replace("_meta", "")[:10]
-        )
+        fallback_lbl = _short_sid(str(data.get("active_strategy") or "multipod"))
         t.add_row(fallback_lbl, "0", "-", "-", "$0.00", "-", f"${report.total_commissions:.3f}")
 
     # 2. 24h Equity Sparkline + Peak / MaxDD Summary
