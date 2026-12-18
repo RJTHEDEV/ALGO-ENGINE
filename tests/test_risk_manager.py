@@ -351,3 +351,41 @@ def test_starter_donchian_atr_strategy_breakout_and_trailing_stop_exit() -> None
     assert res.trade_count >= 1
     assert res.trades[0].side == Side.BUY
     assert res.trades[0].exit_price > res.trades[0].entry_price
+
+
+def test_vol_target_upscale_never_exceeds_effective_max_position_notional() -> None:
+    """Regression: size_multiplier > 1.0 (low-vol TRX) must never breach 90% equity cap in evaluate()."""
+    trx = Instrument(
+        symbol="TRXUSDT",
+        exchange="BYBIT",
+        currency="USDT",
+        asset_class=AssetClass.CRYPTO_PERP,
+        tick_size=0.0001,
+        qty_step=1.0,
+        min_qty=1.0,
+    )
+    rm = RiskManager(
+        RiskConfig(
+            max_risk_per_trade_pct=0.045,
+            max_position_equity_pct=0.90,
+            max_portfolio_leverage=3.0,
+            duplicate_order_window_seconds=0,
+        )
+    )
+    qty = rm.calculate_position_size(
+        equity=19.10,
+        entry_price=0.2810,
+        stop_loss=0.2780,
+        instrument=trx,
+        risk_per_trade_pct=0.03081,
+        size_multiplier=1.6,
+    )
+    assert qty > 0
+    order = OrderRequest(
+        instrument=trx,
+        side=Side.BUY,
+        quantity=qty,
+        timestamp=datetime(2026, 12, 17, 16, 0, tzinfo=timezone.utc),
+    )
+    dec = rm.evaluate(order, equity=19.10, open_positions=[], mark_price=0.2810)
+    assert dec.approved is True, dec.reason

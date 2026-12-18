@@ -982,9 +982,6 @@ class LiveRunner:
                 risk_reason=f"BROKER_ERROR: {str(exc)[:120]}",
             )
             return None
-        finally:
-            async with self._order_lock:
-                self._inflight_orders.pop(symbol, None)
 
         t_ack_ns = time.perf_counter_ns()
         self._metrics.record_signal_to_ack((t_ack_ns - t_sig_ns) / 1_000_000.0)
@@ -993,15 +990,16 @@ class LiveRunner:
                 is_maker=(self._maker_executor is not None and decision.order.time_in_force == TimeInForce.POST_ONLY)
             )
 
-        # Roll back optimistic reservation if order was rejected/cancelled with zero fill
-        if result.filled_qty <= 0 and result.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
-            async with self._order_lock:
+        # Atomically clear in-flight flag AND roll back or commit position under one lock
+        # so 5s reconcile_once() can never mistake a cancelled/unfilled reservation for an exchange close.
+        async with self._order_lock:
+            self._inflight_orders.pop(symbol, None)
+            if result.filled_qty <= 0 and result.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
                 if prev_pos is not None:
                     self._positions[symbol] = prev_pos
                 else:
                     self._positions.pop(symbol, None)
-        elif result.filled_qty > 0 and not decision.order.reduce_only:
-            async with self._order_lock:
+            elif result.filled_qty > 0 and not decision.order.reduce_only:
                 signed_fill = (
                     result.filled_qty if result.side.value == "BUY" else -result.filled_qty
                 )

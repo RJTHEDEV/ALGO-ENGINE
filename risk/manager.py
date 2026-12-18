@@ -362,7 +362,8 @@ class RiskManager:
             if risk_per_trade_pct is not None
             else self._config.max_risk_per_trade_pct
         )
-        notional_cap = self.effective_max_position_notional(equity) * effective_scale
+        hard_notional_cap = self.effective_max_position_notional(equity)
+        notional_cap = min(hard_notional_cap, hard_notional_cap * effective_scale)
         notional_cap_qty = notional_cap / (entry_price * instrument.contract_multiplier)
 
         if stop_loss is not None and stop_loss > 0 and abs(entry_price - stop_loss) > 0:
