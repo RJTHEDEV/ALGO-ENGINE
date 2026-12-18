@@ -455,6 +455,15 @@ def test_regime_allocator_classifies_all_three_regimes() -> None:
     assert r_casc.regime == MarketRegime.LIQUIDITY_CASCADE
     assert r_casc.weights["carry"] > r_casc.weights["trend"]
 
+    # 4. Universe median ignores single noisy low-cap outlier and tight spread ticks < 5bps
+    alloc_u = RegimeAllocator(RegimeAllocatorConfig(vol_window=10, high_vol_threshold_ann=0.60, cascade_min_spread_bps=5.0))
+    for _ in range(6):
+        r_u = alloc_u.classify_universe(
+            bars_by_symbol={"CLOUSDT": high_vol_df, "BTCUSDT": low_vol_df, "ETHUSDT": low_vol_df},
+            spreads_by_symbol={"CLOUSDT": 1.4, "BTCUSDT": 1.1, "ETHUSDT": 1.2},
+        )
+    assert r_u.regime == MarketRegime.MEAN_REVERTING_CHOP
+
 
 # ---------------------------------------------------------------------------
 # Phase 4 Tests: Private WS, Telemetry Markouts, L2 Replay & Decoupling Audit

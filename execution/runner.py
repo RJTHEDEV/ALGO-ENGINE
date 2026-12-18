@@ -1507,15 +1507,26 @@ class LiveRunner:
                     m_sum["pulls"] = 0
                 state_batch["exec_metrics"] = m_sum
 
-                # Classify live market regime from first active watchlist symbol
+                # Classify universe-wide market regime from median 24h vol & median spread across all watchlist pairs
                 if self._entries:
-                    first_e = self._entries[0]
-                    sm = self._streams.get(first_e.broker)
-                    if sm is not None:
-                        df = sm.get_dataframe(first_e.instrument, first_e.timeframe)
-                        micro = sm.get_microstructure(first_e.instrument.symbol)
-                        spread = micro.spread_bps if micro is not None else 2.0
-                        reg = self._regime_allocator.classify(bars_df=df, current_spread_bps=spread)
+                    univ_bars: dict[str, pd.DataFrame] = {}
+                    univ_spreads: dict[str, float] = {}
+                    for e in self._entries:
+                        sm = self._streams.get(e.broker)
+                        if sm is None:
+                            continue
+                        sym = e.instrument.symbol
+                        df = sm.get_dataframe(e.instrument, e.timeframe)
+                        if not df.empty:
+                            univ_bars[sym] = df
+                        micro = sm.get_microstructure(sym)
+                        if micro is not None and not micro.is_feed_stale and micro.spread_bps > 0:
+                            univ_spreads[sym] = micro.spread_bps
+                    if univ_bars:
+                        reg = self._regime_allocator.classify_universe(
+                            bars_by_symbol=univ_bars,
+                            spreads_by_symbol=univ_spreads,
+                        )
                         state_batch["market_regime"] = reg.regime.value
 
                 if self._recent_events:

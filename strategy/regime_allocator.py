@@ -42,6 +42,11 @@ class RegimeAllocatorConfig(BaseModel):
     vol_window: int = Field(default=24, ge=5)
     high_vol_threshold_ann: float = Field(default=0.75, gt=0.0)
     cascade_spread_percentile: float = Field(default=0.90, gt=0.5, le=1.0)
+    cascade_min_spread_bps: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Absolute minimum spread (bps) required before spread percentile can trigger LIQUIDITY_CASCADE.",
+    )
     cascade_oi_drop_pct: float = Field(default=-0.05, lt=0.0)
 
     weights_trending: dict[str, float] = Field(
@@ -74,35 +79,30 @@ class RegimeAllocator:
             return {k: 1.0 / n for k in weights}
         return {k: round(max(0.0, float(v)) / total, 4) for k, v in weights.items()}
 
-    def classify(
-        self,
-        *,
-        bars_df: pd.DataFrame,
-        current_spread_bps: float,
-        oi_delta_pct: float = 0.0,
-        periods_per_year: float = 24.0 * 365.0,
-    ) -> RegimeAllocation:
-        """Classify live market regime and return dynamic sleeve weights."""
+    def _realized_vol_ann(self, bars_df: pd.DataFrame, periods_per_year: float) -> float:
+        cfg = self._config
+        if bars_df.empty or len(bars_df) < cfg.vol_window + 1:
+            return 0.0
+        closes = bars_df["close"].astype(float).tail(cfg.vol_window + 1).to_numpy()
+        log_rets = np.diff(np.log(np.maximum(closes, 1e-12)))
+        if len(log_rets) <= 1:
+            return 0.0
+        return float(np.std(log_rets, ddof=1) * np.sqrt(periods_per_year))
+
+    def _decide(self, *, realized_vol: float, current_spread_bps: float, oi_delta_pct: float) -> RegimeAllocation:
         cfg = self._config
         self._spread_history.append(float(current_spread_bps))
-
-        # 1. Realized annualized volatility from log returns
-        realized_vol = 0.0
-        if not bars_df.empty and len(bars_df) >= cfg.vol_window + 1:
-            closes = bars_df["close"].astype(float).tail(cfg.vol_window + 1).to_numpy()
-            log_rets = np.diff(np.log(np.maximum(closes, 1e-12)))
-            if len(log_rets) > 1:
-                realized_vol = float(np.std(log_rets, ddof=1) * np.sqrt(periods_per_year))
-
-        # 2. Spread percentile relative to rolling history
         if len(self._spread_history) >= 5:
             arr = np.fromiter(self._spread_history, dtype=float)
             spread_pct = float(np.mean(arr <= current_spread_bps))
         else:
             spread_pct = 0.5
 
-        # 3. Regime decision
-        if spread_pct >= cfg.cascade_spread_percentile or oi_delta_pct <= cfg.cascade_oi_drop_pct:
+        spread_cascade = (
+            spread_pct >= cfg.cascade_spread_percentile
+            and float(current_spread_bps) >= cfg.cascade_min_spread_bps
+        )
+        if spread_cascade or oi_delta_pct <= cfg.cascade_oi_drop_pct:
             regime = MarketRegime.LIQUIDITY_CASCADE
             weights = self._normalize(cfg.weights_cascade)
         elif realized_vol >= cfg.high_vol_threshold_ann:
@@ -117,5 +117,44 @@ class RegimeAllocator:
             weights=weights,
             realized_vol_ann=realized_vol,
             spread_percentile=spread_pct,
+            oi_delta_pct=oi_delta_pct,
+        )
+
+    def classify(
+        self,
+        *,
+        bars_df: pd.DataFrame,
+        current_spread_bps: float,
+        oi_delta_pct: float = 0.0,
+        periods_per_year: float = 24.0 * 365.0,
+    ) -> RegimeAllocation:
+        """Classify live market regime and return dynamic sleeve weights."""
+        realized_vol = self._realized_vol_ann(bars_df, periods_per_year)
+        return self._decide(
+            realized_vol=realized_vol,
+            current_spread_bps=current_spread_bps,
+            oi_delta_pct=oi_delta_pct,
+        )
+
+    def classify_universe(
+        self,
+        *,
+        bars_by_symbol: dict[str, pd.DataFrame],
+        spreads_by_symbol: dict[str, float] | None = None,
+        oi_delta_pct: float = 0.0,
+        periods_per_year: float = 24.0 * 365.0,
+    ) -> RegimeAllocation:
+        """Classify market-wide regime using median 24h volatility & median live spread across all pairs."""
+        vols = [
+            v
+            for df in bars_by_symbol.values()
+            if (v := self._realized_vol_ann(df, periods_per_year)) > 0.0
+        ]
+        median_vol = float(np.median(vols)) if vols else 0.0
+        spreads = [float(s) for s in (spreads_by_symbol or {}).values() if float(s) > 0.0]
+        median_spread = float(np.median(spreads)) if spreads else 2.0
+        return self._decide(
+            realized_vol=median_vol,
+            current_spread_bps=median_spread,
             oi_delta_pct=oi_delta_pct,
         )
