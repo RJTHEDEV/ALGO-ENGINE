@@ -57,3 +57,12 @@ strategies:
     overbought_rsi: 72.0
     volume_z_threshold: 2.0
     stop_atr_mult: 1.2
+
+  multipod:
+    st_multiplier: 2.5
+    adx_threshold: 20.0
+    ema_period: 20
+    atr_period: 22
+    entry_atr_mult: 1.5
+    chandelier_mult: 3.0
+    prefer_highest_confidence: false

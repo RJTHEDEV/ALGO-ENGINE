@@ -26,6 +26,7 @@ from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
 from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
 from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
+from strategy.multi_pod import MultiPodStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
 
 StrategyFactory = Callable[[str, str, float, dict[str, Any]], BaseStrategy]
@@ -187,3 +188,31 @@ def _make_liq_sniper(tf: str, _trend_tf: str, risk: float, params: dict[str, Any
     cfg_kwargs = {"entry_timeframe": tf, "target_risk_pct": min(risk, 0.03)}
     cfg_kwargs.update(params)
     return LiquidationExhaustionStrategy(LiquidationExhaustionConfig(**cfg_kwargs))
+
+
+@register_strategy("multipod")
+def _make_multipod(tf: str, trend_tf: str, _risk: float, params: dict[str, Any]) -> BaseStrategy:
+    """Multi-Pod coordinator pairing Supertrend+ADX and ChandelierTrend (with per-symbol pod ownership)."""
+    st_pod = SupertrendADXStrategy(
+        SupertrendADXConfig(
+            entry_timeframe=tf,
+            trend_timeframe=trend_tf,
+            st_multiplier=float(params.get("st_multiplier", 2.5)),
+            adx_threshold=float(params.get("adx_threshold", 20.0)),
+        )
+    )
+    ch_pod = ChandelierTrendStrategy(
+        ChandelierTrendConfig(
+            entry_timeframe=tf,
+            trend_timeframe=trend_tf,
+            ema_period=int(params.get("ema_period", 20)),
+            atr_period=int(params.get("atr_period", 22)),
+            entry_atr_mult=float(params.get("entry_atr_mult", 1.5)),
+            chandelier_mult=float(params.get("chandelier_mult", 3.0)),
+        )
+    )
+    return MultiPodStrategy(
+        [st_pod, ch_pod],
+        strategy_id="multipod_st_chand",
+        prefer_highest_confidence=bool(params.get("prefer_highest_confidence", False)),
+    )
