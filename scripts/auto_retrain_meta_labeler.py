@@ -34,7 +34,9 @@ from data.store import ParquetBarStore
 from execution.runner import WatchlistEntry, load_watchlist
 from risk.manager import RiskConfig, RiskManager
 from strategy.crypto_algos import SupertrendADXConfig, SupertrendADXStrategy
+from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.meta_labeler import MetaLabelerModel, extract_meta_features, extract_meta_features_v2
+from strategy.multi_pod import MultiPodStrategy
 
 
 def purged_kfold_splits(
@@ -100,8 +102,8 @@ def evaluate_oos_model(
     }
 
 
-def _collect_entry_trades(args_tuple: tuple[WatchlistEntry, Path, bool]) -> list[tuple[datetime, np.ndarray, float, float]]:
-    e, parquet_dir, use_v2 = args_tuple
+def _collect_entry_trades(args_tuple: tuple[WatchlistEntry, Path, bool, str]) -> list[tuple[datetime, np.ndarray, float, float]]:
+    e, parquet_dir, use_v2, strat_mode = args_tuple
     store = ParquetBarStore(parquet_dir)
     df = store.load_dataframe(e.instrument, e.timeframe)
     if df.empty or len(df) < 200:
@@ -110,9 +112,14 @@ def _collect_entry_trades(args_tuple: tuple[WatchlistEntry, Path, bool]) -> list
     deriv_df = pd.read_parquet(deriv_path).sort_values("timestamp") if (use_v2 and deriv_path.exists()) else None
 
     bars = store.load_bars(e.instrument, e.timeframe)
-    strat = SupertrendADXStrategy(
+    st_pod = SupertrendADXStrategy(
         SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=2.5, adx_threshold=20.0)
     )
+    if strat_mode == "multipod":
+        ch_pod = ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe=e.timeframe, trend_timeframe="4h"))
+        strat: Any = MultiPodStrategy([st_pod, ch_pod], strategy_id="multipod_st_chand")
+    else:
+        strat = st_pod
     rm = RiskManager(RiskConfig(max_daily_drawdown_pct=0.50, max_position_equity_pct=0.90))
     cfg = BacktestConfig(
         initial_capital=1_000.0,
@@ -160,12 +167,13 @@ def collect_labeled_trades(
     parquet_dir: Path,
     *,
     use_v2_derivatives: bool = True,
+    strategy_mode: str = "multipod",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Harvest primary SupertrendADX trades + causal 8- or 12-feature vectors sorted chronologically."""
+    """Harvest primary strategy trades + causal 8- or 12-feature vectors sorted chronologically."""
     entries = load_watchlist(watchlist_path)
     records: list[tuple[datetime, np.ndarray, float, float]] = []
-    jobs = [(e, parquet_dir, use_v2_derivatives) for e in entries]
-    with ProcessPoolExecutor(max_workers=6) as pool:
+    jobs = [(e, parquet_dir, use_v2_derivatives, strategy_mode) for e in entries]
+    with ProcessPoolExecutor(max_workers=8) as pool:
         for chunk in pool.map(_collect_entry_trades, jobs):
             records.extend(chunk)
 
@@ -184,10 +192,17 @@ def main() -> int:
     parser.add_argument("--watchlist", type=Path, default=Path("config/watchlist.yaml"))
     parser.add_argument("--parquet-dir", type=Path, default=Path("data_store/parquet"))
     parser.add_argument("--weights", type=Path, default=Path("config/meta_labeler_weights.json"))
+    parser.add_argument("--strategy", choices=["multipod", "supertrend"], default="multipod")
+    parser.add_argument("--min-prob", type=float, default=0.38)
     parser.add_argument("--promote", action="store_true", help="Promote challenger weights if strictly better OOS.")
     args = parser.parse_args()
 
-    X12, y, rets = collect_labeled_trades(args.watchlist, args.parquet_dir, use_v2_derivatives=True)
+    X12, y, rets = collect_labeled_trades(
+        args.watchlist,
+        args.parquet_dir,
+        use_v2_derivatives=True,
+        strategy_mode=args.strategy,
+    )
     if len(y) < 50:
         print(f"Insufficient labeled trades ({len(y)}) for purged walk-forward retraining.")
         return 1
@@ -195,14 +210,14 @@ def main() -> int:
 
     incumbent = MetaLabelerModel.load(args.weights) if args.weights.exists() else None
     incumbent_metrics = (
-        evaluate_oos_model(X12, y, rets, model=incumbent, n_splits=5, embargo=5)
+        evaluate_oos_model(X12, y, rets, model=incumbent, min_prob=args.min_prob, n_splits=5, embargo=5)
         if incumbent is not None
         else {"oos_pf": 0.0, "oos_mean_ret_pct": -99.0, "oos_win_rate_pct": 0.0, "oos_brier": 1.0, "trades_taken": 0}
     )
-    challenger_8_metrics = evaluate_oos_model(X8, y, rets, model=None, n_splits=5, embargo=5)
-    challenger_12_metrics = evaluate_oos_model(X12, y, rets, model=None, n_splits=5, embargo=5)
+    challenger_8_metrics = evaluate_oos_model(X8, y, rets, model=None, min_prob=args.min_prob, n_splits=5, embargo=5)
+    challenger_12_metrics = evaluate_oos_model(X12, y, rets, model=None, min_prob=args.min_prob, n_splits=5, embargo=5)
 
-    print(f"Dataset: {len(y)} chronological trades across 23-pair watchlist (5-fold Purged CV, embargo=5)")
+    print(f"Dataset: {len(y)} chronological {args.strategy} trades across {args.watchlist} (5-fold Purged CV, embargo=5, min_prob={args.min_prob:.2f})")
     print(f"Incumbent (current weights) OOS : {incumbent_metrics}")
     print(f"Challenger v1 (8 OHLCV)     OOS : {challenger_8_metrics}")
     print(f"Challenger v2 (12 OHLCV+OI) OOS : {challenger_12_metrics}")
