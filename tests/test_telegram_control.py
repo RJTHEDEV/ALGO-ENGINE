@@ -169,7 +169,7 @@ async def test_telegram_rejects_unauthorized_chat_and_handles_commands(tmp_path:
 
     # 2. Authorized /status & /positions
     status_reply = await ctrl.handle_update({"message": {"chat": {"id": 999999}, "text": "/status"}})
-    assert status_reply is not None and "$500.00" in status_reply and "1/3" in status_reply
+    assert status_reply is not None and "$500.00" in status_reply and f"1/{settings.risk_max_open_positions}" in status_reply
 
     pos_reply = await ctrl.handle_update({"message": {"chat": {"id": 999999}, "text": "/positions"}})
     assert pos_reply is not None and "SOLUSDT SHORT 2" in pos_reply and "SL 104" in pos_reply
