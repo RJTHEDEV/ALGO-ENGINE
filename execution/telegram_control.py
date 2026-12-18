@@ -636,6 +636,18 @@ class TelegramController:
             intel_parts.append(f"Breadth: <code>{brd.regime} ({brd.bull_count}B/{brd.bear_count}S)</code>")
         if dvol_snap is not None:
             intel_parts.append(f"BTC DVOL: <code>{dvol_snap.dvol_now:.1f} ({dvol_snap.regime})</code>")
+        cx_client = getattr(r, "_cross_intel_client", None)
+        cx_snap = cx_client.latest if cx_client is not None else None
+        if cx_snap is not None:
+            if cx_snap.coinbase_premium_bps is not None:
+                intel_parts.append(f"CB Prem: <code>{cx_snap.coinbase_premium_bps:+.1f}bp</code>")
+            if cx_snap.agg_funding_8h_pct is not None:
+                intel_parts.append(f"AggF8h({cx_snap.funding_venues}v): <code>{cx_snap.agg_funding_8h_pct:+.4f}%</code>")
+            if cx_snap.deribit_put_call_skew is not None:
+                intel_parts.append(f"OptSkew: <code>{cx_snap.deribit_put_call_skew:+.1f}</code>")
+            intel_parts.append(f"ETH/BTC: <code>{cx_snap.eth_btc_regime}</code>")
+            if cx_snap.fear_greed_value is not None:
+                intel_parts.append(f"F&amp;G: <code>{cx_snap.fear_greed_value} ({cx_snap.fear_greed_label})</code>")
         macro_shield = getattr(r, "_macro_shield", None)
         if macro_shield is not None:
             m_blocked, m_reason = macro_shield.is_blackout()

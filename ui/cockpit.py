@@ -194,6 +194,23 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
         dv_col = "bold red" if dv_reg == "TAIL_STRESS" else ("yellow" if dv_reg == "ELEVATED" else "dim")
         h.append(" | DVOL:", style="dim")
         h.append(f"{float(dv['dvol']):.0f}({dv_reg[:4]})", style=dv_col)
+    cx = m_intel.get("cross_exchange") if isinstance(m_intel.get("cross_exchange"), dict) else None
+    if cx:
+        if cx.get("coinbase_premium_bps") is not None:
+            cbp = float(cx["coinbase_premium_bps"])
+            h.append(" | CB:", style="dim")
+            h.append(f"{cbp:+.1f}bp", style="green" if cbp >= 2.0 else ("red" if cbp <= -5.0 else "dim"))
+        if cx.get("eth_btc_regime"):
+            eb = str(cx["eth_btc_regime"])
+            eb_lbl = "ALT" if eb == "ALT_SEASON" else ("BTC.D" if eb == "BTC_DOMINANCE" else "NEUT")
+            h.append(" | ETH/BTC:", style="dim")
+            h.append(eb_lbl, style="green" if eb == "ALT_SEASON" else ("yellow" if eb == "BTC_DOMINANCE" else "dim"))
+        if cx.get("fear_greed_value") is not None:
+            fg = int(cx["fear_greed_value"])
+            h.append(" | F&G:", style="dim")
+            h.append(f"{fg}", style="red" if fg <= 20 else ("green" if fg >= 75 else "dim"))
+        if cx.get("depeg_alert"):
+            h.append(" | USDC DEPEG!", style="bold red")
     macro = data.get("macro_shield") or {}
     if isinstance(macro, dict) and macro.get("enabled"):
         if macro.get("blackout"):

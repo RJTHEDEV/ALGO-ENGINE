@@ -37,6 +37,7 @@ from core.models import (
     utc_now,
 )
 from core.telemetry_models import RiskThrottleState
+from data.cross_exchange_intel import CrossExchangeIntelClient
 from data.lead_lag import CrossVenueLeadLagWatcher
 from data.market_intel import DeribitDVOLClient, MarketBreadthSnapshot, compute_market_breadth
 from data.sentiment import BybitSentimentClient, SentimentSnapshot
@@ -282,6 +283,7 @@ class LiveRunner:
         )
         self._sentiment_cache: dict[str, tuple[float, SentimentSnapshot]] = {}
         self._dvol_client: DeribitDVOLClient = DeribitDVOLClient()
+        self._cross_intel_client: CrossExchangeIntelClient = CrossExchangeIntelClient()
         self._market_breadth: MarketBreadthSnapshot | None = None
         self._macro_shield: MacroEventShield = MacroEventShield.from_yaml(Path("config/macro_events.yaml"))
         self._macro_locked_events: set[str] = set()
@@ -1547,12 +1549,14 @@ class LiveRunner:
                 state_batch["shadow_leaderboard"] = self._shadow_arena.leaderboard()
                 state_batch["alpha_decay_state"] = self._alpha_decay.export_state()
 
-                # 23-pair Cross-Market Breadth + cached Deribit Options DVOL stress index
+                # 23-pair Cross-Market Breadth + cached Deribit Options DVOL + Tier 1/2 Cross-Exchange Intel
                 self._market_breadth = compute_market_breadth(per_sym_matrix)
                 dvol_now = await self._dvol_client.fetch_dvol() if self._running else self._dvol_client.latest
+                cx_now = await self._cross_intel_client.fetch() if self._running else self._cross_intel_client.latest
                 state_batch["market_intel"] = {
                     "breadth": self._market_breadth.to_dict(),
                     "dvol": dvol_now.to_dict() if dvol_now is not None else None,
+                    "cross_exchange": cx_now.to_dict() if cx_now is not None else None,
                 }
 
                 if batch_fn is not None:
