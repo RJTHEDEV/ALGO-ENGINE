@@ -69,10 +69,25 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
                 "total": 13,
                 "stale": 0,
                 "avg_obi": 0.05,
+                "avg_ofi": 0.14,
+                "max_hawkes": 0.82,
                 "avg_tox": 0.42,
                 "max_ll_bps": 4.2,
                 "per_sym_obi": {"TIAUSDT": -0.25},
-                "per_sym": {"TIAUSDT": {"sprd": 1.9, "obi": -0.25, "cvd": -120.0, "tox": 0.71, "ll": -3.5, "stale": False, "note": "SHORT"}},
+                "per_sym": {
+                    "TIAUSDT": {
+                        "sprd": 1.9,
+                        "obi": -0.25,
+                        "ofi": -0.31,
+                        "hawkes": 0.82,
+                        "hawkes_exh": False,
+                        "cvd": -120.0,
+                        "tox": 0.71,
+                        "ll": -3.5,
+                        "stale": False,
+                        "note": "SHORT",
+                    }
+                },
             },
         )
         await db.save_state(
@@ -89,13 +104,21 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
             },
         )
         await db.save_state("market_regime", "TRENDING_HIGH_VOL")
+        await db.save_state(
+            "regime_posterior",
+            {"p_chop": 0.12, "p_trend": 0.81, "p_cascade": 0.07, "cascade_velocity": 0.02, "entropy": 0.49},
+        )
         await db.save_state("active_strategy", "multipod_st_chand_meta")
         await db.save_state(
             "shadow_leaderboard",
             [
-                {"strategy_id": "chandelier_trend", "return_pct": 1.4, "trades": 3},
-                {"strategy_id": "liq_exhaustion_sniper", "return_pct": 0.0, "trades": 0},
+                {"strategy_id": "chandelier_trend", "return_pct": 1.4, "trades": 3, "bandit_mult": 1.16},
+                {"strategy_id": "liq_exhaustion_sniper", "return_pct": 0.0, "trades": 0, "bandit_mult": 0.92},
             ],
+        )
+        await db.save_state(
+            "catalyst_guard",
+            {"enabled": True, "gemini_active": True, "model": "gemini-3.5-flash-lite", "global_pause": False, "vetoed_symbols": ["EGLDUSDT"]},
         )
         await db.save_state(
             "macro_shield",
@@ -119,12 +142,20 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
 
     buf = StringIO()
     console = Console(file=buf, width=150, height=44, force_terminal=False)
-    for mode in ("1", "2", "3"):
+    for mode in ("1", "2", "3", "4"):
         renderable = _render_dashboard(data, settings, console_width=150, console_height=44, view_mode=mode)
         console.print(renderable)
 
     output = buf.getvalue()
     assert "STATE_DRIFT ACTIVE" in output
+    assert "CATALYST VETO ACTIVE: EGLDUSDT" in output
+    assert "TREND(81%)" in output
+    assert "OFI:+0.14" in output
+    assert "Hwk:0.82" in output
+    assert "$250 Goal:" in output
+    assert "1.16x" in output
+    assert "Student-t HMM" in output
+    assert "Thompson Sampling Bandit" in output
     assert "Pend:2" in output
     assert "×4" in output
     assert "Maker:85%" in output

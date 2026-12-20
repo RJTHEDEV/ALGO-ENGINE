@@ -33,6 +33,16 @@ def _sparkline(values: list[float], width: int = 32) -> str:
     )
 
 
+def _progress_bar(current: float, target: float, width: int = 10) -> Text:
+    ratio = max(0.0, min(1.0, current / max(target, 1e-6)))
+    filled = int(round(ratio * width))
+    bar = Text("[", style="dim")
+    bar.append("█" * filled, style="green" if ratio >= 1.0 else "cyan")
+    bar.append("░" * (width - filled), style="dim")
+    bar.append(f"] {ratio * 100:.1f}%", style="bold green" if ratio >= 1.0 else "cyan")
+    return bar
+
+
 def _kill_switch_bar(drawdown_pct: float, max_dd_pct: float, width: int = 14) -> Text:
     ratio = max(0.0, min(1.0, drawdown_pct / max(max_dd_pct, 1e-6)))
     filled = int(round(ratio * width))
@@ -141,11 +151,23 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     active_strat = str(data.get("active_strategy") or "").strip()
     if active_strat:
         short_strat = (
-            active_strat.replace("multipod_st_chand", "MultiPod")
+            active_strat.replace("multipod_v2", "MultiPod-v2")
+            .replace("multipod_st_chand", "MultiPod")
             .replace("supertrend_adx", "ST")
+            .replace("_conformal", "+Conf")
             .replace("_meta", "+Meta")
         )
-        h.append(f"| {short_strat}", style="dim")
+        h.append(f"| {short_strat} ", style="dim")
+    cat = data.get("catalyst_guard") or {}
+    if isinstance(cat, dict) and cat.get("enabled"):
+        v_syms = cat.get("vetoed_symbols") or []
+        if cat.get("global_pause"):
+            h.append("| CAT:HALT", style="bold red")
+        elif v_syms:
+            h.append(f"| CAT:VETO({len(v_syms)})", style="bold magenta")
+        else:
+            cat_lbl = "GEMINI" if cat.get("gemini_active") else "ON"
+            h.append(f"| Cat:{cat_lbl}", style="cyan" if cat.get("gemini_active") else "dim")
     h.append("\n")
 
     # Line 2: Capital & Risk
@@ -168,6 +190,7 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     h.append(f"{rt_state}({rt_scale * 100:.0f}%)", style=rt_style)
 
     regime_raw = str(data.get("market_regime") or "")
+    reg_post = data.get("regime_posterior") or {}
     if regime_raw:
         reg_short = (
             regime_raw.replace("TRENDING_HIGH_VOL", "TREND")
@@ -175,8 +198,13 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
             .replace("LIQUIDITY_CASCADE", "CASCADE")
         )
         reg_style = "bold red" if reg_short == "CASCADE" else ("cyan" if reg_short == "TREND" else "yellow")
+        p_map = {"TREND": reg_post.get("p_trend"), "CHOP": reg_post.get("p_chop"), "CASCADE": reg_post.get("p_cascade")}
+        dom_p = p_map.get(reg_short)
+        c_vel = float(reg_post.get("cascade_velocity") or 0.0)
+        vel_tag = "▲" if c_vel >= 0.15 else ""
+        reg_disp = f"{reg_short}({float(dom_p) * 100:.0f}%{vel_tag})" if dom_p is not None else reg_short
         h.append(" | Reg:", style="dim")
-        h.append(reg_short, style=reg_style)
+        h.append(reg_disp, style=reg_style)
     if btc:
         btc_col = "green" if btc["change_24h_pct"] >= 0 else "red"
         h.append(" | BTC:", style="dim")
@@ -209,6 +237,10 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
             fg = int(cx["fear_greed_value"])
             h.append(" | F&G:", style="dim")
             h.append(f"{fg}", style="red" if fg <= 20 else ("green" if fg >= 75 else "dim"))
+        iv_slope = float(cx.get("btc_iv_term_slope") or 0.0)
+        put_skew = float(cx.get("btc_put_call_skew_25d") or 0.0)
+        if iv_slope <= -3.0 or put_skew >= 5.0:
+            h.append(" | Opt:STRESS(0.65x)", style="yellow")
         if cx.get("depeg_alert"):
             h.append(" | USDC DEPEG!", style="bold red")
     macro = data.get("macro_shield") or {}
@@ -235,19 +267,27 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     l2_style = "bold red" if l2_stale > 0 else ("cyan" if l2_live > 0 else "dim")
     l2_txt = f"{l2_live}/{l2_total} LIVE" if l2_stale == 0 else f"{l2_live}/{l2_total} ({l2_stale} STALE)"
 
-    # Fallback maker % from SQLite fills if in-memory counter is 0
+    # Fallback maker % from SQLite fills (or filled orders table) if in-memory counter reset on restart
     m_ratio = float(ex.get("maker_fill_ratio", 0.0)) * 100.0
     if m_ratio == 0.0 and data["strategy_fills"]:
-        lim_cnt = sum(1 for f in data["strategy_fills"] if str(f.get("order_type") or "").upper() == "LIMIT")
-        m_ratio = (lim_cnt / len(data["strategy_fills"])) * 100.0
+        typed_fills = [f for f in data["strategy_fills"] if f.get("order_type")]
+        if typed_fills:
+            lim_cnt = sum(1 for f in typed_fills if str(f.get("order_type") or "").upper() == "LIMIT")
+            m_ratio = (lim_cnt / len(typed_fills)) * 100.0
+    if m_ratio == 0.0 and data["orders"]:
+        filled_ords = [o for o in data["orders"] if str(o.get("status") or "").upper() == "FILLED" and o.get("order_type")]
+        if filled_ords:
+            lim_cnt = sum(1 for o in filled_ords if str(o.get("order_type") or "").upper() == "LIMIT")
+            m_ratio = (lim_cnt / len(filled_ords)) * 100.0
 
     lat_sig = ex.get("tick_to_signal_ms") or {}
-    lat_ack = ex.get("signal_to_ack_ms") or {}
+    avg_ofi = float(l2.get("avg_ofi", 0.0))
+    max_hwk = float(l2.get("max_hawkes", 0.0))
     h.append("L2: ", style="dim")
     h.append(f"{l2_txt} ", style=l2_style)
     h.append(
-        f"(OBI:{float(l2.get('avg_obi', 0.0)):+.2f} Tox:{float(l2.get('avg_tox', 0.0)):.2f} "
-        f"LL:{float(l2.get('max_ll_bps', 0.0)):+.1f}bp) | "
+        f"(OBI:{float(l2.get('avg_obi', 0.0)):+.2f} OFI:{avg_ofi:+.2f} Hwk:{max_hwk:.2f} "
+        f"Tox:{float(l2.get('avg_tox', 0.0)):.2f} LL:{float(l2.get('max_ll_bps', 0.0)):+.1f}bp) | "
         f"Maker:{m_ratio:.0f}% Amends:{int(ex.get('amends', 0))} Pulls:{int(ex.get('pulls', 0))} | "
         f"Lat p50/95:{float(lat_sig.get('p50', 0.0)):.1f}/{float(lat_sig.get('p95', 0.0)):.1f}ms | "
         f"MkOut 1/5/30s:{float(ex.get('markout_1s_bps', 0.0)):+.1f}/{float(ex.get('markout_5s_bps', 0.0)):+.1f}/{float(ex.get('markout_30s_bps', 0.0)):+.1f}bp | "
@@ -256,7 +296,7 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     )
     header_panel = Panel(h, border_style="cyan", padding=(0, 1))
 
-    # Conditional Alert Banner (active STATE_DRIFT, stale L2 feed, or Kill Switch >= 75%)
+    # Conditional Alert Banner (active STATE_DRIFT, Catalyst Guard veto/halt, stale L2 feed, or Kill Switch >= 75%)
     alerts: list[str] = []
     active_drift = data.get("active_drift") or []
     if active_drift:
@@ -265,6 +305,11 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
             for d in active_drift[:3]
         )
         alerts.append(f"STATE_DRIFT ACTIVE: {drift_summary}")
+    if isinstance(cat, dict):
+        if cat.get("global_pause"):
+            alerts.append("CATALYST HALT ACTIVE: Exchange-wide entry pause engaged")
+        elif cat.get("vetoed_symbols"):
+            alerts.append(f"CATALYST VETO ACTIVE: {', '.join(str(s) for s in cat['vetoed_symbols'][:5])}")
     if l2_stale > 0:
         alerts.append(f"L2 FEED STALE ({l2_stale}/{l2_total} symbols paused pending REST resync)")
     ks_ratio = drawdown_pct / max(settings.risk_max_daily_drawdown_pct, 1e-6)
@@ -302,7 +347,7 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
     t.add_column("Liq", justify="right", style="dim", no_wrap=True)
     t.add_column("Age/F8h", justify="right", style="dim", no_wrap=True)
     t.add_column("UPL", justify="right", no_wrap=True)
-    t.add_column("OBI", justify="right", no_wrap=True)
+    t.add_column("OBI/OFI", justify="right", no_wrap=True)
     t.add_column("Tox", justify="right", no_wrap=True)
 
     if positions:
@@ -333,13 +378,18 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
             sym_short = sym_full.replace("USDT", "")
             m_info = per_sym.get(sym_full) or {}
             obi_val = m_info.get("obi", per_sym_obi.get(sym_full))
+            ofi_val = m_info.get("ofi")
             tox_val = m_info.get("tox")
 
-            obi_str = (
-                f"[{'green' if obi_val > 0.15 else ('red' if obi_val < -0.15 else 'dim')}]{obi_val:+.2f}[/]"
-                if obi_val is not None
-                else "[dim]-[/dim]"
-            )
+            if obi_val is not None:
+                c_obi = "green" if obi_val > 0.15 else ("red" if obi_val < -0.15 else "dim")
+                if ofi_val is not None:
+                    c_ofi = "green" if ofi_val > 0.15 else ("red" if ofi_val < -0.15 else "dim")
+                    obi_str = f"[{c_obi}]{obi_val:+.2f}[/]/[{c_ofi}]{ofi_val:+.2f}[/]"
+                else:
+                    obi_str = f"[{c_obi}]{obi_val:+.2f}[/]"
+            else:
+                obi_str = "[dim]-[/dim]"
             tox_str = (
                 f"[{'bold red' if tox_val > 0.65 else ('yellow' if tox_val > 0.45 else 'dim')}]{tox_val:.2f}[/]"
                 if tox_val is not None
@@ -415,6 +465,10 @@ def _build_risk_events_panel(data: dict[str, Any], *, max_rows: int = 8) -> Pane
             badge = "[cyan]TRAIL_SL[/cyan]"
         elif ev_type == "MACRO_BE_LOCK":
             badge = "[yellow]MACRO_BE[/yellow]"
+        elif ev_type == "CATALYST_GUARD":
+            badge = "[bold magenta]CAT_VETO[/bold magenta]"
+        elif ev_type == "CATALYST_BE_LOCK":
+            badge = "[magenta]CAT_BE[/magenta]"
         elif ev_type == "BETA_HEDGE":
             badge = "[magenta]BETA_HDG[/magenta]"
         elif ev_type == "CLOSED_WIN":
@@ -460,12 +514,13 @@ def _format_scan_state(m: dict[str, Any]) -> tuple[str, str, str, int, float]:
     st = str(m.get("scan_state") or "")
     htf_trend = str(m.get("htf_trend") or "")
     htf_adx = m.get("htf_adx")
+    adx_thr = float(m.get("adx_thr") or 20.0)
     flip_pct = m.get("flip_pct")
     note = str(m.get("note") or "").strip()
 
     if htf_trend and htf_adx is not None:
         adx_f = float(htf_adx)
-        if adx_f < 20.0:
+        if adx_f < adx_thr:
             htf_s = f"[dim]{htf_trend[:4]} {adx_f:.0f}[/dim]"
         elif htf_trend == "BULL":
             htf_s = f"[green]BULL {adx_f:.0f}[/green]"
@@ -484,6 +539,8 @@ def _format_scan_state(m: dict[str, Any]) -> tuple[str, str, str, int, float]:
     else:
         fl_s = f"[dim]{fl_f:.1f}%[/dim]"
 
+    if note == "CATALYST":
+        return htf_s, fl_s, "[bold magenta]🛡 CAT VETO[/bold magenta]", 1, fl_f
     if st == "IN_LONG":
         return htf_s, fl_s, "[bold green]● IN LONG[/bold green]", 0, fl_f
     if st == "IN_SHORT":
@@ -500,7 +557,7 @@ def _format_scan_state(m: dict[str, Any]) -> tuple[str, str, str, int, float]:
         lbl = f"[yellow]{note[:12]}[/yellow]" if note and note not in {"LONG", "SHORT", "FLAT"} else "[dim]MID-TREND[/dim]"
         return htf_s, fl_s, lbl, 3, -float(htf_adx or 0.0)
     if st == "CHOP":
-        return htf_s, fl_s, "[dim]CHOP(ADX<20)[/dim]", 4, fl_f
+        return htf_s, fl_s, f"[dim]CHOP(ADX<{adx_thr:.0f})[/dim]", 4, fl_f
     if note:
         return htf_s, fl_s, f"[yellow]{note[:12]}[/yellow]", 2, fl_f
     return htf_s, fl_s, "[dim]-[/dim]", 5, fl_f
@@ -559,32 +616,47 @@ def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13, f
     t.add_column("Behind-the-Scenes", no_wrap=True)
     t.add_column("Sprd", justify="right", no_wrap=True)
     t.add_column("OBI", justify="right", no_wrap=True)
+    t.add_column("OFI", justify="right", no_wrap=True)
     if full_width:
+        t.add_column("Hwk", justify="right", no_wrap=True)
         t.add_column("CVD", justify="right", no_wrap=True)
     t.add_column("Tox", justify="right", no_wrap=True)
     if full_width:
         t.add_column("LL", justify="right", no_wrap=True)
     t.add_column("F8h", justify="right", style="dim", no_wrap=True)
 
+    cat_vetoes = set((data.get("catalyst_guard") or {}).get("vetoed_symbols") or [])
+
     if enriched:
         for _, _, _, sym, m, htf_s, fl_s, state_s in enriched[:max_rows]:
+            if sym in cat_vetoes:
+                state_s = "[bold magenta]🛡 CAT VETO[/bold magenta]"
             sprd = f"{m['sprd']:.1f}" if "sprd" in m else "-"
             obi = m.get("obi") if "obi" in m else legacy_obi.get(sym)
             obi_s = f"[{'green' if obi > 0.15 else ('red' if obi < -0.15 else 'dim')}]{obi:+.2f}[/]" if obi is not None else "[dim]-[/dim]"
+            ofi = m.get("ofi")
+            ofi_s = f"[{'green' if ofi > 0.15 else ('red' if ofi < -0.15 else 'dim')}]{ofi:+.2f}[/]" if ofi is not None else "[dim]-[/dim]"
             tox = m.get("tox")
             tox_s = f"[{'bold red' if tox > 0.65 else ('yellow' if tox > 0.45 else 'dim')}]{tox:.2f}[/]" if tox is not None else "[dim]-[/dim]"
             f8h = funding_map.get(sym)
             f8h_s = f"{f8h:+.3f}%" if f8h is not None else "-"
             if full_width:
+                hwk = m.get("hawkes")
+                if m.get("hawkes_exh"):
+                    hwk_s = "[bold green]⚡EXH[/bold green]"
+                elif hwk is not None:
+                    hwk_s = f"[{'bold red' if hwk >= 2.5 else ('yellow' if hwk >= 1.5 else 'dim')}]{hwk:.2f}[/]"
+                else:
+                    hwk_s = "[dim]-[/dim]"
                 cvd = m.get("cvd")
                 cvd_s = f"{cvd:+.0f}" if cvd is not None else "-"
                 ll = m.get("ll")
                 ll_s = f"{ll:+.1f}" if ll is not None else "-"
-                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, cvd_s, tox_s, ll_s, f8h_s)
+                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, ofi_s, hwk_s, cvd_s, tox_s, ll_s, f8h_s)
             else:
-                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, tox_s, f8h_s)
+                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, ofi_s, tox_s, f8h_s)
     else:
-        t.add_row("[dim]No watchlist loaded[/dim]", *(["-"] * (9 if full_width else 7)))
+        t.add_row("[dim]No watchlist loaded[/dim]", *(["-"] * (11 if full_width else 8)))
     return Panel(t, border_style="cyan", padding=(0, 1))
 
 
@@ -680,15 +752,18 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
         fallback_lbl = _short_sid(str(data.get("active_strategy") or "multipod"))
         t.add_row(fallback_lbl, "0", "-", "-", "$0.00", "-", f"${report.total_commissions:.3f}")
 
-    # 2. 24h Equity Sparkline + Peak / MaxDD Summary
+    # 2. 24h Equity Sparkline + Authoritative All-Time Peak / DD + $250 Goal Progress
+    rrs = data.get("risk_runtime_state") or {}
     eq_txt = Text("\n24h Equity Curve: ", style="dim")
-    eq_txt.append(_sparkline(eq_series, width=36), style="cyan")
-    if eq_series:
-        peak = max(eq_series)
-        cur = eq_series[-1]
-        max_dd = max(((peak - v) / peak * 100.0) for v in eq_series) if peak > 0 else 0.0
-        eq_txt.append(f"\nPeak: ${peak:,.2f}  |  Now: ${cur:,.2f}  |  24h MaxDD: ", style="dim")
-        eq_txt.append(f"{max_dd:.2f}%", style="yellow" if max_dd >= 5.0 else "white")
+    eq_txt.append(_sparkline(eq_series, width=32), style="cyan")
+    cur_eq = eq_series[-1] if eq_series else float(report.latest_equity or 0.0)
+    auth_peak = max(float(rrs.get("peak_equity") or 0.0), max(eq_series) if eq_series else 0.0, cur_eq)
+    if auth_peak > 0:
+        cur_dd = max(0.0, (auth_peak - cur_eq) / auth_peak * 100.0)
+        eq_txt.append(f"\nPeak: ${auth_peak:,.2f} | Now: ${cur_eq:,.2f} | DD: ", style="dim")
+        eq_txt.append(f"{cur_dd:.2f}%", style="yellow" if cur_dd >= 5.0 else "white")
+        eq_txt.append(" | $250 Goal: ", style="dim")
+        eq_txt.append_text(_progress_bar(cur_eq, 250.0, width=8))
     else:
         eq_txt.append("\nPeak: N/A  |  Waiting for heartbeats...", style="dim")
 
@@ -704,12 +779,148 @@ def _build_scorecard_panel(data: dict[str, Any]) -> Panel:
             )
             ret_p = float(row.get("return_pct", 0.0))
             tr_c = int(row.get("trades", 0))
+            b_wt = row.get("bandit_mult")
+            wt_s = f"•{float(b_wt):.2f}x" if b_wt is not None else ""
             col = "green" if ret_p > 0 else ("red" if ret_p < 0 else "dim")
             if idx > 0:
                 eq_txt.append(" | ", style="dim")
-            eq_txt.append(f"{sid} {ret_p:+.1f}%({tr_c}t)", style=col)
+            eq_txt.append(f"{sid} {ret_p:+.1f}%({tr_c}t{wt_s})", style=col)
+
+    decay_state = data.get("alpha_decay_state") or {}
+    if isinstance(decay_state, dict):
+        throttled_syms = [
+            s.replace("USDT", "")
+            for s, info in (decay_state.get("symbols") or {}).items()
+            if isinstance(info, dict) and info.get("throttled")
+        ]
+        if throttled_syms:
+            eq_txt.append(f"\nCUSUM Throttled(25%): {', '.join(throttled_syms[:5])}", style="yellow")
 
     return Panel(Group(t, eq_txt), border_style="cyan", padding=(0, 1))
+
+
+def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
+    """View [4]: Deep Quant Intelligence (Student-t HMM, Cross-Exchange, Catalyst Guard & Thompson Bandit)."""
+    left_t = Table(title="HMM Regime Posterior, Cross-Exchange & Shields", expand=True, box=None, pad_edge=False, padding=(0, 1))
+    left_t.add_column("Signal / Layer", style="bold white", no_wrap=True)
+    left_t.add_column("Live Reading", no_wrap=True)
+    left_t.add_column("Quant Interpretation", style="dim")
+
+    reg = str(data.get("market_regime") or "UNKNOWN")
+    rp = data.get("regime_posterior") or {}
+    if rp:
+        left_t.add_row(
+            "Student-t HMM",
+            f"[cyan]TREND {float(rp.get('p_trend', 0)) * 100:.1f}%[/cyan] | "
+            f"[yellow]CHOP {float(rp.get('p_chop', 0)) * 100:.1f}%[/yellow] | "
+            f"[red]CASC {float(rp.get('p_cascade', 0)) * 100:.1f}%[/red]",
+            f"Vel:{float(rp.get('cascade_velocity', 0)):+.2f} Ent:{float(rp.get('entropy', 0)):.2f}",
+        )
+    else:
+        left_t.add_row("Market Regime", reg, "Waiting for HMM posterior heartbeat")
+
+    l2 = data.get("l2_telemetry") or {}
+    left_t.add_row(
+        "L2 OFI & Hawkes",
+        f"OBI:{float(l2.get('avg_obi', 0)):+.2f} | OFI:{float(l2.get('avg_ofi', 0)):+.2f} | Hwk:{float(l2.get('max_hawkes', 0)):.2f}",
+        "Pulls resting quotes if Hwk>=2.5 or adverse OFI>=0.70",
+    )
+
+    mi = data.get("market_intel") or {}
+    cx = mi.get("cross_exchange") if isinstance(mi.get("cross_exchange"), dict) else {}
+    dv = mi.get("dvol") if isinstance(mi.get("dvol"), dict) else {}
+    if cx:
+        eb = str(cx.get("eth_btc_regime") or "NEUTRAL")
+        left_t.add_row(
+            "ETH/BTC 4h Regime",
+            f"[{'green' if eb == 'ALT_SEASON' else ('yellow' if eb == 'BTC_DOMINANCE' else 'white')}]{eb}[/]",
+            "0.5x alt-LONG sizer active during BTC_DOMINANCE",
+        )
+        cbp = cx.get("coinbase_premium_bps")
+        if cbp is not None:
+            left_t.add_row("Coinbase Spot Prem", f"{float(cbp):+.2f} bps", "US institutional spot buying vs perp")
+        iv_slope = cx.get("btc_iv_term_slope")
+        skew_25 = cx.get("btc_put_call_skew_25d")
+        dvol_v = dv.get("dvol")
+        left_t.add_row(
+            "Deribit Options IV",
+            f"DVOL:{float(dvol_v):.1f}" if dvol_v else "DVOL:-",
+            f"7d-30d Slope:{float(iv_slope or 0):+.1f} | 25d Put Skew:{float(skew_25 or 0):+.1f}",
+        )
+        usdc = cx.get("usdc_peg")
+        fg = cx.get("fear_greed_value")
+        left_t.add_row(
+            "USDC Peg & F&G",
+            f"USDC:${float(usdc):.4f}" if usdc else "USDC:-",
+            f"Fear & Greed: {fg if fg is not None else '-'} ({cx.get('fear_greed_label') or '-'})",
+        )
+
+    macro = data.get("macro_shield") or {}
+    if isinstance(macro, dict):
+        m_st = "[bold yellow]BLACKOUT[/bold yellow]" if macro.get("blackout") else "[green]CLEAR[/green]"
+        nxt = (macro.get("next_event") or {}).get("name", "None")
+        mins = macro.get("minutes_to_next")
+        m_desc = f"Next: {nxt} ({int(float(mins)//60)}h{int(float(mins)%60):02d}m)" if mins is not None else "Calendar active"
+        left_t.add_row("Macro Event Shield", m_st, m_desc)
+
+    cat = data.get("catalyst_guard") or {}
+    if isinstance(cat, dict):
+        v_syms = cat.get("vetoed_symbols") or []
+        c_st = (
+            "[bold red]GLOBAL PAUSE[/bold red]"
+            if cat.get("global_pause")
+            else (f"[bold magenta]VETO({', '.join(v_syms)})[/bold magenta]" if v_syms else "[green]CLEAR[/green]")
+        )
+        left_t.add_row("Catalyst Veto Guard", c_st, f"Engine: {cat.get('model', 'deterministic_fallback')}")
+
+    right_t = Table(title="Thompson Sampling Bandit & Shadow Arena Pods", expand=True, box=None, pad_edge=False, padding=(0, 1))
+    right_t.add_column("Pod / Challenger", style="bold white", no_wrap=True)
+    right_t.add_column("Ret%", justify="right", no_wrap=True)
+    right_t.add_column("MaxDD", justify="right", no_wrap=True)
+    right_t.add_column("PF", justify="right", no_wrap=True)
+    right_t.add_column("Trd", justify="right", no_wrap=True)
+    right_t.add_column("Bandit Wt", justify="right", no_wrap=True)
+
+    bandit_map = {str(b.get("arm_id")): b for b in (data.get("bandit_summary") or []) if isinstance(b, dict)}
+    shadow_rows = data.get("shadow_leaderboard") or []
+    seen_arms: set[str] = set()
+    for r in shadow_rows:
+        aid = str(r.get("strategy_id", ""))
+        seen_arms.add(aid)
+        ret_p = float(r.get("return_pct", 0.0))
+        wt = float(r.get("bandit_mult") or (bandit_map.get(aid) or {}).get("multiplier") or 1.0)
+        rc = "green" if ret_p > 0 else ("red" if ret_p < 0 else "dim")
+        wc = "bold green" if wt >= 1.05 else ("yellow" if wt <= 0.90 else "cyan")
+        right_t.add_row(
+            aid[:22],
+            f"[{rc}]{ret_p:+.2f}%[/{rc}]",
+            f"{float(r.get('max_dd_pct', 0.0)):.1f}%",
+            f"{float(r.get('profit_factor', 0.0)):.2f}",
+            str(int(r.get("trades", 0))),
+            f"[{wc}]{wt:.2f}x[/{wc}]",
+        )
+    for aid, b in bandit_map.items():
+        if aid in seen_arms:
+            continue
+        wt = float(b.get("multiplier", 1.0))
+        wc = "bold green" if wt >= 1.05 else ("yellow" if wt <= 0.90 else "cyan")
+        right_t.add_row(
+            aid[:22],
+            f"[dim]{float(b.get('mean_bps', 0.0)):+.0f}bp/tr[/dim]",
+            "-",
+            f"W:{float(b.get('win_prob', 0.5)) * 100:.0f}%",
+            str(int(b.get("trades", 0))),
+            f"[{wc}]{wt:.2f}x[/{wc}]",
+        )
+    if not shadow_rows and not bandit_map:
+        right_t.add_row("[dim]No shadow/bandit telemetry yet[/dim]", "-", "-", "-", "-", "-")
+
+    pane = Layout(name="intel_body")
+    pane.split_row(
+        Layout(Panel(left_t, border_style="cyan", padding=(0, 1)), name="intel_left", ratio=3),
+        Layout(Panel(right_t, border_style="magenta", padding=(0, 1)), name="intel_right", ratio=2),
+    )
+    return pane
 
 
 def _build_footer(data: dict[str, Any], view_mode: str) -> Text:
@@ -717,7 +928,7 @@ def _build_footer(data: dict[str, Any], view_mode: str) -> Text:
     loc_str = datetime.now().strftime("%H:%M:%S Local")
     f = Text()
     f.append(f" {utc_str} | {loc_str} | StateDB: {data.get('db_last_write', 'N/A')}  |  ", style="dim")
-    for key, label in (("1", "Overview"), ("2", "Watchlist"), ("3", "Orders")):
+    for key, label in (("1", "Overview"), ("2", "Watchlist"), ("3", "Orders"), ("4", "Intel & Pods")):
         style = "bold black on cyan" if view_mode == key else "dim"
         f.append(f"[{key}] {label}", style=style)
         f.append("  ", style="dim")
@@ -766,6 +977,8 @@ def _render_dashboard(
         mid = Layout(name="body", ratio=1)
         mid.split_row(Layout(ord_panel, name="orders", ratio=1), Layout(risk_panel, name="risk", ratio=1))
         rows.append(mid)
+    elif view_mode == "4":
+        rows.append(Layout(_build_intel_and_pods_panel(data), name="body", ratio=1))
     else:
         pos_size = max(5, min(10, len(data["positions"]) + 4))
         rows.append(Layout(pos_panel, name="positions", size=pos_size))

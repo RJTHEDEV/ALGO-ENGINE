@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
                 key = _poll_key_nonblocking()
                 if key == "q":
                     break
-                if key in {"1", "2", "3"}:
+                if key in {"1", "2", "3", "4"}:
                     view_mode = key
                     if data is not None:
                         live.update(

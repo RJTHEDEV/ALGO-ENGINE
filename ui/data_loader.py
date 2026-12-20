@@ -135,8 +135,9 @@ async def _fetch_dashboard_data(
                 cur = await conn.execute(
                     "SELECT key, value_json FROM bot_state WHERE key IN "
                     "('risk_throttle', 'risk_runtime_state', 'l2_telemetry', 'exec_metrics', 'market_regime', "
-                    "'recent_events', 'meta_filter', 'active_drift', 'market_intel', 'macro_shield', "
-                    "'beta_hedge', 'shadow_leaderboard', 'active_strategy')"
+                    "'regime_posterior', 'recent_events', 'meta_filter', 'active_drift', 'market_intel', "
+                    "'macro_shield', 'catalyst_guard', 'beta_hedge', 'shadow_leaderboard', 'bandit_summary', "
+                    "'alpha_decay_state', 'active_strategy')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -220,10 +221,13 @@ async def _fetch_dashboard_data(
                                 )
                                 if len(b1) < 25 or len(b4) < 25:
                                     return w_entry.instrument.symbol, None
+                                is_v2 = "v2" in str(bot_kv.get("active_strategy") or "multipod_v2").lower()
                                 snap = compute_pair_scanner_snapshot(
                                     bars_to_dataframe(b1),
                                     bars_to_dataframe(b4),
                                     in_position_qty=pos_qty_map.get(w_entry.instrument.symbol, 0.0),
+                                    st_multiplier=3.5 if is_v2 else 2.5,
+                                    adx_threshold=28.0 if is_v2 else 20.0,
                                 )
                                 return w_entry.instrument.symbol, snap
                             except Exception:
@@ -286,13 +290,17 @@ async def _fetch_dashboard_data(
         "l2_telemetry": bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {},
         "exec_metrics": bot_kv.get("exec_metrics") if isinstance(bot_kv.get("exec_metrics"), dict) else {},
         "market_regime": str(bot_kv.get("market_regime") or ""),
+        "regime_posterior": bot_kv.get("regime_posterior") if isinstance(bot_kv.get("regime_posterior"), dict) else {},
         "recent_events": bot_kv.get("recent_events") if isinstance(bot_kv.get("recent_events"), list) else [],
         "meta_filter": bot_kv.get("meta_filter") if isinstance(bot_kv.get("meta_filter"), dict) else {},
         "active_drift": bot_kv.get("active_drift") if isinstance(bot_kv.get("active_drift"), list) else [],
         "market_intel": bot_kv.get("market_intel") if isinstance(bot_kv.get("market_intel"), dict) else {},
         "macro_shield": bot_kv.get("macro_shield") if isinstance(bot_kv.get("macro_shield"), dict) else {},
+        "catalyst_guard": bot_kv.get("catalyst_guard") if isinstance(bot_kv.get("catalyst_guard"), dict) else {},
         "beta_hedge": bot_kv.get("beta_hedge") if isinstance(bot_kv.get("beta_hedge"), dict) else {},
         "shadow_leaderboard": bot_kv.get("shadow_leaderboard") if isinstance(bot_kv.get("shadow_leaderboard"), list) else [],
+        "bandit_summary": bot_kv.get("bandit_summary") if isinstance(bot_kv.get("bandit_summary"), list) else [],
+        "alpha_decay_state": bot_kv.get("alpha_decay_state") if isinstance(bot_kv.get("alpha_decay_state"), dict) else {},
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,
     }

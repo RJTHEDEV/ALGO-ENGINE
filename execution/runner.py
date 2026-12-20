@@ -1512,10 +1512,15 @@ class LiveRunner:
                 live_l2 = 0
                 stale_l2 = 0
                 obis: list[float] = []
+                ofis: list[float] = []
+                hawkes_vals: list[float] = []
                 toxs: list[float] = []
                 lls: list[float] = []
                 per_sym_obi: dict[str, float] = {}
                 per_sym_matrix: dict[str, dict[str, Any]] = {}
+                is_v2_strat = "v2" in self._strategy.strategy_id.lower()
+                scan_st_mult = 3.5 if is_v2_strat else 2.5
+                scan_adx_thr = 28.0 if is_v2_strat else 20.0
                 for e in self._entries:
                     sm = self._streams.get(e.broker)
                     if sm is None:
@@ -1533,10 +1538,14 @@ class LiveRunner:
                         df_4h,
                         live_price=live_mid,
                         in_position_qty=pos_qty,
+                        st_multiplier=scan_st_mult,
+                        adx_threshold=scan_adx_thr,
                     )
 
+                    cat_veto, _ = self._catalyst_guard.is_entry_vetoed(sym)
                     row_info: dict[str, Any] = {
-                        "note": self._last_symbol_note.get(sym, ""),
+                        "note": "CATALYST" if cat_veto else self._last_symbol_note.get(sym, ""),
+                        "adx_thr": scan_adx_thr,
                     }
                     if scan_info is not None:
                         row_info.update(scan_info)
@@ -1546,6 +1555,8 @@ class LiveRunner:
                         else:
                             live_l2 += 1
                         obis.append(micro.obi)
+                        ofis.append(micro.ofi)
+                        hawkes_vals.append(micro.hawkes_intensity)
                         toxs.append(micro.toxicity_score)
                         lls.append(micro.lead_lag_dislocation_bps)
                         per_sym_obi[sym] = round(micro.obi, 3)
@@ -1553,13 +1564,16 @@ class LiveRunner:
                             {
                                 "sprd": round(micro.spread_bps, 2),
                                 "obi": round(micro.obi, 2),
+                                "ofi": round(micro.ofi, 2),
+                                "hawkes": round(micro.hawkes_intensity, 2),
+                                "hawkes_exh": bool(micro.hawkes_exhaustion),
                                 "cvd": round(micro.cvd, 1),
                                 "tox": round(micro.toxicity_score, 2),
                                 "ll": round(micro.lead_lag_dislocation_bps, 1),
                                 "stale": bool(micro.is_feed_stale),
                             }
                         )
-                    if len(row_info) > 1 or row_info.get("note"):
+                    if len(row_info) > 2 or row_info.get("note"):
                         per_sym_matrix[sym] = row_info
 
                 state_batch["l2_telemetry"] = {
@@ -1567,6 +1581,8 @@ class LiveRunner:
                     "total": len(self._entries),
                     "stale": stale_l2,
                     "avg_obi": round(sum(obis) / len(obis), 3) if obis else 0.0,
+                    "avg_ofi": round(sum(ofis) / len(ofis), 3) if ofis else 0.0,
+                    "max_hawkes": round(max(hawkes_vals), 2) if hawkes_vals else 0.0,
                     "avg_tox": round(sum(toxs) / len(toxs), 3) if toxs else 0.0,
                     "max_ll_bps": round(max(lls, key=abs), 2) if lls else 0.0,
                     "per_sym_obi": per_sym_obi,
