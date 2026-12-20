@@ -274,14 +274,24 @@ class LiquidationExhaustionStrategy(BaseStrategy):
     ) -> tuple[bool, str]:
         cfg = self._config
         if micro is not None:
+            # Never catch a falling knife while a self-exciting Hawkes waterfall is still accelerating
+            if micro.hawkes_intensity >= 2.50 and not micro.hawkes_exhaustion:
+                return False, ""
             est_liq_usd = max(micro.liquidation_usd_60s, abs(micro.liquidation_imbalance) * ref_price)
-            liq_cascade = micro.liquidation_imbalance < 0.0 and est_liq_usd >= cfg.min_liquidation_usd
+            liq_cascade = (
+                (micro.liquidation_imbalance < 0.0 and est_liq_usd >= cfg.min_liquidation_usd)
+                or micro.hawkes_exhaustion
+            )
             climax = liq_cascade or (vol_z >= cfg.volume_z_threshold)
             l2_absorption = (
                 micro.obi >= cfg.min_reversal_obi
+                or micro.ofi >= cfg.min_reversal_obi
                 or micro.micro_price_edge_bps >= cfg.min_micro_edge_bps
+                or micro.hawkes_exhaustion
             )
             if climax and l2_absorption:
+                if micro.hawkes_exhaustion:
+                    return True, "l2_hawkes_rollover"
                 return True, ("l2_liq_cascade" if liq_cascade else "l2_vol_climax")
             return False, ""
 
@@ -300,14 +310,23 @@ class LiquidationExhaustionStrategy(BaseStrategy):
     ) -> tuple[bool, str]:
         cfg = self._config
         if micro is not None:
+            if micro.hawkes_intensity >= 2.50 and not micro.hawkes_exhaustion:
+                return False, ""
             est_liq_usd = max(micro.liquidation_usd_60s, abs(micro.liquidation_imbalance) * ref_price)
-            liq_cascade = micro.liquidation_imbalance > 0.0 and est_liq_usd >= cfg.min_liquidation_usd
+            liq_cascade = (
+                (micro.liquidation_imbalance > 0.0 and est_liq_usd >= cfg.min_liquidation_usd)
+                or micro.hawkes_exhaustion
+            )
             climax = liq_cascade or (vol_z >= cfg.volume_z_threshold)
             l2_absorption = (
                 micro.obi <= -cfg.min_reversal_obi
+                or micro.ofi <= -cfg.min_reversal_obi
                 or micro.micro_price_edge_bps <= -cfg.min_micro_edge_bps
+                or micro.hawkes_exhaustion
             )
             if climax and l2_absorption:
+                if micro.hawkes_exhaustion:
+                    return True, "l2_hawkes_rollover"
                 return True, ("l2_liq_cascade" if liq_cascade else "l2_vol_climax")
             return False, ""
 

@@ -14,6 +14,7 @@ from typing import Any
 import pandas as pd
 
 from brokers.base import BaseBroker
+from data.ofi_hawkes import HawkesCascadeDetector, MultiLevelOFITracker
 from core.models import (
     AssetClass,
     Bar,
@@ -243,6 +244,8 @@ class MicrostructureTracker:
         self._latest_book: OrderBookSnapshot | None = None
         self._lead_lag_bps: float = 0.0
         self._is_feed_stale: bool = False
+        self._ofi_tracker = MultiLevelOFITracker(levels=self._obi_depth)
+        self._hawkes = HawkesCascadeDetector()
         self._state = MicrostructureState(symbol=symbol, timestamp_utc=utc_now())
 
     @property
@@ -255,6 +258,8 @@ class MicrostructureTracker:
 
     def set_feed_stale(self, stale: bool, now: datetime | None = None) -> MicrostructureState:
         self._is_feed_stale = stale
+        if stale:
+            self._ofi_tracker.reset()
         self._state = self._recompute(now or utc_now())
         return self._state
 
@@ -266,11 +271,21 @@ class MicrostructureTracker:
     def on_orderbook(self, snap: OrderBookSnapshot, *, is_stale: bool = False) -> MicrostructureState:
         self._latest_book = snap
         self._is_feed_stale = is_stale
+        if is_stale:
+            self._ofi_tracker.reset()
+        else:
+            self._ofi_tracker.update(snap)
         self._state = self._recompute(snap.timestamp_utc)
         return self._state
 
     def on_trade(self, tick: TradeTick) -> MicrostructureState:
         self._trades.append(tick)
+        self._hawkes.on_event(
+            tick.timestamp_utc,
+            notional_usd=tick.size * tick.price,
+            side=tick.side,
+            is_liquidation=tick.is_liquidation,
+        )
         if tick.side == Side.BUY:
             self._cur_bucket_buy += tick.size
         else:
@@ -334,6 +349,10 @@ class MicrostructureTracker:
             max(0.0, 0.45 * vpin + 0.20 * abs(obi) + 0.20 * lead_lag_component + 0.15 * liq_share),
         )
 
+        ofi_val = self._ofi_tracker.normalized_ofi
+        hawkes_lam = self._hawkes.intensity_at(ts)
+        hawkes_exh = self._hawkes.is_exhaustion_rollover(ts, ofi=ofi_val)
+
         return MicrostructureState(
             symbol=self.symbol,
             timestamp_utc=ts,
@@ -348,6 +367,9 @@ class MicrostructureTracker:
             book_slope=book_slope,
             liquidation_imbalance=liq_imb,
             liquidation_usd_60s=liq_usd,
+            ofi=ofi_val,
+            hawkes_intensity=hawkes_lam,
+            hawkes_exhaustion=hawkes_exh,
             is_feed_stale=self._is_feed_stale,
         )
 

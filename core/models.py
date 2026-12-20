@@ -556,6 +556,9 @@ class MicrostructureState:
     book_slope: float = 0.0  # Distance-weighted 20-level liquidity asymmetry in [-1, +1]
     liquidation_imbalance: float = 0.0  # Signed liquidation volume (buy_liq - sell_liq)
     liquidation_usd_60s: float = 0.0  # Rolling window USD forced-liquidation notional
+    ofi: float = 0.0  # Normalized Multi-Level Cont-Kukanov-Stoikov Order Flow Imbalance in [-1, +1]
+    hawkes_intensity: float = 0.0  # Self-exciting Hawkes cascade intensity lambda(t)
+    hawkes_exhaustion: bool = False  # True when a cascade peaked and rolled over with OFI absorption
     is_feed_stale: bool = False
 
     def __post_init__(self) -> None:

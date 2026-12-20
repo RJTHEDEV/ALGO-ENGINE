@@ -51,6 +51,17 @@ class MakerExecutionConfig(BaseModel):
         gt=0.0,
         description="Pull resting quote immediately if external reference venue moves against us by >= this bps.",
     )
+    max_adverse_ofi: float = Field(
+        default=0.70,
+        gt=0.0,
+        le=1.0,
+        description="Pull resting quote if multi-level CKS Order Flow Imbalance dumps against our side by >= this magnitude.",
+    )
+    max_hawkes_intensity: float = Field(
+        default=2.50,
+        gt=0.0,
+        description="Pull resting quote during an active self-exciting Hawkes liquidation cascade.",
+    )
     fallback_to_market_on_exit: bool = True
     fallback_to_market_on_entry: bool = False
     enable_expected_alpha_ioc: bool = Field(
@@ -155,6 +166,11 @@ class MakerOrderExecutor:
             )
             if adverse_ll >= self._config.max_adverse_lead_lag_bps:
                 return f"LEAD_LAG_PULL({adverse_ll:.1f}bps>={self._config.max_adverse_lead_lag_bps:.1f}bps)"
+            if micro.hawkes_intensity >= self._config.max_hawkes_intensity:
+                return f"HAWKES_CASCADE_PULL({micro.hawkes_intensity:.2f}>={self._config.max_hawkes_intensity:.2f})"
+            adverse_ofi = -micro.ofi if order.side == Side.BUY else micro.ofi
+            if adverse_ofi >= self._config.max_adverse_ofi:
+                return f"OFI_ADVERSE_PULL({adverse_ofi:.2f}>={self._config.max_adverse_ofi:.2f})"
 
         if book is not None and initial_queue_vol > 0.0 and self._config.min_queue_volume_ratio > 0.0:
             cur_vol = book.volume_at_price(order.side, quote_price)
