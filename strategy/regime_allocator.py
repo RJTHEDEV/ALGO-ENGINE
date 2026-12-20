@@ -11,12 +11,14 @@ Strictly decoupled from brokers/ and execution/.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
+
+from strategy.hmm_regime import HMMRegimePosterior, StudentTHMMRegimeFilter
 
 
 class MarketRegime(str, Enum):
@@ -27,13 +29,15 @@ class MarketRegime(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class RegimeAllocation:
-    """Classified market regime and normalized strategy sleeve weights (sum to 1.0)."""
+    """Classified market regime, posterior probabilities, and normalized sleeve weights (sum to 1.0)."""
 
     regime: MarketRegime
     weights: dict[str, float]
     realized_vol_ann: float
     spread_percentile: float
     oi_delta_pct: float
+    posterior: dict[str, float] = field(default_factory=dict)
+    cascade_velocity: float = 0.0
 
 
 class RegimeAllocatorConfig(BaseModel):
@@ -66,6 +70,16 @@ class RegimeAllocator:
     def __init__(self, config: RegimeAllocatorConfig | None = None, *, spread_history_len: int = 200) -> None:
         self._config = config or RegimeAllocatorConfig()
         self._spread_history: deque[float] = deque(maxlen=max(20, spread_history_len))
+        self._hmm = StudentTHMMRegimeFilter()
+        self._latest_posterior: HMMRegimePosterior | None = None
+
+    @property
+    def hmm(self) -> StudentTHMMRegimeFilter:
+        return self._hmm
+
+    @property
+    def latest_posterior(self) -> HMMRegimePosterior | None:
+        return self._latest_posterior
 
     @property
     def config(self) -> RegimeAllocatorConfig:
@@ -102,15 +116,44 @@ class RegimeAllocator:
             spread_pct >= cfg.cascade_spread_percentile
             and float(current_spread_bps) >= cfg.cascade_min_spread_bps
         )
-        if spread_cascade or oi_delta_pct <= cfg.cascade_oi_drop_pct:
-            regime = MarketRegime.LIQUIDITY_CASCADE
-            weights = self._normalize(cfg.weights_cascade)
-        elif realized_vol >= cfg.high_vol_threshold_ann:
-            regime = MarketRegime.TRENDING_HIGH_VOL
-            weights = self._normalize(cfg.weights_trending)
-        else:
-            regime = MarketRegime.MEAN_REVERTING_CHOP
-            weights = self._normalize(cfg.weights_chop)
+        vol_ratio = realized_vol / max(cfg.high_vol_threshold_ann, 1e-6)
+        spread_stress = (
+            (float(current_spread_bps) / max(cfg.cascade_min_spread_bps, 0.5))
+            if spread_cascade
+            else (0.35 * min(1.0, float(current_spread_bps) / max(cfg.cascade_min_spread_bps, 1.0)))
+        )
+        oi_stress = (
+            (oi_delta_pct / cfg.cascade_oi_drop_pct)
+            if (oi_delta_pct < 0.0 and cfg.cascade_oi_drop_pct < 0.0)
+            else 0.0
+        )
+
+        post = self._hmm.update(
+            vol_ratio=vol_ratio,
+            spread_stress=spread_stress,
+            oi_drop_stress=oi_stress,
+        )
+        self._latest_posterior = post
+
+        idx_to_regime = (
+            MarketRegime.MEAN_REVERTING_CHOP,
+            MarketRegime.TRENDING_HIGH_VOL,
+            MarketRegime.LIQUIDITY_CASCADE,
+        )
+        regime = idx_to_regime[post.dominant_index]
+
+        # Smooth posterior-expected sleeve allocation: E[w | y_{1:t}] = sum_k P(S_t = k) * w_k
+        w_chop = self._normalize(cfg.weights_chop)
+        w_trend = self._normalize(cfg.weights_trending)
+        w_casc = self._normalize(cfg.weights_cascade)
+        keys = set(w_chop) | set(w_trend) | set(w_casc)
+        blended = {
+            k: post.p_chop * w_chop.get(k, 0.0)
+            + post.p_trend * w_trend.get(k, 0.0)
+            + post.p_cascade * w_casc.get(k, 0.0)
+            for k in keys
+        }
+        weights = self._normalize(blended)
 
         return RegimeAllocation(
             regime=regime,
@@ -118,6 +161,8 @@ class RegimeAllocator:
             realized_vol_ann=realized_vol,
             spread_percentile=spread_pct,
             oi_delta_pct=oi_delta_pct,
+            posterior=post.to_dict(),
+            cascade_velocity=round(post.cascade_velocity, 4),
         )
 
     def classify(

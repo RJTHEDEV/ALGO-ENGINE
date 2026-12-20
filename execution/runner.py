@@ -375,6 +375,9 @@ class LiveRunner:
                 saved_bandit = await self._db.load_state("bandit_state")
                 if isinstance(saved_bandit, dict):
                     self._bandit.restore_state(saved_bandit)
+                saved_hmm = await self._db.load_state("hmm_regime_state")
+                if isinstance(saved_hmm, dict):
+                    self._regime_allocator.hmm.restore_state(saved_hmm)
             except Exception as exc:
                 logger.warning("Failed to restore persisted risk/SL state: %s", exc)
 
@@ -1544,6 +1547,8 @@ class LiveRunner:
                             spreads_by_symbol=univ_spreads,
                         )
                         state_batch["market_regime"] = reg.regime.value
+                        state_batch["regime_posterior"] = reg.posterior
+                        state_batch["hmm_regime_state"] = self._regime_allocator.hmm.export_state()
 
                 if self._recent_events:
                     state_batch["recent_events"] = list(self._recent_events)
