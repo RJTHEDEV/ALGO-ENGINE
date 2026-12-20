@@ -15,6 +15,7 @@ from typing import Any
 import pandas as pd
 
 from core.models import Bar, OrderBookSnapshot, Position, SignalAction
+from execution.bandit_allocator import DiscountedThompsonBandit
 from strategy.base import BaseStrategy
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ class ShadowArena:
         fee_bps: float = 2.0,
         slot_equity_pct: float = 0.90,
         max_open_positions: int = 3,
+        bandit: DiscountedThompsonBandit | None = None,
     ) -> None:
         self._accounts: dict[str, _ShadowAccount] = {
             s.strategy_id: _ShadowAccount(
@@ -85,6 +87,15 @@ class ShadowArena:
         self._slot_equity_pct = slot_equity_pct
         self._max_open_positions = max_open_positions
         self._latest_marks: dict[str, float] = {}
+        self._bandit: DiscountedThompsonBandit = bandit or DiscountedThompsonBandit(
+            [s.strategy_id for s in challengers]
+        )
+        for s in challengers:
+            self._bandit.register_arm(s.strategy_id)
+
+    @property
+    def bandit(self) -> DiscountedThompsonBandit:
+        return self._bandit
 
     @property
     def challenger_ids(self) -> list[str]:
@@ -121,6 +132,9 @@ class ShadowArena:
         acc.cash += net
         acc.total_fees += fee
         acc.closed_pnls.append(net)
+        entry_notional = abs(pos.quantity) * pos.avg_entry_price * pos.instrument.contract_multiplier
+        if entry_notional > 1e-8:
+            self._bandit.update(acc.strategy_id, net / entry_notional)
 
     def _step_account(
         self,
@@ -182,6 +196,11 @@ class ShadowArena:
 
     def leaderboard(self) -> list[dict[str, Any]]:
         """Return challenger scorecards sorted descending by return_pct."""
-        rows = [acc.summary(self._latest_marks) for acc in self._accounts.values()]
+        mults = self._bandit.deterministic_multipliers()
+        rows: list[dict[str, Any]] = []
+        for acc in self._accounts.values():
+            row = acc.summary(self._latest_marks)
+            row["bandit_mult"] = round(mults.get(acc.strategy_id, 1.0), 2)
+            rows.append(row)
         rows.sort(key=lambda r: (r["return_pct"], r["profit_factor"]), reverse=True)
         return rows

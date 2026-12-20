@@ -238,6 +238,11 @@ class LiveRunner:
                 LiquidationExhaustionStrategy(LiquidationExhaustionConfig(entry_timeframe="1h")),
             ]
         )
+        self._bandit = self._shadow_arena.bandit
+        self._bandit.register_arm(self._strategy.strategy_id)
+        for child_pod in getattr(self._strategy, "_pods", ()):
+            if hasattr(child_pod, "strategy_id"):
+                self._bandit.register_arm(child_pod.strategy_id)
         self._trailing_stop = TrailingStopManager(
             TrailingStopConfig(enabled=settings.trailing_stop_enabled)
         )
@@ -367,6 +372,9 @@ class LiveRunner:
                 saved_decay = await self._db.load_state("alpha_decay_state")
                 if isinstance(saved_decay, dict):
                     self._alpha_decay.restore_state(saved_decay)
+                saved_bandit = await self._db.load_state("bandit_state")
+                if isinstance(saved_bandit, dict):
+                    self._bandit.restore_state(saved_bandit)
             except Exception as exc:
                 logger.warning("Failed to restore persisted risk/SL state: %s", exc)
 
@@ -768,13 +776,15 @@ class LiveRunner:
         )
         if should_batch:
             micro_now = stream_mgr.get_microstructure(symbol)
+            pod_arm = str(signal_obj.metadata.get("pod_id") or signal_obj.strategy_id)
+            b_mult = self._bandit.deterministic_multiplier(pod_arm)
             return await self._batch_ranker.submit(
                 symbol=symbol,
                 bar=bar,
                 entry_df=entry_df,
                 signal_obj=signal_obj,
                 t_sig_ns=t_sig_ns,
-                score=score_entry_signal(signal_obj, micro_now),
+                score=score_entry_signal(signal_obj, micro_now, bandit_mult=b_mult),
                 execute_fn=self._execute_signal,
             )
 
@@ -1551,6 +1561,8 @@ class LiveRunner:
                     **self._beta_hedger.latest_snapshot.to_dict(),
                 }
                 state_batch["shadow_leaderboard"] = self._shadow_arena.leaderboard()
+                state_batch["bandit_state"] = self._bandit.export_state()
+                state_batch["bandit_summary"] = self._bandit.summary()
                 state_batch["alpha_decay_state"] = self._alpha_decay.export_state()
 
                 # 23-pair Cross-Market Breadth + cached Deribit Options DVOL + Tier 1/2 Cross-Exchange Intel

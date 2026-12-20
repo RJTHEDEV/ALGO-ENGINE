@@ -19,9 +19,14 @@ from core.models import Bar, MicrostructureState, OrderResult, Signal
 logger = logging.getLogger(__name__)
 
 
-def score_entry_signal(signal_obj: Signal, micro: MicrostructureState | None) -> tuple[float, float, float, float]:
-    """Return ``(meta_prob, -toxicity, -spread_bps, htf_adx)`` for descending rank ordering."""
-    meta_prob = float(signal_obj.metadata.get("meta_prob", 0.5))
+def score_entry_signal(
+    signal_obj: Signal,
+    micro: MicrostructureState | None,
+    *,
+    bandit_mult: float = 1.0,
+) -> tuple[float, float, float, float]:
+    """Return ``(meta_prob * bandit_mult, -toxicity, -spread_bps, htf_adx)`` for descending rank ordering."""
+    meta_prob = float(signal_obj.metadata.get("meta_prob", 0.5)) * max(0.1, float(bandit_mult))
     htf_adx = float(signal_obj.metadata.get("htf_adx", 0.0))
     tox = micro.toxicity_score if micro is not None else 0.0
     sprd = micro.spread_bps if micro is not None else 0.0

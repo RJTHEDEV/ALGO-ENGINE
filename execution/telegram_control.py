@@ -768,11 +768,12 @@ class TelegramController:
         if arena is not None:
             lb = arena.leaderboard()
             if lb:
-                tbl = ["CHALLENGER         RET%    DD%    PF  TRD", "-----------------------------------------"]
+                tbl = ["CHALLENGER         RET%    DD%    PF   WT", "-----------------------------------------"]
                 for r in lb:
                     sid = str(r["strategy_id"])[:16]
+                    b_wt = float(r.get("bandit_mult", 1.0))
                     tbl.append(
-                        f"{sid:<16} {r['return_pct']:>+6.2f}% {r['max_dd_pct']:>5.1f}% {r['profit_factor']:>5.2f} {r['trades']:>4d}"
+                        f"{sid:<16} {r['return_pct']:>+6.2f}% {r['max_dd_pct']:>5.1f}% {r['profit_factor']:>5.2f} {b_wt:>4.2f}x"
                     )
                 lines.append(f"<pre>{html.escape(chr(10).join(tbl))}</pre>")
             else:
