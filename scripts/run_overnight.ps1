@@ -11,6 +11,7 @@ param(
     [ValidateSet("multipod", "supertrend", "chandelier", "ensemble", "liq_sniper", "microflow", "mtf", "pullback", "starter")]
     [string]$Strategy = "multipod",
     [switch]$NoMaker,
+    [switch]$MetaFilter,
     [switch]$NoAutoRestart,
     [int]$RestartDelaySeconds = 15
 )
@@ -32,7 +33,7 @@ public static class PowerUtil {
 
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host " Algo-Engine 24/7 Launcher (Sleep Prevention: ON | Auto-Restart: $(-not $NoAutoRestart))" -ForegroundColor Cyan
-Write-Host " Mode: $Mode | Strategy: $Strategy | Maker: $(-not $NoMaker)" -ForegroundColor Cyan
+Write-Host " Mode: $Mode | Strategy: $Strategy | Maker: $(-not $NoMaker) | Meta: $([bool]$MetaFilter)" -ForegroundColor Cyan
 Write-Host " Logs: logs\algo_engine.log | Press Ctrl+C for graceful shutdown" -ForegroundColor Cyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 
@@ -56,6 +57,11 @@ try {
         $argsList = @("main.py", "--mode", $Mode, "--strategy", $Strategy)
         if ($NoMaker) {
             $argsList += "--taker"
+        }
+        if ($MetaFilter) {
+            $argsList += "--meta-filter"
+        } else {
+            $argsList += "--no-meta-filter"
         }
 
         if ($liveConfirmed) {

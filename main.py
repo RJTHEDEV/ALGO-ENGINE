@@ -73,8 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--meta-filter",
         action="store_true",
-        default=True,
-        help="Wrap active strategy with the OOS-validated Meta-Labeling chop filter (enabled by default).",
+        default=False,
+        help="Wrap active strategy with the optional Meta-Labeling chop filter (default OFF for 3-year-validated MultiPod v2).",
     )
     parser.add_argument(
         "--no-meta-filter",
