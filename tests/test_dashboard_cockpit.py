@@ -136,7 +136,16 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
             unrealized_pnl=0.52,
             stop_loss=0.2280,  # Profit-locked past entry -> BE✓
             liq_price=0.4760,
-        )
+        ),
+        Position(
+            instrument=Instrument(symbol="POWERUSDT", exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP),
+            quantity=44.0,
+            avg_entry_price=0.1263,
+            market_price=0.1290,
+            unrealized_pnl=0.12,
+            stop_loss=0.1210,
+            liq_price=None,  # <1.0x Cross-Margin -> renders SAFE
+        ),
     ]
     data["pending_orders_count"] = 2
 
@@ -162,6 +171,7 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
     assert "Amends:4" in output
     assert "Pulls:2" in output
     assert "BE✓" in output
+    assert "SAFE" in output
     assert "Watchlist Microstructure Matrix" in output
     assert "Strategy Scorecard" in output
     assert "MultiPod+Meta" in output

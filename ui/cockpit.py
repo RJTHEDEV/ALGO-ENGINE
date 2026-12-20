@@ -344,7 +344,7 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
     t.add_column("Mark", justify="right", no_wrap=True)
     t.add_column("Notional(%Eq)", justify="right", no_wrap=True)
     t.add_column("SL (Dist / $Risk)", justify="right", no_wrap=True)
-    t.add_column("Liq", justify="right", style="dim", no_wrap=True)
+    t.add_column("Liq", justify="right", no_wrap=True)
     t.add_column("Age/F8h", justify="right", style="dim", no_wrap=True)
     t.add_column("UPL", justify="right", no_wrap=True)
     t.add_column("OBI/OFI", justify="right", no_wrap=True)
@@ -398,6 +398,17 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
             f8h = funding_map.get(sym_full)
             age_fund = f"{_fmt_age(p.updated_at)}/{f8h:+.3f}%" if f8h is not None else _fmt_age(p.updated_at)
 
+            if p.liq_price and p.liq_price > 0:
+                liq_dist = (
+                    abs(p.market_price - p.liq_price) / p.market_price * 100.0
+                    if p.market_price > 0
+                    else 99.0
+                )
+                liq_col = "bold red" if liq_dist < 8.0 else ("yellow" if liq_dist < 18.0 else "dim")
+                liq_str = f"[{liq_col}]{_fmt_price(p.liq_price)}[/{liq_col}]"
+            else:
+                liq_str = "[green]SAFE[/green]"
+
             row_style = "on grey15" if ((tox_val is not None and tox_val > 0.65) or dist_pct < 0.8) else ""
             t.add_row(
                 sym_short,
@@ -407,7 +418,7 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
                 _fmt_price(p.market_price),
                 f"${notional:,.1f}({eq_share:.0f}%)",
                 sl_str,
-                _fmt_price(p.liq_price),
+                liq_str,
                 age_fund,
                 f"[{p_col}]${p.unrealized_pnl:+.2f}({pnl_pct:+.1f}%)[/{p_col}]",
                 obi_str,
