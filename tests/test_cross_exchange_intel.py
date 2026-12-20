@@ -64,3 +64,6 @@ def test_snapshot_alerts_and_live_smoke_non_fatal() -> None:
     assert dom_snap.alt_long_size_multiplier("SOLUSDT", Side.BUY) == 0.5
     assert dom_snap.alt_long_size_multiplier("SOLUSDT", Side.SELL) == 1.0
     assert dom_snap.alt_long_size_multiplier("BTCUSDT", Side.BUY) == 1.0
+    assert dom_snap.options_stress_size_multiplier() == 1.0
+    stress_snap = CrossExchangeIntelSnapshot(timestamp_utc=NOW, deribit_term_slope=5.0)
+    assert stress_snap.options_stress_size_multiplier() == 0.65

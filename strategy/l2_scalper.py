@@ -29,7 +29,17 @@ class L2MakerScalperConfig(BaseModel):
     htf_ema_fast: int = Field(default=8, ge=2)
     htf_ema_slow: int = Field(default=21, ge=4)
     obi_threshold: float = Field(default=0.30, gt=0.0, le=1.0)
-    obi_exit_flip: float = Field(default=0.25, gt=0.0, le=1.0)
+    obi_exit_flip: float = Field(default=0.45, gt=0.0, le=1.0)
+    min_hold_seconds: float = Field(
+        default=120.0,
+        ge=0.0,
+        description="Minimum hold duration before allowing soft OBI-flip exit (SL/TP always fire immediately).",
+    )
+    entry_cooldown_seconds: float = Field(
+        default=300.0,
+        ge=0.0,
+        description="Cooldown period per symbol after closing before allowing a new scalp entry.",
+    )
     min_lead_lag_bps: float = Field(
         default=3.0,
         ge=0.0,
@@ -47,6 +57,7 @@ class L2MakerScalperStrategy(BaseStrategy):
     def __init__(self, config: L2MakerScalperConfig | None = None) -> None:
         self._config = config or L2MakerScalperConfig()
         self._latest_micro: dict[str, MicrostructureState] = {}
+        self._last_exit_ts: dict[str, object] = {}
 
     @property
     def strategy_id(self) -> str:
@@ -109,9 +120,40 @@ class L2MakerScalperStrategy(BaseStrategy):
         close = float(ltf["close"].iloc[-1])
         ts = state.timestamp_utc
         pos_qty = current_position.quantity if current_position is not None else 0.0
+        entry_px = current_position.avg_entry_price if current_position is not None else 0.0
+        hold_s = (
+            (ts - current_position.updated_at).total_seconds()
+            if (current_position is not None and current_position.updated_at is not None)
+            else 9e9
+        )
 
-        # Early exit if order-book imbalance violently flips against open scalp
-        if pos_qty > 0 and state.obi <= -cfg.obi_exit_flip:
+        # 1. Protective SL / TP exits always fire immediately (no min-hold delay)
+        if pos_qty > 0 and entry_px > 0:
+            if close <= entry_px * (1.0 - cfg.sl_pct) or close >= entry_px * (1.0 + cfg.tp_pct):
+                self._last_exit_ts[sym] = ts
+                return Signal(
+                    strategy_id=self.strategy_id,
+                    instrument=instrument,
+                    action=SignalAction.FLAT,
+                    timestamp=ts,
+                    entry_price=close,
+                    metadata={"reason": "l2_scalp_sl_tp_long"},
+                )
+        if pos_qty < 0 and entry_px > 0:
+            if close >= entry_px * (1.0 + cfg.sl_pct) or close <= entry_px * (1.0 - cfg.tp_pct):
+                self._last_exit_ts[sym] = ts
+                return Signal(
+                    strategy_id=self.strategy_id,
+                    instrument=instrument,
+                    action=SignalAction.FLAT,
+                    timestamp=ts,
+                    entry_price=close,
+                    metadata={"reason": "l2_scalp_sl_tp_short"},
+                )
+
+        # 2. Early exit if order-book imbalance strongly flips against open scalp (after min hold)
+        if pos_qty > 0 and hold_s >= cfg.min_hold_seconds and state.obi <= -cfg.obi_exit_flip:
+            self._last_exit_ts[sym] = ts
             return Signal(
                 strategy_id=self.strategy_id,
                 instrument=instrument,
@@ -120,7 +162,8 @@ class L2MakerScalperStrategy(BaseStrategy):
                 entry_price=close,
                 metadata={"reason": "l2_scalp_obi_flip_long", "obi": state.obi},
             )
-        if pos_qty < 0 and state.obi >= cfg.obi_exit_flip:
+        if pos_qty < 0 and hold_s >= cfg.min_hold_seconds and state.obi >= cfg.obi_exit_flip:
+            self._last_exit_ts[sym] = ts
             return Signal(
                 strategy_id=self.strategy_id,
                 instrument=instrument,
@@ -131,6 +174,10 @@ class L2MakerScalperStrategy(BaseStrategy):
             )
 
         if pos_qty != 0.0 or state.toxicity_score >= cfg.max_entry_toxicity:
+            return None
+
+        last_exit = self._last_exit_ts.get(sym)
+        if last_exit is not None and (ts - last_exit).total_seconds() < cfg.entry_cooldown_seconds:
             return None
 
         # Cross-venue lead-lag confirmation (if external feed is live; 0.0 = offline replay bypass)

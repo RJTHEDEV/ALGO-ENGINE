@@ -64,6 +64,12 @@ class CrossExchangeIntelSnapshot:
             return 0.5
         return 1.0
 
+    def options_stress_size_multiplier(self) -> float:
+        """Defensive 0.65x scale during Deribit IV backwardation or heavy put/call crash-hedge skew."""
+        if self.options_stress:
+            return 0.65
+        return 1.0
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "timestamp_utc": self.timestamp_utc.isoformat(),

@@ -65,9 +65,17 @@ def test_l2_maker_scalper_respects_lead_lag_toxicity_and_emits_asymmetric_tp_sl(
     assert sig.take_profit == pytest.approx(sig.entry_price * 1.007)
     assert sig.stop_loss_price == pytest.approx(sig.entry_price * (1.0 - 0.0035))
 
-    # 4. Open long exits immediately if OBI flips sharply negative
-    open_pos = Position(instrument=inst, quantity=1.0, avg_entry_price=sig.entry_price, market_price=sig.entry_price)
-    flip_state = MicrostructureState(symbol="SOLUSDT", timestamp_utc=ts, obi=-0.40, cvd=-50.0, toxicity_score=0.40)
+    # 4. Open long holds against weak/early OBI noise, then exits on strong flip after min_hold_seconds
+    open_pos = Position(
+        instrument=inst,
+        quantity=1.0,
+        avg_entry_price=sig.entry_price,
+        market_price=sig.entry_price,
+        updated_at=ts - timedelta(seconds=180),
+    )
+    weak_flip = MicrostructureState(symbol="SOLUSDT", timestamp_utc=ts, obi=-0.40, cvd=-50.0, toxicity_score=0.40)
+    assert strat.on_microstructure(inst, weak_flip, {"5m": df}, open_pos) is None
+    flip_state = MicrostructureState(symbol="SOLUSDT", timestamp_utc=ts, obi=-0.50, cvd=-50.0, toxicity_score=0.40)
     exit_sig = strat.on_microstructure(inst, flip_state, {"5m": df}, open_pos)
     assert exit_sig is not None and exit_sig.action == SignalAction.FLAT
 

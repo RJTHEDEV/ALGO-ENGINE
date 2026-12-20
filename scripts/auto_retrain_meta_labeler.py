@@ -36,7 +36,7 @@ from risk.manager import RiskConfig, RiskManager
 from strategy.crypto_algos import SupertrendADXConfig, SupertrendADXStrategy
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.meta_labeler import MetaLabelerModel, extract_meta_features, extract_meta_features_v2
-from strategy.multi_pod import MultiPodStrategy
+from strategy.multi_pod import ADXGatedStrategy, MultiPodStrategy
 
 
 def purged_kfold_splits(
@@ -112,14 +112,27 @@ def _collect_entry_trades(args_tuple: tuple[WatchlistEntry, Path, bool, str]) ->
     deriv_df = pd.read_parquet(deriv_path).sort_values("timestamp") if (use_v2 and deriv_path.exists()) else None
 
     bars = store.load_bars(e.instrument, e.timeframe)
-    st_pod = SupertrendADXStrategy(
-        SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=2.5, adx_threshold=20.0)
-    )
-    if strat_mode == "multipod":
-        ch_pod = ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe=e.timeframe, trend_timeframe="4h"))
-        strat: Any = MultiPodStrategy([st_pod, ch_pod], strategy_id="multipod_st_chand")
+    if strat_mode == "multipod_v2":
+        st_pod = SupertrendADXStrategy(
+            SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=3.5, adx_threshold=28.0)
+        )
+        ch_pod = ADXGatedStrategy(
+            ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe=e.timeframe, trend_timeframe="4h")),
+            min_htf_adx=28.0,
+            entry_tf=e.timeframe,
+            trend_tf="4h",
+        )
+        strat: Any = MultiPodStrategy([st_pod, ch_pod], strategy_id="multipod_v2")
+    elif strat_mode == "multipod":
+        st_pod = SupertrendADXStrategy(
+            SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=2.5, adx_threshold=20.0)
+        )
+        ch_pod_raw = ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe=e.timeframe, trend_timeframe="4h"))
+        strat = MultiPodStrategy([st_pod, ch_pod_raw], strategy_id="multipod_st_chand")
     else:
-        strat = st_pod
+        strat = SupertrendADXStrategy(
+            SupertrendADXConfig(entry_timeframe=e.timeframe, trend_timeframe="4h", st_multiplier=2.5, adx_threshold=20.0)
+        )
     rm = RiskManager(RiskConfig(max_daily_drawdown_pct=0.50, max_position_equity_pct=0.90))
     cfg = BacktestConfig(
         initial_capital=1_000.0,
@@ -192,7 +205,7 @@ def main() -> int:
     parser.add_argument("--watchlist", type=Path, default=Path("config/watchlist.yaml"))
     parser.add_argument("--parquet-dir", type=Path, default=Path("data_store/parquet"))
     parser.add_argument("--weights", type=Path, default=Path("config/meta_labeler_weights.json"))
-    parser.add_argument("--strategy", choices=["multipod", "supertrend"], default="multipod")
+    parser.add_argument("--strategy", choices=["multipod_v2", "multipod", "supertrend"], default="multipod_v2")
     parser.add_argument("--min-prob", type=float, default=0.38)
     parser.add_argument("--promote", action="store_true", help="Promote challenger weights if strictly better OOS.")
     args = parser.parse_args()
