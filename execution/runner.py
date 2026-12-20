@@ -51,6 +51,7 @@ from execution.telemetry import ExecutionMetricsTracker, TelemetryAnalyzer
 from execution.trailing_stop import TrailingStopConfig, TrailingStopManager
 from risk.alpha_decay import CUSUMAlphaDecayGuard
 from risk.beta_hedge import BetaHedgeConfig, PortfolioBetaHedger
+from risk.catalyst_guard import CatalystGuard
 from risk.macro_shield import MacroEventShield
 from risk.manager import RiskDecision, RiskManager
 from risk.pipeline import OrderSizingPipeline
@@ -214,6 +215,7 @@ class LiveRunner:
         stat_arb_pod: Any | None = None,
         shadow_arena: ShadowArena | None = None,
         alpha_decay_guard: CUSUMAlphaDecayGuard | None = None,
+        catalyst_guard: CatalystGuard | None = None,
     ) -> None:
         if brokers:
             self._brokers: dict[str, BaseBroker] = {k.lower(): v for k, v in brokers.items()}
@@ -292,6 +294,12 @@ class LiveRunner:
         self._market_breadth: MarketBreadthSnapshot | None = None
         self._macro_shield: MacroEventShield = MacroEventShield.from_yaml(Path("config/macro_events.yaml"))
         self._macro_locked_events: set[str] = set()
+        self._catalyst_guard: CatalystGuard = catalyst_guard or CatalystGuard(
+            watchlist_symbols=list(self._symbol_to_entry.keys()),
+            enabled=settings.catalyst_guard_enabled,
+            gemini_api_key=settings.gemini_api_key.get_secret_value(),
+            model=settings.catalyst_guard_model,
+        )
         self._beta_hedger: PortfolioBetaHedger = PortfolioBetaHedger(
             risk_manager,
             BetaHedgeConfig(
@@ -767,6 +775,11 @@ class LiveRunner:
                 self._last_symbol_note[symbol] = "MACRO"
                 logger.info("%s: skipping %s %s signal.", macro_reason, signal_obj.action.value, symbol)
                 return None
+            cat_vetoed, cat_reason = self._catalyst_guard.is_entry_vetoed(symbol, utc_now())
+            if cat_vetoed:
+                self._last_symbol_note[symbol] = "CATALYST"
+                logger.warning("%s: vetoing %s %s entry.", cat_reason, signal_obj.action.value, symbol)
+                return None
         t_sig_ns = time.perf_counter_ns()
         self._metrics.record_tick_to_signal((t_sig_ns - t0_ns) / 1_000_000.0)
 
@@ -1234,6 +1247,49 @@ class LiveRunner:
                 await self._alerter.send("TRAILING_SL", f"{symbol} {detail}")
         self._macro_locked_events.add(ev_key)
 
+    async def _refresh_and_apply_catalyst_guard(self) -> None:
+        """Poll exchange announcements (5m cached TTL) and tighten profitable SLs to breakeven on risk alerts."""
+        new_alerts = await self._catalyst_guard.refresh()
+        for alert in new_alerts:
+            msg = (
+                f"CatalystGuard [{alert.category} sev={alert.severity} -> {alert.recommended_action}] "
+                f"syms={alert.affected_symbols}: {alert.rationale}"
+            )
+            logger.warning(msg)
+            self._recent_events.appendleft(
+                {
+                    "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                    "type": "CATALYST_GUARD",
+                    "symbol": ",".join(alert.affected_symbols)[:12] or "ALL",
+                    "detail": f"{alert.category}->{alert.recommended_action}",
+                }
+            )
+            await self._alerter.send("CATALYST_GUARD", msg)
+
+        if not self._positions:
+            return
+        for symbol, pos in list(self._positions.items()):
+            if pos.is_flat or symbol in self._inflight_orders:
+                continue
+            entry = self._symbol_to_entry.get(symbol)
+            if entry is None:
+                continue
+            broker = self._brokers.get(entry.broker)
+            stream_mgr = self._streams.get(entry.broker)
+            if broker is None or not hasattr(broker, "modify_position_sl"):
+                continue
+            book = stream_mgr.get_orderbook(symbol) if stream_mgr is not None else None
+            mark = book.mid_price if (book is not None and book.mid_price > 0) else pos.market_price
+            new_sl, reason = self._catalyst_guard.breakeven_stop_for(pos, mark)
+            if new_sl is not None and await broker.modify_position_sl(entry.instrument, new_sl):
+                prev = pos.stop_loss
+                pos.stop_loss = new_sl
+                detail = f"{prev} -> {new_sl} ({reason})"
+                self._recent_events.appendleft(
+                    {"ts": utc_now().strftime("%Y-%m-%d %H:%M"), "type": "CATALYST_BE_LOCK", "symbol": symbol, "detail": detail}
+                )
+                await self._alerter.send("TRAILING_SL", f"{symbol} {detail}")
+
     async def _evaluate_beta_hedge(self) -> OrderResult | None:
         """Evaluate BTCUSDT crash-beta overlay hedge; every order is gated by RiskManager inside the hedger."""
         broker = self._brokers.get("bybit")
@@ -1426,6 +1482,10 @@ class LiveRunner:
                 await self._apply_macro_breakeven_locks()
             except Exception as exc:
                 logger.debug("Macro breakeven lock skipped: %s", exc)
+            try:
+                await self._refresh_and_apply_catalyst_guard()
+            except Exception as exc:
+                logger.debug("Catalyst guard refresh skipped: %s", exc)
             if self._stat_arb_pod is not None and not self._entries_paused:
                 await self._evaluate_stat_arb_pod()
             if self._beta_hedger.config.enabled:
@@ -1560,6 +1620,7 @@ class LiveRunner:
                     "tg_enabled": bool(self._telegram_controller.enabled),
                 }
                 state_batch["macro_shield"] = self._macro_shield.status()
+                state_batch["catalyst_guard"] = self._catalyst_guard.status()
                 state_batch["active_strategy"] = self._strategy.strategy_id
                 state_batch["beta_hedge"] = {
                     "enabled": self._beta_hedger.config.enabled,

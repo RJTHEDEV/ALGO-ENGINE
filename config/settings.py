@@ -166,6 +166,20 @@ class Settings(BaseSettings):
         description="Optional external dead-man's-switch URL (e.g. Healthchecks.io) pinged on healthy heartbeats.",
     )
 
+    # --- Optional Gemini Structured-Output Catalyst & Black-Swan Veto Guard (Step 6) ---
+    gemini_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Optional Gemini API key for structured-output black-swan announcement vetoing.",
+    )
+    catalyst_guard_enabled: bool = Field(
+        default=True,
+        description="Poll public exchange announcements for delistings, exploits, or halts (veto/BE-lock only).",
+    )
+    catalyst_guard_model: str = Field(
+        default="gemini-3.5-flash-lite",
+        description="Gemini Interactions API model used for structured announcement risk classification.",
+    )
+
     @property
     def is_live(self) -> bool:
         """True only when live trading is both enabled and explicitly confirmed."""
