@@ -115,3 +115,31 @@ def test_chandelier_never_emits_inverted_stop_loss_after_wick() -> None:
     sig = strat.on_bars(_inst(), {"1h": df_1h})
     if sig is not None and sig.action == SignalAction.LONG:
         assert sig.stop_loss_price is not None and sig.stop_loss_price < sig.entry_price
+
+
+def test_adx_gated_strategy_blocks_chop_entries_but_allows_exits() -> None:
+    import numpy as np
+    from strategy.multi_pod import ADXGatedStrategy
+
+    t0 = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    n = 40
+    # Flat oscillating 4h bars -> very low ADX (< 28)
+    closes = np.array([100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(n)])
+    df_4h = pd.DataFrame(
+        {
+            "timestamp": [t0 + timedelta(hours=4 * i) for i in range(n)],
+            "open": closes,
+            "high": closes + 0.3,
+            "low": closes - 0.3,
+            "close": closes,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    stub = _StubPod("chand", next_action=SignalAction.LONG, conf=0.8)
+    gated = ADXGatedStrategy(stub, min_htf_adx=28.0, entry_tf="1h", trend_tf="4h")
+    assert gated.on_bars(_inst(), {"1h": _df(), "4h": df_4h}) is None
+
+    # FLAT exits must never be blocked even in chop
+    stub.next_action = SignalAction.FLAT
+    exit_sig = gated.on_bars(_inst(), {"1h": _df(), "4h": df_4h})
+    assert exit_sig is not None and exit_sig.action == SignalAction.FLAT

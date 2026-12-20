@@ -26,7 +26,7 @@ from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
 from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
 from strategy.microstructure_flow import MicrostructureFlowConfig, MicrostructureFlowStrategy
 from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakoutStrategy
-from strategy.multi_pod import MultiPodStrategy
+from strategy.multi_pod import ADXGatedStrategy, MultiPodStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
 
 StrategyFactory = Callable[[str, str, float, dict[str, Any]], BaseStrategy]
@@ -192,16 +192,16 @@ def _make_liq_sniper(tf: str, _trend_tf: str, risk: float, params: dict[str, Any
 
 @register_strategy("multipod")
 def _make_multipod(tf: str, trend_tf: str, _risk: float, params: dict[str, Any]) -> BaseStrategy:
-    """Multi-Pod coordinator pairing Supertrend+ADX and ChandelierTrend (with per-symbol pod ownership)."""
+    """MultiPod v2 coordinator pairing Supertrend(3.5, ADX>=28) and ADX-gated ChandelierTrend."""
     st_pod = SupertrendADXStrategy(
         SupertrendADXConfig(
             entry_timeframe=tf,
             trend_timeframe=trend_tf,
-            st_multiplier=float(params.get("st_multiplier", 2.5)),
-            adx_threshold=float(params.get("adx_threshold", 20.0)),
+            st_multiplier=float(params.get("st_multiplier", 3.5)),
+            adx_threshold=float(params.get("adx_threshold", 28.0)),
         )
     )
-    ch_pod = ChandelierTrendStrategy(
+    ch_raw = ChandelierTrendStrategy(
         ChandelierTrendConfig(
             entry_timeframe=tf,
             trend_timeframe=trend_tf,
@@ -210,6 +210,12 @@ def _make_multipod(tf: str, trend_tf: str, _risk: float, params: dict[str, Any])
             entry_atr_mult=float(params.get("entry_atr_mult", 1.5)),
             chandelier_mult=float(params.get("chandelier_mult", 3.0)),
         )
+    )
+    ch_adx_min = float(params.get("chandelier_adx_min", 28.0))
+    ch_pod: BaseStrategy = (
+        ADXGatedStrategy(ch_raw, min_htf_adx=ch_adx_min, entry_tf=tf, trend_tf=trend_tf)
+        if ch_adx_min > 0
+        else ch_raw
     )
     return MultiPodStrategy(
         [st_pod, ch_pod],

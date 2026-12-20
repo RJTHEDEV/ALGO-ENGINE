@@ -18,6 +18,60 @@ import pandas as pd
 
 from core.models import Instrument, Position, Signal, SignalAction
 from strategy.base import BaseStrategy
+from strategy.crypto_algos import _fast_std_df, _resample_ohlcv, compute_adx_series
+
+
+class ADXGatedStrategy(BaseStrategy):
+    """Wraps any entry strategy with a strict HTF ADX chop filter (never blocks FLAT/EXIT)."""
+
+    def __init__(
+        self,
+        inner: BaseStrategy,
+        *,
+        min_htf_adx: float = 28.0,
+        entry_tf: str = "1h",
+        trend_tf: str = "4h",
+    ) -> None:
+        self._inner = inner
+        self._min_adx = min_htf_adx
+        self._entry_tf = entry_tf
+        self._trend_tf = trend_tf
+
+    @property
+    def strategy_id(self) -> str:
+        return f"{self._inner.strategy_id}_adx{int(self._min_adx)}"
+
+    @property
+    def timeframes(self) -> tuple[str, ...]:
+        return self._inner.timeframes
+
+    @property
+    def lookback_bars(self) -> int:
+        return self._inner.lookback_bars
+
+    def update_microstructure(self, symbol: str, state: object, mark_price: float | None = None) -> None:
+        if hasattr(self._inner, "update_microstructure"):
+            self._inner.update_microstructure(symbol, state, mark_price)
+
+    def on_bars(
+        self,
+        instrument: Instrument,
+        bars_by_tf: dict[str, pd.DataFrame],
+        current_position: Position | None = None,
+    ) -> Signal | None:
+        sig = self._inner.on_bars(instrument, bars_by_tf, current_position)
+        if sig is None or sig.action in {SignalAction.FLAT, SignalAction.EXIT}:
+            return sig
+        htf = bars_by_tf.get(self._trend_tf)
+        if htf is None or len(htf) < 20:
+            ltf = bars_by_tf.get(self._entry_tf)
+            if ltf is None or ltf.empty:
+                return None
+            htf = _resample_ohlcv(_fast_std_df(ltf), self._trend_tf)
+        if len(htf) < 20:
+            return None
+        adx_val = float(compute_adx_series(_fast_std_df(htf), 14)[-1])
+        return sig if adx_val >= self._min_adx else None
 
 
 class MultiPodStrategy(BaseStrategy):
