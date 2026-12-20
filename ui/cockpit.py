@@ -79,6 +79,9 @@ def _fmt_age(ts: datetime | None) -> str:
         return "-"
     secs = max(0, int((datetime.now(timezone.utc) - ts).total_seconds()))
     hrs, rem = divmod(secs, 3600)
+    if hrs >= 24:
+        days, rem_h = divmod(hrs, 24)
+        return f"{days}d{rem_h:02d}h"
     mins = rem // 60
     return f"{hrs:02d}h{mins:02d}m"
 
@@ -331,6 +334,7 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
     per_sym: dict[str, dict[str, Any]] = l2.get("per_sym") or {}
     per_sym_obi: dict[str, float] = l2.get("per_sym_obi") or {}
     funding_map: dict[str, float] = data.get("funding_by_sym") or {}
+    entry_ts_map: dict[tuple[str, str], datetime] = data.get("entry_ts_by_sym_side") or {}
 
     title = f"Live Open Positions ({len(positions)})"
     if data["live_pos_error"]:
@@ -396,7 +400,13 @@ def _build_positions_panel(data: dict[str, Any]) -> Panel:
                 else "[dim]-[/dim]"
             )
             f8h = funding_map.get(sym_full)
-            age_fund = f"{_fmt_age(p.updated_at)}/{f8h:+.3f}%" if f8h is not None else _fmt_age(p.updated_at)
+            pos_ts = p.updated_at
+            db_entry_ts = entry_ts_map.get((sym_full.upper(), "BUY" if is_long else "SELL"))
+            if db_entry_ts is not None and (
+                pos_ts is None or abs((datetime.now(timezone.utc) - pos_ts).total_seconds()) < 15.0
+            ):
+                pos_ts = db_entry_ts
+            age_fund = f"{_fmt_age(pos_ts)}/{f8h:+.3f}%" if f8h is not None else _fmt_age(pos_ts)
 
             if p.liq_price and p.liq_price > 0:
                 liq_dist = (

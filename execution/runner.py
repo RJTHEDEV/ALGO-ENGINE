@@ -577,6 +577,11 @@ class LiveRunner:
                     self._trailing_stop.clear_symbol(event.symbol)
                 elif entry is not None:
                     prev = self._positions.get(event.symbol)
+                    keep_ts = (
+                        prev.updated_at
+                        if (prev is not None and not prev.is_flat and prev.quantity * event.position_qty > 0)
+                        else event.timestamp_utc
+                    )
                     self._positions[event.symbol] = Position(
                         instrument=entry.instrument,
                         quantity=event.position_qty,
@@ -584,7 +589,7 @@ class LiveRunner:
                         market_price=prev.market_price if prev else (event.position_entry_price or 0.0),
                         stop_loss=event.stop_loss if event.stop_loss is not None else (prev.stop_loss if prev else None),
                         liq_price=event.liq_price if event.liq_price is not None else (prev.liq_price if prev else None),
-                        updated_at=event.timestamp_utc,
+                        updated_at=keep_ts,
                     )
             elif event.event_type == "execution" and event.filled_qty > 0 and entry is not None:
                 res = OrderResult(
@@ -1121,7 +1126,10 @@ class LiveRunner:
                             self._trailing_stop.clear_symbol(symbol)
                             closed_by_exchange.append((name, l_pos))
                     if symbol in broker_map:
-                        new_positions[symbol] = broker_map[symbol]
+                        bp = broker_map[symbol]
+                        if l_pos is not None and not l_pos.is_flat and (l_pos.quantity * bp.quantity > 0):
+                            bp = bp.model_copy(update={"updated_at": l_pos.updated_at})
+                        new_positions[symbol] = bp
 
                 per_broker_discs[name] = broker_discrepancies
                 all_discrepancies.extend(broker_discrepancies)

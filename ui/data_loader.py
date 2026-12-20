@@ -19,12 +19,13 @@ logging.getLogger("brokers.ibkr_adapter").setLevel(logging.CRITICAL)
 from brokers.bybit_adapter import BybitAdapter
 from brokers.ibkr_adapter import IBKRAdapter
 from config.settings import Settings
-from core.models import Position, bars_to_dataframe, utc_now
+from core.models import Position, bars_to_dataframe, ensure_utc, utc_now
 from execution.runner import load_watchlist
 from execution.telemetry import TelemetryAnalyzer
 from strategy.crypto_algos import compute_pair_scanner_snapshot
 
 _FALLBACK_SCAN_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
+_ENTRY_TS_CACHE: dict[tuple[str, str, float], datetime] = {}
 
 
 def _deduplicate_decisions(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -75,6 +76,7 @@ async def _fetch_dashboard_data(
     heartbeat: dict[str, Any] | None = None
     equity_series: list[float] = []
     strategy_fills: list[dict[str, Any]] = []
+    entry_ts_by_sym_side: dict[tuple[str, str], datetime] = {}
     db_last_write: str = "N/A"
     bot_kv: dict[str, Any] = {}
 
@@ -131,6 +133,35 @@ async def _fetch_dashboard_data(
                 ).fetchall()
             ]
 
+            # Authoritative entry timestamps per (symbol, side) across restarts & SL modifications:
+            # Prefer exact exchange fill timestamps from `fills`, with `orders` as fallback.
+            order_entry_rows = await (
+                await conn.execute(
+                    "SELECT UPPER(symbol) AS sym, UPPER(side) AS side, MAX(timestamp) AS entry_ts "
+                    "FROM orders WHERE UPPER(status) IN ('FILLED', 'PARTIALLY_FILLED') "
+                    "GROUP BY UPPER(symbol), UPPER(side)"
+                )
+            ).fetchall()
+            for er in order_entry_rows:
+                if er["sym"] and er["side"] and er["entry_ts"]:
+                    try:
+                        entry_ts_by_sym_side[(str(er["sym"]), str(er["side"]))] = ensure_utc(str(er["entry_ts"]))
+                    except Exception:
+                        pass
+
+            fill_entry_rows = await (
+                await conn.execute(
+                    "SELECT UPPER(symbol) AS sym, UPPER(side) AS side, MAX(timestamp) AS entry_ts "
+                    "FROM fills WHERE filled_qty > 0 GROUP BY UPPER(symbol), UPPER(side)"
+                )
+            ).fetchall()
+            for fr in fill_entry_rows:
+                if fr["sym"] and fr["side"] and fr["entry_ts"]:
+                    try:
+                        entry_ts_by_sym_side[(str(fr["sym"]), str(fr["side"]))] = ensure_utc(str(fr["entry_ts"]))
+                    except Exception:
+                        pass
+
             try:
                 cur = await conn.execute(
                     "SELECT key, value_json FROM bot_state WHERE key IN "
@@ -174,6 +205,41 @@ async def _fetch_dashboard_data(
         try:
             positions = await bybit.get_positions()
             http = bybit._ensure_http()
+
+            # Hydrate true entry timestamp (survives bot/dashboard restarts instead of resetting to 00h00m)
+            hydrated_positions: list[Position] = []
+            for p in positions:
+                side_key = "BUY" if p.quantity > 0 else "SELL"
+                sym_u = p.instrument.symbol.upper()
+                opened_dt = entry_ts_by_sym_side.get((sym_u, side_key))
+                if opened_dt is None and hasattr(http, "get_executions"):
+                    cache_key = (sym_u, side_key, round(p.avg_entry_price, 6))
+                    opened_dt = _ENTRY_TS_CACHE.get(cache_key)
+                    if opened_dt is None:
+                        try:
+                            ex_resp = await asyncio.to_thread(
+                                http.get_executions, category="linear", symbol=sym_u, limit=20
+                            )
+                            rem_qty = abs(p.quantity)
+                            earliest_match: datetime | None = None
+                            for ex_item in (ex_resp.get("result") or {}).get("list") or []:
+                                if str(ex_item.get("side") or "").upper() != side_key:
+                                    break
+                                ex_ts = ex_item.get("execTime")
+                                if ex_ts:
+                                    earliest_match = ensure_utc(int(ex_ts))
+                                rem_qty -= float(ex_item.get("execQty") or 0.0)
+                                if rem_qty <= 1e-8:
+                                    break
+                            if earliest_match is not None:
+                                opened_dt = earliest_match
+                                _ENTRY_TS_CACHE[cache_key] = opened_dt
+                        except Exception:
+                            pass
+                if opened_dt is not None:
+                    p = p.model_copy(update={"updated_at": opened_dt})
+                hydrated_positions.append(p)
+            positions = hydrated_positions
 
             # Single bulk ticker call gives BTC macro + live 8h funding for every watchlist pair
             tick_resp = await asyncio.to_thread(http.get_tickers, category="linear")
@@ -269,6 +335,15 @@ async def _fetch_dashboard_data(
             except Exception:
                 pass
 
+    # Also hydrate offline / IBKR positions from StateDB order timestamps when available
+    if positions and entry_ts_by_sym_side:
+        positions = [
+            p.model_copy(update={"updated_at": dt})
+            if (dt := entry_ts_by_sym_side.get((p.instrument.symbol.upper(), "BUY" if p.quantity > 0 else "SELL"))) is not None
+            else p
+            for p in positions
+        ]
+
     return {
         "report": report,
         "orders": orders,
@@ -276,6 +351,7 @@ async def _fetch_dashboard_data(
         "heartbeat": heartbeat,
         "equity_series": equity_series,
         "strategy_fills": strategy_fills,
+        "entry_ts_by_sym_side": entry_ts_by_sym_side,
         "positions": positions,
         "pending_orders_count": pending_orders_count,
         "closed_pnl_rows": closed_pnl_rows,

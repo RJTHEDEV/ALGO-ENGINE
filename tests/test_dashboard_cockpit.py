@@ -145,6 +145,7 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
             unrealized_pnl=0.12,
             stop_loss=0.1210,
             liq_price=None,  # <1.0x Cross-Margin -> renders SAFE
+            updated_at=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc),
         ),
     ]
     data["pending_orders_count"] = 2
@@ -172,6 +173,7 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
     assert "Pulls:2" in output
     assert "BE✓" in output
     assert "SAFE" in output
+    assert "00h00m" not in output
     assert "Watchlist Microstructure Matrix" in output
     assert "Strategy Scorecard" in output
     assert "MultiPod+Meta" in output
