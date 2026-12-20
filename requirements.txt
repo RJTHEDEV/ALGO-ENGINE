@@ -5,10 +5,13 @@ orjson>=3.10.0
 websockets>=12.0
 uvloop>=0.20.0; sys_platform != 'win32'
 
-# Data & Numerical
+# Data, ML, JIT & Numerical
 pandas>=2.2.0
 numpy>=1.26.0
 pyarrow>=15.0.0
+numba>=0.59.0
+lightgbm>=4.3.0
+google-genai>=3.8.0
 
 # Configuration & Environment
 pydantic-settings>=2.2.0

@@ -28,6 +28,7 @@ from execution.state_db import StateDB
 from risk.manager import RiskConfig, RiskManager
 from strategy.base import BaseStrategy
 from strategy.beta_neutral_stat_arb import BetaNeutralStatArbConfig, BetaNeutralStatArbStrategy
+from strategy.conformal_sizer import ConformalLabeledStrategy, ConformalLightGBMSizer, ConformalSizerConfig
 from strategy.meta_labeler import MetaLabeledStrategy, MetaLabelerModel, MetaLabelFilterConfig
 from strategy.registry import build_strategy, list_strategies
 
@@ -80,6 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-meta-filter",
         action="store_true",
         help="Disable the Meta-Labeling chop filter.",
+    )
+    parser.add_argument(
+        "--conformal-filter",
+        action="store_true",
+        default=False,
+        help="Wrap active strategy with ConformalLightGBMSizer uncertainty sizing (loads config/conformal_sizer.json).",
     )
     parser.add_argument(
         "--statarb-pod",
@@ -204,6 +211,7 @@ async def run_live_or_paper_mode(
     strategy_name: str = "mtf",
     use_maker: bool = False,
     use_meta_filter: bool = False,
+    use_conformal_filter: bool = False,
     enable_statarb_pod: bool = False,
 ) -> int:
     brokers = _build_brokers_for_watchlist(settings, entries)
@@ -213,7 +221,22 @@ async def run_live_or_paper_mode(
 
     timeframe = entries[0].timeframe if entries else "1h"
     strategy = _build_strategy(strategy_name, timeframe, settings)
-    if use_meta_filter:
+    if use_conformal_filter:
+        conf_path = Path("config/conformal_sizer.json")
+        if conf_path.exists():
+            sizer = ConformalLightGBMSizer.load(conf_path)
+            strategy = ConformalLabeledStrategy(
+                strategy,
+                sizer,
+                ConformalSizerConfig(
+                    base_risk_pct=settings.risk_max_risk_per_trade_pct,
+                    entry_timeframe=timeframe,
+                ),
+            )
+            logger.info("Conformal LightGBM Meta-Sizer enabled (loaded %s).", conf_path)
+        else:
+            logger.warning("--conformal-filter requested but %s not found; running unfiltered.", conf_path)
+    elif use_meta_filter:
         weights_path = Path("config/meta_labeler_weights.json")
         if weights_path.exists():
             model = MetaLabelerModel.load(weights_path)
@@ -336,6 +359,7 @@ def main(
                 strategy_name=args.strategy,
                 use_maker=use_maker,
                 use_meta_filter=use_meta,
+                use_conformal_filter=bool(args.conformal_filter),
                 enable_statarb_pod=bool(args.statarb_pod),
             )
         )
@@ -352,6 +376,7 @@ def main(
                 strategy_name=args.strategy,
                 use_maker=use_maker,
                 use_meta_filter=use_meta,
+                use_conformal_filter=bool(args.conformal_filter),
                 enable_statarb_pod=bool(args.statarb_pod),
             )
         )
