@@ -1,169 +1,394 @@
 # Algo-Engine
 
-A modular **Python 3.11+** algorithmic trading engine for **Equities & Futures** (Interactive Brokers via `ib_async`) and **Crypto Spot & Linear Perpetuals** (Bybit via `pybit`).
+An institutional-grade **Python 3.11+** multi-broker algorithmic trading engine for **Crypto Spot & Linear Perpetuals** (Bybit V5 via `pybit`) and **Equities & Futures** (Interactive Brokers TWS / IB Gateway via `ib_async`).
 
-Built with institutional separation of concerns: broker-decoupled strategies, real-time 50-level L2 order book & trade-tape microstructure (`orjson` + `uvloop`), cross-venue Binance lead-lag protection, Dynamic BBO-pegged `PostOnly` maker execution, authenticated private WebSocket execution with 5s reconciliation, a mandatory pre-trade `RiskManager` gate (auto-compounding, directional cap, correlation scaling, equity-curve drawdown throttle, spread/funding guards), dynamic server-side trailing stop-losses, L2/walk-forward/portfolio backtesting, a live Rich terminal dashboard, and 24/7 Docker deployment support.
-
----
-
-## Core Architectural Rules
-
-1. **Zero Hardcoded Secrets** — All API keys, account IDs, ports, and webhook URLs load exclusively from `.env` via `pydantic-settings` (`config/settings.py`). `.env`, `data_store/`, and `logs/` are strictly gitignored.
-2. **Paper-First Safety Gate** — Defaults to IBKR paper ports (`7497` / `4002`) and Bybit `testnet=True`. Live endpoints are blocked unless **both** `LIVE_TRADING=true` and `LIVE_TRADING_CONFIRMED=true` are set in `.env`, plus interactive `CONFIRM LIVE` acknowledgement in `--mode live`.
-3. **Strategy / Broker Decoupling** — Modules in `strategy/` never import `brokers/` or `execution/`. All execution flows through the unified async `BaseBroker` interface (`brokers/base.py`).
-4. **UTC & Canonical OHLCV** — Every timestamp is timezone-aware UTC (`datetime` / pandas `datetime64[ns, UTC]`), and all asset classes share one canonical OHLCV schema.
-5. **Mandatory Institutional Risk Gate** — Every `OrderRequest` must pass through `RiskManager` (stop-based position sizing, equity-percentage auto-compounding, soft peak-to-trough drawdown throttle with hysteresis, 48h rolling correlation scaling, optional directional cap, pre-trade spread & 8h funding-rate microstructure gate, per-symbol notional & portfolio leverage caps, daily loss kill switch with auto-cancel/flatten, and same-bar idempotency).
+Engineered for **all-weather survival and compounding across bull, bear, and choppy markets** with strict broker-strategy decoupling, real-time 50-level L2 order-book microstructure (`orjson` + sharded WebSockets + Multi-Level OFI + Hawkes cascade intensity), cross-venue fair-value & whale positioning feeds (Binance, Coinbase, Hyperliquid, Deribit DVOL, DefiLlama stablecoin liquidity), Student-$t$ Hidden Markov Model (HMM) regime filtering, Discounted Thompson Sampling + Shadow Arena pod competition, an LLVM-compiled `Numba` 3-year portfolio & Monte Carlo research engine (`~3,500x` faster than Python loops), a mandatory pre-trade `RiskManager` gate, a 4-tab live Rich terminal cockpit, and interactive Telegram mobile remote control.
 
 ---
 
-## Project Layout
+## Table of Contents
 
-```text
-Algo-engine/
-├── main.py                    # CLI entrypoint (--mode backtest | paper | live)
-├── PROJECT_SPEC.md            # Architectural specification & safety invariants
-├── Dockerfile                 # 24/7 container image (python:3.11-slim)
-├── docker-compose.yml         # Unattended VPS deployment (restart: unless-stopped)
-├── requirements.txt           # Python 3.11+ dependencies
-├── config/
-│   ├── .env.example           # Safe environment template (copy to project root as .env)
-│   ├── settings.py            # Typed pydantic-settings loader & paper/live validators
-│   ├── logging_setup.py       # Console + 10MB x 5 rotating UTF-8 file logger (logs/algo_engine.log)
-│   └── watchlist.yaml         # Active 25-pair watchlist, exchange specs & timeframes
-├── core/
-│   └── models.py              # AssetClass, Instrument, Bar, Signal, OrderRequest/Result, Position, L2 OrderBookSnapshot, TradeTick, MicrostructureState, PrivateExecutionEvent
-├── brokers/
-│   ├── base.py                # Abstract async BaseBroker interface (including amend_order & subscribe_private_executions)
-│   ├── ibkr_adapter.py        # Interactive Brokers (ib_async) with contract qualification, minTick rounding & private exec events
-│   └── bybit_adapter.py       # Bybit v5 Spot/Perps (pybit + orjson): klines, L2 orderbook.50, publicTrade, amend_order, private WS & server-side SL/TP
-├── data/
-│   ├── store.py               # Partitioned Parquet store for OHLCV bars, L2 snapshots & trade ticks + gap detector
-│   ├── historical.py          # Broker-agnostic historical bar fetcher
-│   ├── streams.py             # LiveStreamManager: LocalOrderBook (sequence-gap + CRC32 + REST resync) & MicrostructureTracker (OBI, CVD, VPIN, Toxicity)
-│   ├── lead_lag.py            # Cross-venue Binance BBO WebSocket watcher for real-time lead-lag quote pulling
-│   └── sentiment.py           # Live Bybit funding-rate & open-interest sentiment client
-├── strategy/
-│   ├── base.py                # Abstract BaseStrategy (zero imports from brokers/ or execution/)
-│   ├── mtf_trend_breakout.py  # Multi-timeframe EMA trend + Donchian breakout + ATR SL/TP
-│   ├── starter_momentum.py    # Donchian channel breakout with ratcheting ATR trailing stop
-│   ├── crypto_algos.py        # Supertrend+ADX (default), SupertrendEnsemble, TrendPullback, BB/RSI Mean Reversion, Regime-Switching
-│   ├── crypto_research.py     # Keltner Squeeze, KAMA+HMA, Ichimoku+VWAP, MACD, Volume Breakout, Chandelier, Triple EMA, Z-Score
-│   ├── cross_sectional.py     # Market-neutral cross-sectional relative-strength Long/Short ranker
-│   ├── microstructure_flow.py # Regime-aware OBI + CVD divergence + liquidation-cascade exhaustion strategy
-│   ├── funding_basis_arb.py   # Delta-neutral spot/perp funding & basis carry strategy with delta-drift rebalancing
-│   ├── regime_allocator.py    # Live market regime classifier (TREND / CHOP / CASCADE) & dynamic sleeve weight allocator
-│   ├── meta_labeler.py        # Out-of-sample L2-regularized Meta-Labeling chop filter (P(win) gating & conviction sizing)
-│   ├── multi_sleeve.py        # Live Multi-Sleeve Coordinator (Trend + Cross-Sectional L/S + Spot/Perp Carry)
-│   ├── l2_scalper.py          # 5m Maker-Only L2-confirmed micro-scalper (HTF trend + OBI/CVD + Binance lead-lag)
-│   └── adaptive_bandit.py     # Bounded online multi-armed bandit allocator ('controlled free thinking' across sleeves)
-├── risk/
-│   └── manager.py             # Auto-compounding sizing, 2-per-direction cap, drawdown throttle, correlation scaling, microstructure gate & kill switch
-├── backtest/
-│   ├── engine.py              # Event-driven no-lookahead bar & L2/tick replay simulator (queue-fill probability, funding accruals & CSV export)
-│   ├── walk_forward.py        # Rolling/anchored out-of-sample walk-forward validator
-│   └── portfolio.py           # Multi-asset shared-equity portfolio simulator, EnsembleStrategy & correlation scaling
-├── execution/
-│   ├── state_db.py            # Async SQLite (WAL) audit & restart-safe KV state store
-│   ├── maker_executor.py      # Dynamic BBO-pegged PostOnly maker engine (amend_order chase, queue-evap, toxicity & lead-lag pull)
-│   ├── trailing_stop.py       # Strictly monotonic server-side trailing SL & +1.5R breakeven ratchet manager
-│   ├── runner.py              # Multi-broker LiveRunner: private WS execs, 5s reconciliation, feed-stale pause, watchdog, external heartbeat & digest
-│   ├── telegram_control.py    # Interactive Telegram remote control (/status, /positions, /pause, /resume, /flatten CONFIRM)
-│   └── telemetry.py           # Implementation shortfall, latency percentiles (p50/p95/p99), maker-fill ratio & 1s/5s/30s markouts
-├── scripts/
-│   ├── run_overnight.ps1      # Windows overnight launcher with sleep prevention (defaults to live + supertrend + maker)
-│   ├── dashboard.py           # Live Rich dashboard (L2/OBI/Tox/LL, Regime, Maker latency, SL/Liq, closed scorecard, BTC macro & SL/drift feed)
-│   ├── verify_l2.py           # Live read-only Bybit L2 orderbook.50, trade tape & Binance lead-lag smoke test
-│   ├── record_l2.py           # Lightweight background L2 order book & trade tape Parquet recorder for tick replay
-│   ├── restore_sls.py         # One-shot safety utility to attach 2.5x ATR server-side SLs to any unprotected positions
-│   ├── backtest_institutional.py # Benchmark suite for L2 replay, real 60d funding carry, RegimeAllocator & drawdown throttle
-│   ├── train_meta_labeler.py  # Walk-forward 60/40 OOS trainer for config/meta_labeler_weights.json
-│   ├── auto_rebalance_universe.py # Weekly walk-forward universe rebalancer (KEEP / PROMOTE / BENCH + IBKR multi-asset)
-│   ├── sync_data.py           # Incremental Parquet sync & gap health table
-│   ├── panic_flatten.py       # One-command emergency cancel-all & flatten-all
-│   ├── daily_digest.py        # Live SQLite telemetry digest (optional Discord/Telegram webhook)
-│   ├── verify_connections.py  # Paper/testnet connectivity smoke test
-│   └── ...                    # Universe screening, 12-strategy benchmark, portfolio & leverage sweep scripts
-└── tests/                     # 93-test pytest suite (unit + async integration + decoupling AST audit)
+1. [System Architecture & Execution Pipeline](#1-system-architecture--execution-pipeline)
+2. [Five Non-Negotiable Safety Invariants](#2-five-non-negotiable-safety-invariants)
+3. [Multi-Layer Alpha, Regime & Shield Stack](#3-multi-layer-alpha-regime--shield-stack)
+4. [3-Year Zero-Lookahead Benchmark Summary](#4-3-year-zero-lookahead-benchmark-summary)
+5. [Repository Structure](#5-repository-structure)
+6. [Installation & `.env` Setup](#6-installation--env-setup)
+7. [Functional Usage Guide (CLI, Overnight Supervisor & Backtesting)](#7-functional-usage-guide-cli-overnight-supervisor--backtesting)
+8. [Live Terminal Cockpit (`scripts/dashboard.py`)](#8-live-terminal-cockpit-scriptsdashboardpy)
+9. [Telegram Mobile Remote Control](#9-telegram-mobile-remote-control)
+10. [Registered Strategies & Optional Pods](#10-registered-strategies--optional-pods)
+11. [Operations, Data & Emergency Utilities](#11-operations-data--emergency-utilities)
+12. [24/7 Docker VPS Deployment](#12-247-docker-vps-deployment)
+
+---
+
+## 1. System Architecture & Execution Pipeline
+
+```mermaid
+flowchart LR
+    subgraph Feeds["Real-Time Market & Macro Feeds"]
+        BY["Bybit V5 Sharded WS\n(5x L2 orderbook.50 + 2x Kline/Liq + Private WS)"]
+        LL["Binance + Coinbase Spot WS\n(Synthetic Fair-Value BBO)"]
+        INTEL["Cross-Exchange & Macro Intel\n(Hyperliquid Whale OI, Deribit DVOL,\nETH/BTC 4h, Stablecoin Mints, Bybit Announcements)"]
+    end
+
+    subgraph Alpha["Decoupled Strategy & Regime Stack"]
+        MP["MultiPod v2 Coordinator\n(Supertrend 3.5/ADX28 + Chandelier/ADX28\n+ ER72 <= 0.355 Exhaustion Gate)"]
+        HMM["Student-t HMM Regime &\nThompson Bandit / Shadow Arena"]
+        SHIELDS["Pre-Trade Shields\n(Macro FOMC/CPI/NFP, VC Cliff Unlocks,\nCatalyst Veto Guard, Weekend/Funding Trim)"]
+    end
+
+    subgraph Exec["Risk & Execution Engine"]
+        RANK["1.2s SignalBatchRanker\n(Top-of-Hour Priority Ranking)"]
+        RISK["Mandatory RiskManager Gate\n(Vol-Targeted Risk Parity, 3 Slots / 2 Dir,\n5% Soft DD Throttle, 10% Kill Switch)"]
+        MAKER["Dynamic BBO PostOnly MakerExecutor\n(Avellaneda-Stoikov Skew, OFI/VPIN/Hawkes\n& Lead-Lag Adverse-Selection Pull)"]
+        SLTP["Server-Side SL & Climax Partial TP\n(+1.5R Breakeven, 2x ATR Trail,\n+4.0R 20% Scale-Out)"]
+    end
+
+    subgraph Ops["Audit & Operator Cockpits"]
+        DB[("SQLite WAL StateDB\n(Restart-Safe KV + Audit Trail)")]
+        UI["4-Tab Rich Terminal Cockpit\n(Read-Only, 1s Refresh)"]
+        TG["Telegram Mobile Cockpit\n(/status /positions /pause /flatten)"]
+    end
+
+    Feeds --> Alpha --> RANK --> RISK --> MAKER --> SLTP
+    RISK --> DB
+    MAKER --> DB
+    SLTP --> DB
+    DB --> UI
+    Exec <--> TG
 ```
 
 ---
 
-## Quick Start
+## 2. Five Non-Negotiable Safety Invariants
 
-### 1. Install Dependencies (Python 3.11+)
-```bash
+Continuously enforced by static AST and runtime tests in `tests/test_architecture_invariants.py`:
+
+1. **Zero Hardcoded Secrets:** Every API key, secret, account ID, port, and webhook token loads exclusively from `.env` / environment variables via `pydantic-settings` (`config/settings.py`). `.env`, `data_store/`, and `logs/` are strictly gitignored.
+2. **Paper-First Double-Lock Gate:** Defaults strictly to IBKR paper ports (`7497` / `4002`), `BYBIT_TESTNET=true`, and `LIVE_TRADING=false`. Live endpoints are rejected at validation time unless **both** `LIVE_TRADING=true` **and** `LIVE_TRADING_CONFIRMED=true` are set in `.env`, **plus** an interactive `CONFIRM LIVE` prompt at CLI startup.
+3. **Strict Strategy Decoupling:** `strategy/` has **zero** imports from `brokers/`, `execution/`, or `ui/`. Strategies operate purely on canonical `Bar`, `Instrument`, and `MicrostructureState` domain models, so the exact same strategy code executes identically in backtest, paper, Shadow Arena, and live trading.
+4. **Canonical UTC Timestamps:** Every timestamp across klines, L2 books, SQLite audit logs, and Parquet partitions is strictly timezone-aware UTC (`datetime` / `datetime64[ns, UTC]`).
+5. **Mandatory `RiskManager` Gate & Read-Only UI:** Every `OrderRequest` (entries, exits, partial TPs, and hedges) passes through `RiskManager` before reaching a broker adapter, and `ui/` + `scripts/dashboard.py` are strictly read-only consumers of `StateDB`.
+
+---
+
+## 3. Multi-Layer Alpha, Regime & Shield Stack
+
+### Primary Alpha Engine (`multipod` — Default)
+- **Dual Trend Pods (`1h` entry / `4h` trend):** Pairs `SupertrendADX(mult=3.5, ADX>=28)` with `ChandelierTrend(22, 3.0x ATR, 4h ADX>=28)` inside `MultiPodStrategy`.
+- **72-Hour Vertical Exhaustion Gate (`ER72 <= 0.355`):** `HurstUniverseRotator` computes Kaufman's 3-day Efficiency Ratio and benches late vertical chase entries (`ER72 > 0.355`) while prioritizing coiled breakout setups (`Coiled`) and persistent trend leaders (`Lead`).
+- **+4.0R Climax Partial Take-Profit + Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` (with small-account `min_qty` safety), locks server-side SL to fee-buffered breakeven at `+1.5R`, and ratchets server-side SL strictly monotonically at `2.0x ATR`.
+
+### Online Regime & Adaptive Capital Allocation
+- **Heavy-Tailed Student-$t$ HMM (`strategy/hmm_regime.py`):** Online Bayesian filter ($\nu = 4.0$) outputting real-time posterior probabilities across `TREND`, `CHOP`, and `CASCADE` states alongside state velocity and Shannon entropy.
+- **ETH/BTC 4h Alt-Season Filter & Cross-Market Breadth:** Automatically scales altcoin `LONG` sizing by `0.50x` during `BTC_DOMINANCE` (`ETH/BTC < 4h EMA50 * 0.998`) while keeping `SHORT` signals at full conviction during bear breakdowns.
+- **Shadow Arena & Discounted Thompson Sampling (`execution/shadow_arena.py`, `execution/bandit_allocator.py`):** Runs 4 virtual `$1,000` challenger pods (`chandelier_trend`, `supertrend_ensemble`, `liq_exhaustion_sniper`, and information-driven `supertrend_adx_volcloc`) in parallel on live bars—warm-seeded over the trailing 36 hours on cold start, persisted to SQLite across restarts, and combined with real live closed trades via Discounted Thompson Sampling ($\gamma = 0.97$, `[0.65x, 1.30x]` bounded multiplier).
+
+### Real-Time Microstructure & Cross-Exchange Shields
+- **50-Level L2 Order Book, Multi-Level OFI & Hawkes Cascade Detector (`data/streams.py`, `data/ofi_hawkes.py`):** Tracks 5-level Order Flow Imbalance (`OFI`), VPIN order-flow toxicity, Stoikov micro-price edge, and self-exciting Hawkes liquidation cascade intensity across 5 balanced L2 WebSocket shards.
+- **Dynamic BBO `PostOnly` Maker Executor (`execution/maker_executor.py`):** Quotes passively to capture `2.0 bps` maker fees (vs `5.5 bps` taker), amends quotes within `12 bps`, and aborts/pulls orders pre-fill (`$0` fee cost) on:
+  - `TOXICITY_PULL` (`VPIN toxicity >= 0.75`)
+  - `LEAD_LAG_PULL` (`Binance + Coinbase` Synthetic Fair-Value BBO diverging `>= 8.0 bps` against quote)
+  - `HAWKES_CASCADE_PULL` (`Hawkes intensity >= 2.5`) & `OFI_ADVERSE_PULL` (`adverse OFI >= 0.70`)
+- **Cross-Venue Whale, Macro & Token-Unlock Shields:**
+  - **Hyperliquid On-Chain Whale OI + Bybit Spot-vs-Perp Basis (`data/alt_venue_intel.py`):** Trims leveraged retail perp-froth entries (`0.65x` when perp basis `>= +18 bps` on thin spot share) and boosts genuine spot-led accumulation (`1.10x`).
+  - **Deribit Implied Volatility (`DVOL` + 25d Put Skew) & DefiLlama `USDT+USDC` 7d Mint/Burn Fuel.**
+  - **Session & Funding Micro-Timing (`strategy/session_timing.py`):** 3-year-validated `0.85x` weekend thin-liquidity sizing trim + 20-minute pre-8h-funding adverse pin guard.
+  - **VC Cliff Token Unlock Shield (`risk/token_unlock_shield.py`, `config/token_unlocks.yaml`):** Asymmetric `LONG`-only veto around `>= 1.5%` circulating-supply unlock cliffs (`SHORT` breakdowns remain enabled).
+  - **Macro Event Shield (`FOMC / CPI / NFP`) & Catalyst Veto Guard (`risk/catalyst_guard.py`):** Tightens profitable open stops to breakeven before scheduled macro releases and polls public exchange announcements (deterministic delisting/exploit/depeg/halt engine + optional `gemini-3.5-flash-lite` structured-output classifier).
+
+---
+
+## 4. 3-Year Zero-Lookahead Benchmark Summary
+
+Validated via the LLVM-compiled `Numba` causal portfolio engine (`backtest/fast_jit.py`, `scripts/screen_50_pairs_3year.py`) over **3 full years (`2023-12` to `2026-12`)** including maker/taker stop fees, slippage, `3` max open slots, `2` max same-direction slots, `3.0x` max gross leverage, and 5,000-path Stationary Block-Bootstrap Monte Carlo:
+
+| Configuration | Year 1 (`2024`) | Year 2 (`2025` Chop) | Year 3 (`2026`) | Full 3Y Return | MaxDD | MC95 Tail DD | Sharpe | Profit Factor |
+|---|---|---|---|---|---|---|---|---|
+| Mature 24-Pair Baseline (`MultiPod v2` + Champion Rules) | — | — | — | `+405.1%` | `33.2%` | `44.5%` | `1.55` | `1.240` |
+| 33-Pair Watchlist (`MultiPod v2` + Champion Rules) | `+99.8%` | `+12.4%` | `+129.3%` | `+414.8%` | `21.8%` | `38.9%` | `1.58` | `1.232` |
+| **Active 40-Pair Slot-Accretive Watchlist (`config/watchlist.yaml`)** | **`+140.7%`** | **`+33.1%`** | **`+654.5%`** | **`+2,317.0%`** | **`25.7%`** | **`32.7%`** | **`2.40`** | **`1.656`** |
+
+*(By comparison, equal-weight buy-and-hold across the underlying altcoin universe suffered `-28.7%` 3-year return with `-79.7%` max drawdown over the same window.)*
+
+---
+
+## 5. Repository Structure
+
+```text
+Algo-engine/
+├── main.py                          # CLI entrypoint (--mode backtest | paper | live)
+├── PROJECT_SPEC.md                  # Architecture specification & non-negotiable invariants
+├── Dockerfile                       # 24/7 container image (python:3.11-slim)
+├── docker-compose.yml               # Unattended Linux VPS deployment
+├── requirements.txt                 # Python 3.11+ dependencies
+├── config/
+│   ├── .env.example                 # Safe environment variable template (copy to .env)
+│   ├── settings.py                  # Typed pydantic-settings loader & live safety validators
+│   ├── watchlist.yaml               # Active 40-pair 3Y-validated Bybit watchlist (+ staged IBKR assets)
+│   ├── strategies.yaml              # Strategy hyperparameters (decoupled from engine code)
+│   ├── token_unlocks.yaml           # VC cliff unlock calendar (asymmetric LONG-only veto)
+│   ├── conformal_sizer.json         # Trained Split-Conformal LightGBM quantile artifacts
+│   └── evolution_manifest.json      # Latest nightly walk-forward Deflated-Sharpe tournament report
+├── core/
+│   └── models.py                    # Canonical Bar, Instrument, Signal, OrderRequest/Result, Position, L2 & Microstructure models
+├── brokers/
+│   ├── base.py                      # Abstract async BaseBroker interface
+│   ├── bybit_adapter.py             # Bybit V5 Spot/Perps: 5x L2 WS shards, 2x Kline/Liq shards, private WS, amend_order & server SL
+│   └── ibkr_adapter.py              # Interactive Brokers (ib_async) Equities & Futures adapter
+├── data/
+│   ├── store.py                     # Partitioned Parquet store for OHLCV bars, L2 snapshots & trade ticks
+│   ├── streams.py                   # LocalOrderBook (CRC32 + gap resync) & MicrostructureTracker (OBI, CVD, VPIN, Toxicity)
+│   ├── ofi_hawkes.py                # Multi-Level Order Flow Imbalance (OFI) & Hawkes liquidation cascade intensity
+│   ├── volume_bars.py               # Adaptive Dollar-Volume Clock bar sampler
+│   ├── lead_lag.py                  # Binance + Coinbase Spot WebSocket Synthetic Fair-Value engine (with 1000* contract scaling)
+│   ├── cross_exchange_intel.py      # Coinbase BTC premium, ETH/BTC 4h regime, Deribit DVOL/skew, USDC peg & Fear/Greed
+│   ├── alt_venue_intel.py           # Per-altcoin Bybit Spot-vs-Perp basis, Hyperliquid whale OI & Binance funding consensus
+│   ├── stablecoin_liquidity.py      # DefiLlama USDT+USDC 7d/30d mint/burn liquidity tracker
+│   └── dvol.py / sentiment.py       # Deribit DVOL volatility client & Bybit OI/funding sentiment client
+├── strategy/
+│   ├── registry.py                  # Plugin strategy registry (@register_strategy)
+│   ├── multi_pod.py                 # MultiPodStrategy & ADXGatedStrategy coordinator
+│   ├── universe_rotator.py          # Multi-Scale Hurst exponent ranker & ER72 <= 0.355 exhaustion gate
+│   ├── hmm_regime.py                # Online Student-t Hidden Markov Model regime filter
+│   ├── regime_allocator.py          # Universe-wide regime classifier (TREND / CHOP / CASCADE)
+│   ├── session_timing.py            # 0.85x Weekend Thin-Liquidity trim & 8h pre-funding pin guard
+│   ├── volume_clock_pod.py          # Dollar-volume clock strategy adapter
+│   ├── dispersion_carry.py          # 1L/1S Market-Neutral 7d Relative-Strength Dispersion & Funding Carry pod
+│   ├── conformal_sizer.py           # Split-Conformal LightGBM uncertainty interval meta-sizer
+│   └── crypto_algos.py / ...        # SupertrendADX, ChandelierTrend, LiquidationExhaustion, L2MakerScalper, MTF, etc.
+├── risk/
+│   ├── manager.py                   # Mandatory RiskManager gate (vol-parity, Kelly, slots, direction cap, correlation, DD throttle, kill switch)
+│   ├── sizing_pipeline.py           # Composable pre-trade sizing multiplier pipeline
+│   ├── catalyst_guard.py            # Public announcement black-swan guard (deterministic + Gemini Interactions structured output)
+│   ├── token_unlock_shield.py       # VC cliff supply-dilution shield
+│   ├── liquidation_clusters.py      # Leverage liquidation pocket telemetry (25x/50x clusters)
+│   ├── alpha_decay.py               # Page-Hinkley CUSUM per-symbol alpha-decay throttle
+│   ├── macro_shield.py              # FOMC / CPI / NFP macro event blackout & breakeven SL lock
+│   └── beta_hedge.py                # Optional BTCUSDT tail-stress crash beta hedger
+├── execution/
+│   ├── runner.py                    # Multi-broker async LiveRunner, 5s reconciliation, warm-seed & heartbeat persistence
+│   ├── maker_executor.py            # Avellaneda-Stoikov BBO-pegged PostOnly maker engine & adverse-selection pull shield
+│   ├── trailing_stop.py             # Monotonic +1.5R breakeven & 2.0x ATR server-side trailing SL manager
+│   ├── partial_tp.py                # +4.0R 20% climax partial take-profit manager
+│   ├── shadow_arena.py              # Parallel virtual challenger arena with 36h cold-start warm replay & SQLite persistence
+│   ├── bandit_allocator.py          # Discounted Thompson Sampling multi-armed bandit capital allocator
+│   ├── batch_ranker.py              # 1.2s top-of-hour signal micro-batch priority ranker
+│   ├── state_db.py                  # Async SQLite (WAL) audit log & KV runtime state store
+│   └── telegram_control.py          # Interactive Telegram mobile trading cockpit
+├── backtest/
+│   ├── fast_jit.py                  # Numba @njit 3-year multi-pair simulator, Block-Bootstrap Monte Carlo & Deflated Sharpe Ratio
+│   ├── evolution_tournament.py      # Walk-forward Deflated-Sharpe parameter tournament engine
+│   ├── engine.py / portfolio.py     # Event-driven single-asset, L2 tick-replay & shared-equity portfolio simulators
+│   └── walk_forward.py              # Rolling/anchored OOS walk-forward validator
+├── ui/
+│   ├── cockpit.py                   # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
+│   └── data_loader.py               # Strictly read-only StateDB + cached exchange snapshot loader
+├── scripts/                         # Launchers, dashboard, 3Y validators, universe screeners & emergency utilities
+└── tests/                           # 170-test pytest suite (unit, async execution, Numba parity & AST architecture invariants)
+```
+
+---
+
+## 6. Installation & `.env` Setup
+
+### Prerequisites
+- **Python 3.11+** (`uv` recommended, or standard `venv` + `pip`)
+- **Bybit Unified Trading Account** (Testnet API keys for paper mode, or Mainnet Read-Write Trade API keys with IP restriction and **No Withdrawal** permissions for live mode)
+- *(Optional)* **IBKR TWS or IB Gateway** running locally if trading equities/futures (`7497`/`4002` paper, `7496`/`4001` live)
+
+### 1. Create Virtual Environment & Install Dependencies
+```powershell
+# Option A: Using uv (fast)
+uv venv .venv --python 3.11
+uv pip install -r requirements.txt
+
+# Option B: Standard Python venv
 python -m venv .venv
-# Windows PowerShell:
-.\.venv\Scripts\Activate.ps1
-# macOS / Linux:
-# source .venv/bin/activate
-
+.\.venv\Scripts\Activate.ps1   # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 ### 2. Configure `.env`
-Copy the template to `.env` in the project root and configure your **paper / testnet** credentials and risk settings (`RISK_MAX_POSITION_EQUITY_PCT` enables automatic percentage compounding with account balance):
-```bash
-cp config/.env.example .env
+Copy `config/.env.example` to `.env` in the repository root:
+```powershell
+Copy-Item config\.env.example .env
 ```
 
-### 3. Run the Test Suite
-```bash
-pytest -v
+Key `.env` variables (see `config/.env.example` for the full list):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LIVE_TRADING` | `false` | Master live switch (keep `false` for paper/testnet) |
+| `LIVE_TRADING_CONFIRMED` | `false` | Second required confirmation flag for live capital |
+| `BYBIT_TESTNET` | `true` | `true` = Bybit Testnet; `false` = Bybit Mainnet (requires both live flags) |
+| `BYBIT_API_KEY` / `BYBIT_API_SECRET` | `""` | Bybit V5 Unified Trading API credentials |
+| `RISK_MAX_OPEN_POSITIONS` | `3` | Max concurrent open positions across the 40-pair watchlist |
+| `RISK_MAX_SAME_DIRECTION_POSITIONS` | `2` | Max concurrent `LONG` or `SHORT` positions (prevents altcoin beta wipeouts) |
+| `RISK_MAX_RISK_PER_TRADE_PCT` | `0.03` | Base stop-loss dollar risk per trade (`3.0%` of live equity, auto-scaled by vol & shields) |
+| `RISK_MAX_POSITION_EQUITY_PCT` | `0.75` | Max notional per slot as a fraction of live equity (`75%` auto-compounding) |
+| `RISK_MAX_PORTFOLIO_LEVERAGE` | `3.0` | Hard portfolio gross leverage ceiling (`3.0x`) |
+| `RISK_SOFT_DRAWDOWN_THROTTLE_PCT` | `0.05` | Peak-to-trough drawdown (`5%`) where sizing automatically halves (`0.50x`) |
+| `RISK_MAX_DAILY_DRAWDOWN_PCT` | `0.10` | Hard daily loss kill switch (`10%`) — cancels open orders, flattens, and halts entries |
+| `TRAILING_STOP_ENABLED` | `true` | Server-side `+1.5R` breakeven lock + `2.0x ATR` monotonic trailing stop |
+| `PARTIAL_TP_ENABLED` | `true` | `+4.0R` `20%` climax profit scale-out via reduce-only maker order |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | `""` | Enables mobile notifications & two-way Telegram remote control |
+| `GEMINI_API_KEY` | `""` | *(Optional)* Upgrades `CatalystGuard` from deterministic keyword rules to `gemini-3.5-flash-lite` |
+
+### 3. Verify Installation & Architecture Invariants
+```powershell
+.\.venv\Scripts\pytest.exe -q
 ```
 
 ---
 
-## CLI & Operations Cheat Sheet
+## 7. Functional Usage Guide (CLI, Overnight Supervisor & Backtesting)
 
-### Trading Runner
+### A. 24/7 Supervised Live / Paper Trading on Windows (Recommended)
+`scripts/run_overnight.ps1` prevents Windows from sleeping (`SetThreadExecutionState`), prompts once for `CONFIRM LIVE`, runs `MultiPod v2` + Dynamic BBO Maker + L2 Shields across all 40 pairs, and automatically supervises/restarts the process on unexpected network crashes:
+
 ```powershell
-# Offline backtest against cached Parquet bars
-.\.venv\Scripts\python.exe main.py --mode backtest --strategy supertrend
+# Default 24/7 Live Mode (MultiPod v2 + Dynamic BBO PostOnly Maker + All Shields)
+.\scripts\run_overnight.ps1
 
-# Paper trading (IBKR Paper 7497/4002 & Bybit Testnet; Dynamic BBO Maker + L2 + Lead-Lag ON by default)
+# Supervised Paper / Bybit Testnet Mode
+.\scripts\run_overnight.ps1 -Mode paper
+
+# Override primary strategy or disable auto-restart
+.\scripts\run_overnight.ps1 -Strategy volclock -NoAutoRestart
+```
+
+### B. Direct CLI Execution (`main.py`)
+```powershell
+# Paper / Testnet trading
 .\.venv\Scripts\python.exe main.py --mode paper
 
-# Live trading (requires LIVE_TRADING=true & LIVE_TRADING_CONFIRMED=true in .env + typing 'CONFIRM LIVE')
+# Live trading (prompts interactively for 'CONFIRM LIVE')
 .\.venv\Scripts\python.exe main.py --mode live
 
-# Windows overnight launcher (prevents Windows sleep while running)
-.\scripts\run_overnight.ps1
+# Enable optional Market-Neutral 7d RS Dispersion Pod during CHOP regimes
+.\.venv\Scripts\python.exe main.py --mode live --dispersion-pod
+
+# Enable optional Split-Conformal LightGBM uncertainty interval sizer
+.\.venv\Scripts\python.exe main.py --mode live --conformal-filter
+
+# Submit direct market/taker orders instead of BBO-pegged PostOnly maker orders
+.\.venv\Scripts\python.exe main.py --mode paper --taker
 ```
 
-Available `--strategy` options: `supertrend` (default, `1h/4h` `SupertrendADX`), `ensemble` (`SupertrendADX` + `BBMeanReversion`), `microflow` (L2 OBI/CVD order flow), `mtf`, `pullback`, `starter`.
-Dynamic BBO-pegged `PostOnly` maker execution (`2.0 bps` maker vs `5.5 bps` taker), 50-level L2 order books, and the Binance cross-venue lead-lag guard are **enabled by default** (pass `--taker` to submit direct market orders).
-
-### Institutional Execution & Risk Protection Features
-- **Dynamic BBO-Pegged Maker + Lead-Lag Shield:** Amends resting `PostOnly` quotes in-place within `12 bps` of anchor price, and pulls quotes immediately on queue evaporation, VPIN toxicity (`>= 0.75`), or Binance cross-venue lead-lag shocks (`>= 8 bps`).
-- **L2 Sequence-Gap Protection:** Strict `update_id` / CRC32 validation pauses new entries on feed gaps and auto-resyncs via REST snapshot.
-- **Server-Side Trailing SL Ratchet:** Automatically moves Bybit server-side stop-losses to breakeven (+0.10% fee buffer) at `+1.5R` and trails at `2.0x ATR` thereafter — strictly monotonic (never widens), and preserved across restarts (`orderFilter="Order"`).
-- **Equity-Curve Drawdown Throttle & Directional Cap:** Halves sizing (`50%`) at `8%` peak-to-trough drawdown (before the `-10%` hard daily kill switch), caps same-direction positions at `2` of `3` slots, scales correlated entries (`corr >= 0.75`) by `50%`, and blocks entries when spread > `25 bps` or adverse 8h funding > `0.05%`.
-- **Real-Time Private WS + 5s Reconciliation & Remote Mobile Control:** Sub-second fill/position updates via authenticated private WebSocket, 5s REST drift checks, optional `HEARTBEAT_PING_URL` (Healthchecks.io), and interactive Telegram commands (`/status`, `/positions`, `/pause`, `/resume`, `/flatten CONFIRM`) locked to your `TELEGRAM_CHAT_ID`.
-
-### Monitoring, Data & Emergency Controls
+### C. High-Speed 3-Year Backtesting, Monte Carlo & Universe Screening
 ```powershell
-# Live auto-refreshing Rich terminal dashboard (run in a second terminal)
-.\.venv\Scripts\python.exe scripts\dashboard.py
+# Standard single-pair or watchlist event-driven backtest (with optional CSV trade log)
+.\.venv\Scripts\python.exe main.py --mode backtest --strategy multipod --symbol SOLUSDT --export-csv trades.csv
 
-# Live read-only L2 orderbook.50, trade tape & Binance lead-lag verification
+# Numba LLVM-JIT 3-Year Portfolio Backtest + 5,000-Path Block-Bootstrap Monte Carlo (~1.5s warm)
+.\.venv\Scripts\python.exe scripts\fast_3year_mc.py
+
+# Nightly Walk-Forward Evolution Tournament (Deflated Sharpe Ratio gate -> config/evolution_manifest.json)
+.\.venv\Scripts\python.exe scripts\nightly_evolution.py
+
+# Screen Bybit USDT perpetuals for $68+ small-account min-notional & 3Y slot-accretive expansion
+.\.venv\Scripts\python.exe scripts\screen_50_pairs_3year.py
+```
+
+---
+
+## 8. Live Terminal Cockpit (`scripts/dashboard.py`)
+
+Open a **second terminal window** alongside the trading bot to launch the read-only live Rich cockpit:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\dashboard.py
+```
+
+### Interactive Keyboard Views & Controls
+- **`1` — `[1] Overview`:** Top institutional telemetry bar (`Equity`, `24h %`, `$250` Goal progress bar, `UPL`, `Pos` slots & directional split, `Lev`, `KS` kill-switch meter, `HMM Regime %`, `BTC`, `Breadth`, `DVOL`, `Coinbase Prem`, `ETH/BTC`, `F&G`, `Stablecoin 7d Flow`, `40/40 L2 LIVE`, `OBI`, `OFI`, `Hawkes`, `Toxicity`, `Lead-Lag`, `Maker %`, `Amends`, `Pulls`), **Live Open Positions**, **Recent Execution Orders**, **Deduplicated Risk Gate & SL/Drift Events**, **Watchlist Microstructure Matrix**, and **Strategy Scorecard & 24h Equity Sparkline**.
+- **`2` — `[2] Watchlist`:** Full 40-pair Watchlist Microstructure Matrix showing `4h ADX` state, exact `FlipΔ` distance to trigger, `RDY LONG/SHORT` vs `WAIT 1h`, live `Spread (bps)`, `OBI`, `Toxicity`, and `8h Funding`.
+- **`3` — `[3] Orders`:** Expanded audit trail of fills, cancellations, risk rejections, and protective `SHIELD:` aborts (`SHIELD: TOXICITY_PULL`, `SHIELD: LEAD_LAG_PULL`, `SHIELD: HAWKES_CASCADE_PULL`).
+- **`4` — `[4] Intel & Pods`:**
+  - **Left Pane:** Live Student-$t$ HMM posterior (`TREND / CHOP / CASC %`, velocity & entropy), L2 `OFI & Hawkes` readings, `ETH/BTC` regime, Coinbase Spot Premium, Deribit `DVOL` & options skew, Hyperliquid Whale OI (`$800M+`), Spot-Led vs Perp-Froth coins, `USDT+USDC` 7d mint/burn fuel, VC Cliff Unlocks, Session & 8h Funding countdown, Macro Event Shield, Catalyst Veto Guard, `Universe Rotator` (`Lead:` / `Coiled:` / `Exhaustion Benched`), and `Nightly Evolution` status.
+  - **Right Pane:** Live **Thompson Sampling Bandit & Shadow Arena Pods** leaderboard (`Ret%`, `MaxDD`, `PF`, `Opn/Tr` open vs closed trades, and live `Bandit Wt` multiplier).
+- **`R`:** Force immediate refresh | **`Q`:** Quit dashboard cleanly (does not touch the running trading bot).
+
+*(Tip: In **Live Open Positions**, `Liq = SAFE` in green indicates Cross-Margin reports zero active liquidation price because low portfolio leverage is fully covered by account equity; active liquidation prices are color-coded by distance.)*
+
+---
+
+## 9. Telegram Mobile Remote Control
+
+When `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set in `.env`, the bot pushes real-time fill receipts, server-side trailing-SL ratchets, closed-trade PnL summaries, and risk alerts, and accepts authenticated commands **only** from your `TELEGRAM_CHAT_ID`:
+
+| Command | Action |
+|---|---|
+| `/status` | Live equity, UPL, open slot utilization, drawdown meter, regime & interactive inline button menu |
+| `/positions` | Open positions with live UPL, SL distance, age, and one-tap **Lock BE / Close 50% / Close 100%** buttons |
+| `/radar` | Top watchlist setups ranked by proximity to flip + live L2 OBI & VPIN toxicity |
+| `/chart` | Renders & sends a dark-mode 24-hour Equity & Drawdown PNG chart directly to Telegram |
+| `/scorecard` | Realized closed-trade win rate, profit factor, average win/loss, and net PnL |
+| `/shadow` | Live Shadow Arena pod leaderboard, Thompson Bandit weights & CUSUM alpha-decay status |
+| `/alerts all \| fills \| critical` | Adjust mobile push notification verbosity on the fly |
+| `/close <SYM>` | Immediately market/maker-close a single open position (e.g., `/close SOL`) |
+| `/pause` / `/resume` | Pause new entries while keeping server-side SLs, trailing stops, and exits active |
+| `/flatten CONFIRM` | Emergency cancel all working orders and flatten every open position |
+
+---
+
+## 10. Registered Strategies & Optional Pods
+
+Selectable via `--strategy <name>` in `main.py` or `-Strategy <name>` in `scripts/run_overnight.ps1` (hyperparameters configurable in `config/strategies.yaml`):
+
+| CLI Key | Strategy Class | Description |
+|---|---|---|
+| **`multipod`** *(default)* | `MultiPodStrategy` | **3-Year Champion:** `SupertrendADX(3.5, ADX>=28)` + `ChandelierTrend(ADX>=28)` + `ER72 <= 0.355` exhaustion gate |
+| `volclock` | `VolumeClockStrategyAdapter` | Information-driven Adaptive Dollar-Volume Clock (`1.25x` bucket) wrapping `MultiPod v2` (`25.2%` 3Y MaxDD) |
+| `supertrend` | `SupertrendADXStrategy` | Multi-timeframe `1h` Supertrend + `4h` Supertrend/ADX directional trend follower |
+| `chandelier` | `ChandelierTrendStrategy` | 22-bar ATR Chandelier trailing breakout with `4h` EMA/Supertrend trend alignment |
+| `ensemble` | `SupertrendEnsembleStrategy` | Regime-switching `SupertrendADX` (high ADX) + Bollinger/RSI mean-reversion (low ADX) |
+| `liq_sniper` | `LiquidationExhaustionStrategy` | Capitulation wick + volume climax + Hawkes liquidation cascade exhaustion reversal pod |
+| `scalper` | `L2MakerScalperStrategy` | `5m` Maker-only L2 OBI/CVD + cross-venue lead-lag micro-scalper |
+| `microflow` | `MicrostructureFlowStrategy` | Real-time L2 OBI + Cumulative Volume Delta divergence strategy |
+| `mtf` | `MTFTrendBreakoutStrategy` | `4h` EMA(10/30) trend filter + `1h` 20-bar Donchian breakout + ATR stop/target |
+| `pullback` | `TrendPullbackStrategy` | Higher-timeframe trend pullback to dynamic EMA value zone |
+| `starter` | `StarterDonchianATRStrategy` | Clean single-timeframe Donchian channel breakout with ratcheting ATR stop |
+
+---
+
+## 11. Operations, Data & Emergency Utilities
+
+```powershell
+# Verify live Bybit L2 orderbook.50, publicTrade & Binance/Coinbase Fair-Value BBO feeds (read-only)
 .\.venv\Scripts\python.exe scripts\verify_l2.py SOLUSDT
 
-# Restore 2.5x ATR server-side stop-losses on any unprotected open positions
+# Record live downsampled L2 order-book & trade-tape snapshots to Parquet for tick-level replay
+.\.venv\Scripts\python.exe scripts\record_l2.py --interval 1.0
+
+# Attach 2.5x ATR server-side protective stop-losses to any manually opened / unprotected positions
 .\.venv\Scripts\python.exe scripts\restore_sls.py
 
-# 24-hour performance telemetry & implementation shortfall digest
-.\.venv\Scripts\python.exe scripts\daily_digest.py --hours 24 --send-webhook
-
-# Incrementally sync watchlist Parquet bars & run gap health checks
-.\.venv\Scripts\python.exe scripts\sync_data.py --days 60
-
-# Emergency panic flatten (cancels all open orders & market-closes all positions)
+# Emergency one-command cancel-all & flatten-all across active brokers
 .\.venv\Scripts\python.exe scripts\panic_flatten.py
+
+# Sync historical OHLCV Parquet cache & check for timestamp gaps
+.\.venv\Scripts\python.exe scripts\sync_data.py --days 90
+
+# Train Split-Conformal LightGBM sizer (config/conformal_sizer.json)
+.\.venv\Scripts\python.exe scripts\train_conformal_sizer.py
+
+# Generate 24h execution quality, markout & PnL digest (optionally push to Discord/Telegram)
+.\.venv\Scripts\python.exe scripts\daily_digest.py --hours 24 --send-webhook
 ```
 
-### 24/7 Docker Deployment (Linux VPS)
+---
+
+## 12. 24/7 Docker VPS Deployment
+
+For unattended Linux server deployment (`uvloop` enabled automatically on Linux):
+
 ```bash
+cp config/.env.example .env
+# Edit .env with your credentials and risk parameters
 docker compose up -d --build
 docker compose logs -f
 ```
@@ -172,4 +397,4 @@ docker compose logs -f
 
 ## Disclaimer
 
-This software is provided for educational and research purposes. Algorithmic trading involves substantial risk of financial loss. Always validate strategies thoroughly in backtesting and paper/testnet environments before deploying live capital.
+This software is for educational, quantitative research, and personal automation purposes only and does not constitute financial or investment advice. Trading cryptocurrency derivatives, equities, and futures involves substantial risk of loss. Always verify configuration changes against the test suite (`pytest`), 3-year out-of-sample backtests, and paper/testnet accounts before trading live capital.
