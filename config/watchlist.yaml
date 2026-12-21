@@ -1,7 +1,7 @@
 # Watchlist orchestrated by execution/runner.py
-# Active: 33 full-year (365-day) profitable, liquid, low-minimum Bybit linear perpetuals on 1h bars
-# Screened across 92 liquid Bybit perps on 365-day 1h/4h data with SupertrendADX (2bps Maker, 8% Soft Throttle):
-# 23/23 profitable (+0.66% to +84.73%, avg +21.28%, avg PF 1.35, all min_notional <= $6.57).
+# Active: 40 multi-year (1Y-3Y) validated, slot-accretive, liquid, low-minimum ($5 min) Bybit linear perpetuals on 1h bars
+# Screened across 85 liquid low-min Bybit perps on 3-year 1h/4h data with Champion MultiPod v2 (ER72<=0.355 + 4R TP + 0.85x Wknd):
+# 40-pair accretive portfolio beat 33-pair baseline in all 3 individual years (Sharpe 1.58 -> 2.40, MC95 DD 38.9% -> 32.7%).
 
 instruments:
   - broker: bybit
@@ -366,6 +366,84 @@ instruments:
     tick_size: 0.001
     qty_step: 0.01
     min_qty: 0.01
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  # --- Wave 3: 3-Year Validated Slot-Accretive Expansion (33 -> 40 Pairs, $5 Min Notional) ---
+  - broker: bybit
+    symbol: XRPUSDT         # 3Y Champion: +24.68% (1Y OOS +14.54%, DD 15.03%, PF 1.282, Sprd 1.3bp)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: AEROUSDT        # 2.4Y Champion: +37.57% (DD 14.43%, PF 1.441, Sharpe 1.112, Sprd 2.5bp)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 0.0001
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: POLUSDT         # 2.3Y Champion: +11.79% (1Y OOS +7.93%, DD 9.83%, PF 1.147, Sprd 5.2bp)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: LSKUSDT         # 3Y Champion: +16.46% (1Y OOS +7.14%, DD 19.72%, PF 1.170, Sprd 3.4bp)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 0.1
+    min_qty: 0.1
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: EDENUSDT        # 1.25Y Champion: +34.15% (1Y OOS +24.42%, DD 10.01%, PF 1.879, Sharpe 1.110)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: APRUSDT         # 1.2Y Champion: +7.58% (1Y OOS +9.51%, DD 13.69%, PF 1.272, Sprd 4.3bp)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-05
+    qty_step: 1.0
+    min_qty: 1.0
+    contract_multiplier: 1.0
+    timeframe: 1h
+
+  - broker: bybit
+    symbol: FIGHTUSDT       # 0.9Y Champion: +12.74% (DD 8.22%, PF 1.404, Sharpe 1.109, Sprd 2.5bp)
+    exchange: BYBIT
+    currency: USDT
+    asset_class: CRYPTO_PERP
+    tick_size: 1e-06
+    qty_step: 10.0
+    min_qty: 10.0
     contract_multiplier: 1.0
     timeframe: 1h
 

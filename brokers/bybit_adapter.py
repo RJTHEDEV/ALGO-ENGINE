@@ -102,6 +102,22 @@ class BybitAdapter(BaseBroker):
         self._kline_page_limit = max(1, min(kline_page_limit, _BYBIT_KLINE_PAGE_LIMIT))
         self._connected = False
         self._filter_cache: dict[tuple[str, str], BybitInstrumentFilter] = {}
+        self._symbol_l2_shard: dict[tuple[str, str], str] = {}
+        self._symbol_kline_shard: dict[tuple[str, str], str] = {}
+
+    def _l2_pool_key(self, category: str, symbol: str) -> str:
+        key = (category, symbol)
+        if key not in self._symbol_l2_shard:
+            idx = len(self._symbol_l2_shard) % 5
+            self._symbol_l2_shard[key] = f"{category}:l2:{idx}"
+        return self._symbol_l2_shard[key]
+
+    def _kline_pool_key(self, category: str, symbol: str) -> str:
+        key = (category, symbol)
+        if key not in self._symbol_kline_shard:
+            idx = len(self._symbol_kline_shard) % 2
+            self._symbol_kline_shard[key] = f"{category}:kline:{idx}"
+        return self._symbol_kline_shard[key]
 
     @property
     def name(self) -> str:
@@ -300,8 +316,8 @@ class BybitAdapter(BaseBroker):
             raise ValueError(f"Unsupported Bybit timeframe: {timeframe!r}")
 
         channel_type = self._category_for(instrument.asset_class)
-        # Isolate klines on a dedicated zero-congestion WS so L2 bursts never drop candle closes
-        ws = self._ensure_ws(channel_type, pool_key=f"{channel_type}:kline")
+        # Isolate klines across 2 balanced zero-congestion WS shards
+        ws = self._ensure_ws(channel_type, pool_key=self._kline_pool_key(channel_type, instrument.symbol))
 
         loop = asyncio.get_running_loop()
 
@@ -566,8 +582,7 @@ class BybitAdapter(BaseBroker):
         """Subscribe to Bybit v5 L2 order-book WebSocket stream (``orderbook.50``)."""
         self.validate_instrument(instrument)
         category = self._category_for(instrument.asset_class)
-        shard = sum(ord(ch) for ch in instrument.symbol) % 3
-        ws = self._ensure_ws(category, pool_key=f"{category}:l2:{shard}")
+        ws = self._ensure_ws(category, pool_key=self._l2_pool_key(category, instrument.symbol))
         loop = asyncio.get_running_loop()
 
         def _on_message(raw_msg: Any) -> None:
@@ -598,8 +613,7 @@ class BybitAdapter(BaseBroker):
         """Subscribe to Bybit v5 public trade tape WebSocket stream (``publicTrade``)."""
         self.validate_instrument(instrument)
         category = self._category_for(instrument.asset_class)
-        shard = sum(ord(ch) for ch in instrument.symbol) % 3
-        ws = self._ensure_ws(category, pool_key=f"{category}:l2:{shard}")
+        ws = self._ensure_ws(category, pool_key=self._l2_pool_key(category, instrument.symbol))
         loop = asyncio.get_running_loop()
 
         def _on_message(raw_msg: Any) -> None:
@@ -629,8 +643,8 @@ class BybitAdapter(BaseBroker):
         if instrument.asset_class != AssetClass.CRYPTO_PERP:
             return
         category = self._category_for(instrument.asset_class)
-        # Share the low-traffic kline socket so liquidations never add L2 congestion
-        ws = self._ensure_ws(category, pool_key=f"{category}:kline")
+        # Share the 2 balanced low-traffic kline shards so liquidations never add L2 congestion
+        ws = self._ensure_ws(category, pool_key=self._kline_pool_key(category, instrument.symbol))
         if not hasattr(ws, "all_liquidation_stream"):
             return
         loop = asyncio.get_running_loop()

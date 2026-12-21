@@ -143,6 +143,14 @@ class CrossVenueLeadLagWatcher:
         coinbase_ws_url: str = "wss://ws-feed.exchange.coinbase.com",
     ) -> None:
         self._symbols = [s.upper() for s in symbols]
+        self._spot_to_perp: dict[str, tuple[str, float]] = {}
+        for s in self._symbols:
+            if s.startswith("10000") and s.endswith("USDT") and len(s) > 9:
+                self._spot_to_perp[s[5:]] = (s, 10_000.0)
+            elif s.startswith("1000") and s.endswith("USDT") and len(s) > 8:
+                self._spot_to_perp[s[4:]] = (s, 1_000.0)
+            else:
+                self._spot_to_perp[s] = (s, 1.0)
         self._local_mid_provider = local_mid_provider
         self._on_dislocation = on_dislocation
         self._venue = venue
@@ -205,7 +213,7 @@ class CrossVenueLeadLagWatcher:
         return dislocation_bps
 
     def _build_stream_url(self) -> str:
-        streams = "/".join(f"{s.lower()}@bookTicker" for s in self._symbols)
+        streams = "/".join(f"{spot_s.lower()}@bookTicker" for spot_s in self._spot_to_perp)
         return f"{self._ws_base_url}?streams={streams}"
 
     async def start(self) -> None:
@@ -235,8 +243,10 @@ class CrossVenueLeadLagWatcher:
         except ImportError:  # pragma: no cover
             return
 
-        product_to_sym = {
-            f"{s[:-4]}-USD": s for s in self._symbols if s.endswith("USDT") and len(s) > 4
+        product_to_sym: dict[str, tuple[str, float]] = {
+            f"{spot_s[:-4]}-USD": perp_mult
+            for spot_s, perp_mult in self._spot_to_perp.items()
+            if spot_s.endswith("USDT") and len(spot_s) > 4
         }
         if not product_to_sym:
             return
@@ -262,11 +272,12 @@ class CrossVenueLeadLagWatcher:
                         if payload.get("type") != "ticker":
                             continue
                         pid = str(payload.get("product_id", ""))
-                        sym = product_to_sym.get(pid)
-                        if not sym:
+                        mapped = product_to_sym.get(pid)
+                        if not mapped:
                             continue
-                        bid = float(payload.get("best_bid") or 0.0)
-                        ask = float(payload.get("best_ask") or 0.0)
+                        sym, mult = mapped
+                        bid = float(payload.get("best_bid") or 0.0) * mult
+                        ask = float(payload.get("best_ask") or 0.0) * mult
                         if bid > 0 and ask > 0:
                             self.on_external_bbo(sym, bid, ask, utc_now(), venue="coinbase")
             except asyncio.CancelledError:
@@ -295,9 +306,11 @@ class CrossVenueLeadLagWatcher:
                             break
                         payload = _decode_json(raw_msg)
                         data = payload.get("data", payload)
-                        sym = str(data.get("s", "")).upper()
-                        bid = float(data.get("b") or 0.0)
-                        ask = float(data.get("a") or 0.0)
+                        raw_sym = str(data.get("s", "")).upper()
+                        mapped_b = self._spot_to_perp.get(raw_sym, (raw_sym, 1.0))
+                        sym, mult = mapped_b
+                        bid = float(data.get("b") or 0.0) * mult
+                        ask = float(data.get("a") or 0.0) * mult
                         if sym and bid > 0 and ask > 0:
                             self.on_external_bbo(sym, bid, ask, utc_now())
             except asyncio.CancelledError:
