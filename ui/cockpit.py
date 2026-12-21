@@ -900,6 +900,18 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
         bn = ", ".join(urot.get("benched") or []) or "None"
         left_t.add_row("Universe Rotator", f"[green]Lead: {ld}[/green]", f"Exhaustion Benched(ER>0.355): {bn}")
 
+    evo = data.get("evolution_manifest") or {}
+    if isinstance(evo, dict) and isinstance(evo.get("incumbent"), dict):
+        inc = evo["incumbent"]
+        prom = bool(evo.get("shadow_promotion_recommended"))
+        ev_badge = "[bold yellow]PROMOTE SHADOW[/bold yellow]" if prom else "[cyan]CHAMPION HELD[/cyan]"
+        left_t.add_row(
+            "Nightly Evolution",
+            ev_badge,
+            f"3Y:{float(inc.get('full_return_pct', 0)):+.1f}% OOS:{float(inc.get('oos_return_pct', 0)):+.1f}% "
+            f"Shp:{float(inc.get('full_sharpe', 0)):.2f} DSR:{float(inc.get('deflated_sharpe', 0)):.3f}",
+        )
+
     right_t = Table(title="Thompson Sampling Bandit & Shadow Arena Pods", expand=True, box=None, pad_edge=False, padding=(0, 1))
     right_t.add_column("Pod / Challenger", style="bold white", no_wrap=True)
     right_t.add_column("Ret%", justify="right", no_wrap=True)

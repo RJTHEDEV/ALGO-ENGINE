@@ -1,0 +1,50 @@
+{
+  "generated_at_utc": "2026-12-21T00:24:21Z",
+  "pairs_evaluated": 24,
+  "bars_evaluated": 26520,
+  "n_trials": 10,
+  "incumbent": {
+    "genome": {
+      "name": "incumbent_v2_er355_tp4r",
+      "st_multiplier": 3.5,
+      "adx_threshold": 28.0,
+      "max_exhaustion_er": 0.355,
+      "partial_tp_r": 4.0,
+      "partial_tp_frac": 0.2
+    },
+    "full_return_pct": 385.99,
+    "full_max_dd_pct": 34.97,
+    "full_sharpe": 1.49,
+    "full_pf": 1.229,
+    "is_return_pct": 122.19,
+    "oos_return_pct": 122.47,
+    "oos_max_dd_pct": 16.94,
+    "oos_pf": 1.329,
+    "mc_p95_max_dd_pct": 46.7,
+    "deflated_sharpe": 0.8639,
+    "trades": 1606
+  },
+  "top_challenger": {
+    "genome": {
+      "name": "tight_st32_adx28_er355",
+      "st_multiplier": 3.2,
+      "adx_threshold": 28.0,
+      "max_exhaustion_er": 0.355,
+      "partial_tp_r": 4.0,
+      "partial_tp_frac": 0.2
+    },
+    "full_return_pct": 223.68,
+    "full_max_dd_pct": 41.36,
+    "full_sharpe": 1.21,
+    "full_pf": 1.176,
+    "is_return_pct": 56.92,
+    "oos_return_pct": 122.81,
+    "oos_max_dd_pct": 19.57,
+    "oos_pf": 1.311,
+    "mc_p95_max_dd_pct": 53.2,
+    "deflated_sharpe": 0.707,
+    "trades": 1598
+  },
+  "shadow_promotion_recommended": false,
+  "rationale": "Incumbent 'incumbent_v2_er355_tp4r' held: OOS=+122.5% (Sharpe=1.49, DSR=0.864)."
+}

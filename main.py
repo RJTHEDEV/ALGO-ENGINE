@@ -29,6 +29,7 @@ from risk.manager import RiskConfig, RiskManager
 from strategy.base import BaseStrategy
 from strategy.beta_neutral_stat_arb import BetaNeutralStatArbConfig, BetaNeutralStatArbStrategy
 from strategy.conformal_sizer import ConformalLabeledStrategy, ConformalLightGBMSizer, ConformalSizerConfig
+from strategy.dispersion_carry import DispersionCarryConfig, DispersionFundingCarryPod
 from strategy.meta_labeler import MetaLabeledStrategy, MetaLabelerModel, MetaLabelFilterConfig
 from strategy.registry import build_strategy, list_strategies
 
@@ -93,6 +94,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Enable Pod B (Beta-Neutral Cross-Sectional Stat-Arb) alongside the primary trend sleeve.",
+    )
+    parser.add_argument(
+        "--dispersion-pod",
+        action="store_true",
+        default=False,
+        help="Enable 1L/1S Market-Neutral 7d RS Dispersion Pod (+98.8% 3Y, -0.07 beta corr) during CHOP.",
     )
     parser.add_argument(
         "--watchlist",
@@ -213,6 +220,7 @@ async def run_live_or_paper_mode(
     use_meta_filter: bool = False,
     use_conformal_filter: bool = False,
     enable_statarb_pod: bool = False,
+    enable_dispersion_pod: bool = False,
 ) -> int:
     brokers = _build_brokers_for_watchlist(settings, entries)
     if not brokers:
@@ -276,17 +284,22 @@ async def run_live_or_paper_mode(
             update={"enable_l2_streams": True, "enable_lead_lag_guard": True}
         )
 
-    stat_arb_pod = (
-        BetaNeutralStatArbStrategy(
+    stat_arb_pod: Any = None
+    if enable_dispersion_pod:
+        stat_arb_pod = DispersionFundingCarryPod(
+            DispersionCarryConfig(
+                timeframe=timeframe,
+                target_risk_pct=min(0.02, settings.risk_max_risk_per_trade_pct),
+            )
+        )
+        logger.info("1L/1S Market-Neutral 7d RS Dispersion Pod ENABLED alongside primary strategy.")
+    elif enable_statarb_pod:
+        stat_arb_pod = BetaNeutralStatArbStrategy(
             BetaNeutralStatArbConfig(
                 timeframe=timeframe,
                 target_risk_pct=min(0.025, settings.risk_max_risk_per_trade_pct),
             )
         )
-        if enable_statarb_pod
-        else None
-    )
-    if stat_arb_pod is not None:
         logger.info("Pod B (Beta-Neutral Cross-Sectional Stat-Arb) ENABLED alongside primary strategy.")
 
     runner = LiveRunner(
@@ -361,6 +374,7 @@ def main(
                 use_meta_filter=use_meta,
                 use_conformal_filter=bool(args.conformal_filter),
                 enable_statarb_pod=bool(args.statarb_pod),
+                enable_dispersion_pod=bool(args.dispersion_pod),
             )
         )
 
@@ -378,6 +392,7 @@ def main(
                 use_meta_filter=use_meta,
                 use_conformal_filter=bool(args.conformal_filter),
                 enable_statarb_pod=bool(args.statarb_pod),
+                enable_dispersion_pod=bool(args.dispersion_pod),
             )
         )
 

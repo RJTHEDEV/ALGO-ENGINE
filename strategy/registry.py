@@ -219,18 +219,22 @@ def _make_multipod(tf: str, trend_tf: str, _risk: float, params: dict[str, Any])
         if ch_adx_min > 0
         else ch_raw
     )
-    core_mp = MultiPodStrategy(
-        [st_pod, ch_pod],
-        strategy_id="multipod_st_chand",
-        prefer_highest_confidence=bool(params.get("prefer_highest_confidence", False)),
-    )
     max_er = float(params.get("max_exhaustion_er", 0.355))
     if max_er < 1.0:
         rotator = HurstUniverseRotator(
             UniverseRotatorConfig(entry_timeframe=tf, max_exhaustion_er=max_er)
         )
-        return HurstGatedStrategy(core_mp, rotator, preserve_strategy_id=True)
-    return core_mp
+        pods: list[BaseStrategy] = [
+            HurstGatedStrategy(st_pod, rotator, preserve_strategy_id=True),
+            HurstGatedStrategy(ch_pod, rotator, preserve_strategy_id=True),
+        ]
+    else:
+        pods = [st_pod, ch_pod]
+    return MultiPodStrategy(
+        pods,
+        strategy_id="multipod_st_chand",
+        prefer_highest_confidence=bool(params.get("prefer_highest_confidence", False)),
+    )
 
 
 @register_strategy("volclock")

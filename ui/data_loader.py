@@ -347,6 +347,15 @@ async def _fetch_dashboard_data(
             for p in positions
         ]
 
+    # Also load Nightly Evolution Lab manifest if present
+    evo_manifest: dict[str, Any] = {}
+    evo_path = Path("config/evolution_manifest.json")
+    if evo_path.exists():
+        try:
+            evo_manifest = json.loads(evo_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
     return {
         "report": report,
         "orders": orders,
@@ -381,6 +390,7 @@ async def _fetch_dashboard_data(
         "bandit_summary": bot_kv.get("bandit_summary") if isinstance(bot_kv.get("bandit_summary"), list) else [],
         "alpha_decay_state": bot_kv.get("alpha_decay_state") if isinstance(bot_kv.get("alpha_decay_state"), dict) else {},
         "universe_rotation": bot_kv.get("universe_rotation") if isinstance(bot_kv.get("universe_rotation"), dict) else {},
+        "evolution_manifest": evo_manifest,
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,
     }
