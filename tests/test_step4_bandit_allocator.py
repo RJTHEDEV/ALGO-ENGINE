@@ -109,3 +109,35 @@ def test_shadow_arena_updates_bandit_and_batch_ranker_applies_multiplier() -> No
     s_win = score_entry_signal(sig, micro, bandit_mult=by_id["winner_pod"]["bandit_mult"])
     s_lose = score_entry_signal(sig, micro, bandit_mult=by_id["loser_pod"]["bandit_mult"])
     assert s_win > s_lose
+
+    # State export/restore preserves ShadowArena equity, trade count, and open shadow positions across restarts
+    exported = arena.export_state()
+    arena_restored = ShadowArena([_MockFlipStrategy("winner_pod", True), _MockFlipStrategy("loser_pod", False)])
+    arena_restored.restore_state(exported, {"MNTUSDT": inst})
+    lb_restored = {r["strategy_id"]: r for r in arena_restored.leaderboard()}
+    assert lb_restored["winner_pod"]["trades"] == by_id["winner_pod"]["trades"]
+    assert lb_restored["winner_pod"]["return_pct"] == by_id["winner_pod"]["return_pct"]
+
+    # Cold-start warm_seed_from_bars warms up a fresh ShadowArena immediately from historical warmup candles
+    long_hist = pd.DataFrame(
+        [
+            {
+                "timestamp": t0 + timedelta(hours=k),
+                "open": 1.0 + 0.005 * k,
+                "high": 1.01 + 0.005 * k,
+                "low": 0.99 + 0.005 * k,
+                "close": 1.0 + 0.005 * k,
+                "volume": 1000.0,
+            }
+            for k in range(100)
+        ]
+    )
+    arena_cold = ShadowArena([_MockFlipStrategy("winner_pod", True), _MockFlipStrategy("loser_pod", False)])
+    replayed = arena_cold.warm_seed_from_bars(
+        instruments={"MNTUSDT": inst},
+        ltf_by_symbol={"MNTUSDT": long_hist},
+        htf_by_symbol={"MNTUSDT": None},
+        replay_bars=12,
+    )
+    assert replayed == 12
+    assert arena_cold.total_closed_trades > 0

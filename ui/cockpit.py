@@ -939,9 +939,15 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
 
     urot = data.get("universe_rotation") or {}
     if isinstance(urot, dict) and urot:
-        ld = ", ".join(urot.get("leaders") or []) or "None"
+        leaders = urot.get("leaders") or []
+        coiled = urot.get("coiled") or []
+        ld_txt = (
+            f"[green]Lead: {', '.join(leaders)}[/green]"
+            if leaders
+            else (f"[cyan]Coiled: {', '.join(coiled[:5])}[/cyan]" if coiled else "[dim]Lead: None[/dim]")
+        )
         bn = ", ".join(urot.get("benched") or []) or "None"
-        left_t.add_row("Universe Rotator", f"[green]Lead: {ld}[/green]", f"Exhaustion Benched(ER>0.355): {bn}")
+        left_t.add_row("Universe Rotator", ld_txt, f"Exhaustion Benched(ER>0.355): {bn}")
 
     evo = data.get("evolution_manifest") or {}
     if isinstance(evo, dict) and isinstance(evo.get("incumbent"), dict):
@@ -960,7 +966,7 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
     right_t.add_column("Ret%", justify="right", no_wrap=True)
     right_t.add_column("MaxDD", justify="right", no_wrap=True)
     right_t.add_column("PF", justify="right", no_wrap=True)
-    right_t.add_column("Trd", justify="right", no_wrap=True)
+    right_t.add_column("Opn/Tr", justify="right", no_wrap=True)
     right_t.add_column("Bandit Wt", justify="right", no_wrap=True)
 
     bandit_map = {str(b.get("arm_id")): b for b in (data.get("bandit_summary") or []) if isinstance(b, dict)}
@@ -971,6 +977,8 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
         seen_arms.add(aid)
         ret_p = float(r.get("return_pct", 0.0))
         wt = float(r.get("bandit_mult") or (bandit_map.get(aid) or {}).get("multiplier") or 1.0)
+        opn_c = int(r.get("open_positions", 0))
+        trd_c = int(r.get("trades", 0))
         rc = "green" if ret_p > 0 else ("red" if ret_p < 0 else "dim")
         wc = "bold green" if wt >= 1.05 else ("yellow" if wt <= 0.90 else "cyan")
         right_t.add_row(
@@ -978,7 +986,7 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
             f"[{rc}]{ret_p:+.2f}%[/{rc}]",
             f"{float(r.get('max_dd_pct', 0.0)):.1f}%",
             f"{float(r.get('profit_factor', 0.0)):.2f}",
-            str(int(r.get("trades", 0))),
+            f"{opn_c}/{trd_c}",
             f"[{wc}]{wt:.2f}x[/{wc}]",
         )
     for aid, b in bandit_map.items():
@@ -991,7 +999,7 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
             f"[dim]{float(b.get('mean_bps', 0.0)):+.0f}bp/tr[/dim]",
             "-",
             f"W:{float(b.get('win_prob', 0.5)) * 100:.0f}%",
-            str(int(b.get("trades", 0))),
+            f"-/{int(b.get('trades', 0))}",
             f"[{wc}]{wt:.2f}x[/{wc}]",
         )
     if not shadow_rows and not bandit_map:

@@ -314,6 +314,7 @@ class LiveRunner:
         self._order_lock = asyncio.Lock()
         self._batch_ranker = SignalBatchRanker(window_seconds=settings.signal_batch_window_seconds)
         self._last_close_receipt_ts: dict[str, float] = {}
+        self._symbol_pod_owner: dict[str, str] = {}
         self._sentiment_client: BybitSentimentClient | None = (
             BybitSentimentClient(settings) if "bybit" in self._brokers else None
         )
@@ -420,6 +421,10 @@ class LiveRunner:
                 saved_bandit = await self._db.load_state("bandit_state")
                 if isinstance(saved_bandit, dict):
                     self._bandit.restore_state(saved_bandit)
+                saved_shadow = await self._db.load_state("shadow_arena_state")
+                if isinstance(saved_shadow, dict):
+                    inst_map = {e.instrument.symbol: e.instrument for e in self._entries}
+                    self._shadow_arena.restore_state(saved_shadow, inst_map)
                 saved_hmm = await self._db.load_state("hmm_regime_state")
                 if isinstance(saved_hmm, dict):
                     self._regime_allocator.hmm.restore_state(saved_hmm)
@@ -440,8 +445,8 @@ class LiveRunner:
             except Exception as exc:
                 logger.warning("Private execution WS subscription failed on %s: %s", name, exc)
 
-        # Pre-seed rolling bar windows (primary + higher timeframes) so strategy is ready on bar 1
-        warmup_bars = max(self._strategy.lookback_bars + 10, 50)
+        # Pre-seed rolling bar windows (primary + higher timeframes; >=250 1h bars so 240h Multi-Scale Hurst is live immediately)
+        warmup_bars = max(self._strategy.lookback_bars + 10, 250)
         end_utc = utc_now()
         for entry in self._entries:
             stream_mgr = self._streams[entry.broker]
@@ -483,6 +488,31 @@ class LiveRunner:
                         exc,
                     )
             await self._subscribe_entry_streams(entry)
+
+        # Cold-start warm replay: if ShadowArena has 0 activity after StateDB restore, replay last 36 seeded 1h bars
+        if not self._shadow_arena.has_activity and self._entries:
+            try:
+                inst_map_w = {e.instrument.symbol: e.instrument for e in self._entries}
+                ltf_w: dict[str, pd.DataFrame] = {}
+                htf_w: dict[str, pd.DataFrame | None] = {}
+                primary_tf = self._entries[0].timeframe
+                for e in self._entries:
+                    sm = self._streams[e.broker]
+                    df1 = sm.get_dataframe(e.instrument, e.timeframe)
+                    if not df1.empty:
+                        ltf_w[e.instrument.symbol] = df1
+                        htf_w[e.instrument.symbol] = sm.get_dataframe(e.instrument, "4h") if e.timeframe != "4h" else None
+                replayed = self._shadow_arena.warm_seed_from_bars(
+                    instruments=inst_map_w,
+                    ltf_by_symbol=ltf_w,
+                    htf_by_symbol=htf_w,
+                    timeframe=primary_tf,
+                    replay_bars=36,
+                )
+                if replayed > 0:
+                    logger.info("Warm-seeded ShadowArena & Thompson Bandit across %d historical bar closes.", replayed)
+            except Exception as exc:
+                logger.debug("ShadowArena warm seed skipped: %s", exc)
 
         if (
             self._settings.enable_lead_lag_guard
@@ -708,8 +738,13 @@ class LiveRunner:
         total_eq = sum(self._broker_equities.values())
 
         entry_notional = max(closed_pos.instrument.notional_value(abs(closed_pos.quantity), closed_pos.avg_entry_price), 1e-8)
-        pnl_pct = (realized_pnl / entry_notional) * 100.0
-        decayed_now = self._alpha_decay.record_trade_return(symbol, realized_pnl / entry_notional)
+        net_ret_frac = realized_pnl / entry_notional
+        pnl_pct = net_ret_frac * 100.0
+        decayed_now = self._alpha_decay.record_trade_return(symbol, net_ret_frac)
+        owner_arm = self._symbol_pod_owner.pop(symbol, self._strategy.strategy_id)
+        self._bandit.update(owner_arm, net_ret_frac)
+        if owner_arm != self._strategy.strategy_id:
+            self._bandit.update(self._strategy.strategy_id, net_ret_frac)
         if decayed_now:
             logger.warning("CUSUM Alpha-Decay triggered on %s: throttling slot size to %.0f%%.", symbol, self._alpha_decay.size_multiplier(symbol) * 100.0)
         hold_sec = max(0, int((utc_now() - closed_pos.updated_at).total_seconds()))
@@ -808,6 +843,8 @@ class LiveRunner:
         if signal_obj is None:
             return None
         self._last_symbol_note[symbol] = signal_obj.action.value
+        if signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
+            self._symbol_pod_owner[symbol] = str(signal_obj.metadata.get("pod_id") or self._strategy.strategy_id)
         if self._entries_paused and signal_obj.action in {SignalAction.LONG, SignalAction.SHORT}:
             self._last_symbol_note[symbol] = "PAUSED"
             logger.info("Entries PAUSED: skipping %s %s signal.", signal_obj.action.value, symbol)
@@ -1830,6 +1867,7 @@ class LiveRunner:
                     **self._beta_hedger.latest_snapshot.to_dict(),
                 }
                 state_batch["shadow_leaderboard"] = self._shadow_arena.leaderboard()
+                state_batch["shadow_arena_state"] = self._shadow_arena.export_state()
                 state_batch["bandit_state"] = self._bandit.export_state()
                 state_batch["bandit_summary"] = self._bandit.summary()
                 state_batch["alpha_decay_state"] = self._alpha_decay.export_state()

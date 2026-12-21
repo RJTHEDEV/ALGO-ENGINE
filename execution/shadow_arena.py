@@ -14,7 +14,7 @@ from typing import Any
 
 import pandas as pd
 
-from core.models import Bar, OrderBookSnapshot, Position, SignalAction
+from core.models import Bar, Instrument, OrderBookSnapshot, Position, SignalAction, ensure_utc
 from execution.bandit_allocator import DiscountedThompsonBandit
 from strategy.base import BaseStrategy
 
@@ -96,6 +96,14 @@ class ShadowArena:
     @property
     def bandit(self) -> DiscountedThompsonBandit:
         return self._bandit
+
+    @property
+    def total_closed_trades(self) -> int:
+        return sum(len(acc.closed_pnls) for acc in self._accounts.values())
+
+    @property
+    def has_activity(self) -> bool:
+        return any(acc.closed_pnls or acc.positions for acc in self._accounts.values())
 
     @property
     def challenger_ids(self) -> list[str]:
@@ -204,3 +212,123 @@ class ShadowArena:
             rows.append(row)
         rows.sort(key=lambda r: (r["return_pct"], r["profit_factor"]), reverse=True)
         return rows
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize virtual accounts & open shadow positions for SQLite persistence across restarts."""
+        accounts_out: dict[str, Any] = {}
+        for sid, acc in self._accounts.items():
+            pos_out = {
+                sym: {
+                    "quantity": pos.quantity,
+                    "avg_entry_price": pos.avg_entry_price,
+                    "market_price": pos.market_price,
+                    "stop_loss": pos.stop_loss,
+                    "updated_at": pos.updated_at.isoformat() if pos.updated_at else None,
+                }
+                for sym, pos in acc.positions.items()
+                if not pos.is_flat
+            }
+            accounts_out[sid] = {
+                "initial_capital": acc.initial_capital,
+                "cash": round(acc.cash, 6),
+                "peak_equity": round(acc.peak_equity, 6),
+                "max_drawdown_pct": round(acc.max_drawdown_pct, 6),
+                "closed_pnls": [round(x, 6) for x in acc.closed_pnls[-250:]],
+                "total_fees": round(acc.total_fees, 6),
+                "positions": pos_out,
+            }
+        return {"marks": {k: round(v, 8) for k, v in self._latest_marks.items()}, "accounts": accounts_out}
+
+    def restore_state(self, payload: dict[str, Any], instruments_by_symbol: dict[str, Instrument]) -> None:
+        """Restore virtual shadow accounts and open shadow positions from ``StateDB``."""
+        if not isinstance(payload, dict):
+            return
+        marks = payload.get("marks")
+        if isinstance(marks, dict):
+            for k, v in marks.items():
+                try:
+                    self._latest_marks[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
+        accs = payload.get("accounts")
+        if not isinstance(accs, dict):
+            return
+        for sid, raw in accs.items():
+            acc = self._accounts.get(str(sid))
+            if acc is None or not isinstance(raw, dict):
+                continue
+            acc.initial_capital = float(raw.get("initial_capital", acc.initial_capital))
+            acc.cash = float(raw.get("cash", acc.cash))
+            acc.peak_equity = float(raw.get("peak_equity", acc.peak_equity))
+            acc.max_drawdown_pct = float(raw.get("max_drawdown_pct", 0.0))
+            acc.closed_pnls = [float(x) for x in (raw.get("closed_pnls") or [])]
+            acc.total_fees = float(raw.get("total_fees", 0.0))
+            acc.positions.clear()
+            raw_pos = raw.get("positions")
+            if isinstance(raw_pos, dict):
+                for sym, pdata in raw_pos.items():
+                    inst = instruments_by_symbol.get(str(sym))
+                    if inst is None or not isinstance(pdata, dict):
+                        continue
+                    qty = float(pdata.get("quantity", 0.0))
+                    if abs(qty) <= 1e-12:
+                        continue
+                    ts_raw = pdata.get("updated_at")
+                    upd_dt = ensure_utc(str(ts_raw)) if ts_raw else ensure_utc(0)
+                    acc.positions[str(sym)] = Position(
+                        instrument=inst,
+                        quantity=qty,
+                        avg_entry_price=float(pdata.get("avg_entry_price", 0.0)),
+                        market_price=float(pdata.get("market_price", 0.0)),
+                        stop_loss=float(pdata["stop_loss"]) if pdata.get("stop_loss") is not None else None,
+                        updated_at=upd_dt,
+                    )
+
+    def warm_seed_from_bars(
+        self,
+        *,
+        instruments: dict[str, Instrument],
+        ltf_by_symbol: dict[str, pd.DataFrame],
+        htf_by_symbol: dict[str, pd.DataFrame | None],
+        timeframe: str = "1h",
+        replay_bars: int = 36,
+    ) -> int:
+        """Causally replay the last ``replay_bars`` seeded bars on cold start so ShadowArena & Bandit warm up immediately."""
+        if self.has_activity or not ltf_by_symbol:
+            return 0
+        events: list[tuple[pd.Timestamp, str, int]] = []
+        for sym, df in ltf_by_symbol.items():
+            if sym not in instruments or df.empty or len(df) < 85:
+                continue
+            start_i = max(80, len(df) - max(4, int(replay_bars)))
+            for idx in range(start_i, len(df)):
+                events.append((df["timestamp"].iloc[idx], sym, idx))
+        events.sort(key=lambda x: x[0])
+
+        htf_dur = pd.Timedelta(hours=4)
+        ltf_dur = pd.Timedelta(hours=1)
+        replayed = 0
+        for ts, sym, idx in events:
+            df = ltf_by_symbol[sym]
+            win_ltf = df.iloc[max(0, idx - 180) : idx + 1]
+            row = df.iloc[idx]
+            inst = instruments[sym]
+            bars_map: dict[str, pd.DataFrame] = {timeframe: win_ltf}
+            hdf = htf_by_symbol.get(sym)
+            if hdf is not None and not hdf.empty:
+                causal_h = hdf[(hdf["timestamp"] + htf_dur) <= (ts + ltf_dur)]
+                if not causal_h.empty:
+                    bars_map["4h"] = causal_h
+            bar = Bar(
+                timestamp=ts.to_pydatetime(),
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                volume=float(row["volume"]),
+                instrument=inst,
+                timeframe=timeframe,
+            )
+            self.on_bar(bar=bar, bars_by_tf=bars_map)
+            replayed += 1
+        return replayed
