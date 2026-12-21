@@ -43,7 +43,7 @@ flowchart LR
         RANK["1.2s SignalBatchRanker\n(Top-of-Hour Priority Ranking)"]
         RISK["Mandatory RiskManager Gate\n(Vol-Targeted Risk Parity, 3 Slots / 2 Dir,\n5% Soft DD Throttle, 10% Kill Switch)"]
         MAKER["Dynamic BBO PostOnly MakerExecutor\n(Avellaneda-Stoikov Skew, OFI/VPIN/Hawkes\n& Lead-Lag Adverse-Selection Pull)"]
-        SLTP["Server-Side SL & Climax Partial TP\n(+1.5R Breakeven, 2x ATR Trail,\n+4.0R 20% Scale-Out)"]
+        SLTP["Server-Side SL & 2-Stage Climax TP\n(+1.5R Breakeven, 2x ATR Trail,\n+4.0R 20% & +7.0R 25% Scale-Out)"]
     end
 
     subgraph Ops["Audit & Operator Cockpits"]
@@ -79,7 +79,7 @@ Continuously enforced by static AST and runtime tests in `tests/test_architectur
 ### Primary Alpha Engine (`multipod` — Default)
 - **Dual Trend Pods (`1h` entry / `4h` trend):** Pairs `SupertrendADX(mult=3.5, ADX>=28)` with `ChandelierTrend(22, 3.0x ATR, 4h ADX>=28)` inside `MultiPodStrategy`.
 - **72-Hour Vertical Exhaustion Gate (`ER72 <= 0.355`):** `HurstUniverseRotator` computes Kaufman's 3-day Efficiency Ratio and benches late vertical chase entries (`ER72 > 0.355`) while prioritizing coiled breakout setups (`Coiled`) and persistent trend leaders (`Lead`).
-- **+4.0R Climax Partial Take-Profit + Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` (with small-account `min_qty` safety), locks server-side SL to fee-buffered breakeven at `+1.5R`, and ratchets server-side SL strictly monotonically at `2.0x ATR`.
+- **2-Stage Climax Partial Take-Profit + Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` and a second `25%` parabolic climax slice at `+7.0R` (with small-account `min_qty` and `$5.00` runner-notional safety), locks server-side SL to fee-buffered breakeven at `+1.5R`, and ratchets server-side SL strictly monotonically at `2.0x ATR`.
 
 ### Online Regime & Adaptive Capital Allocation
 - **Heavy-Tailed Student-$t$ HMM (`strategy/hmm_regime.py`):** Online Bayesian filter ($\nu = 4.0$) outputting real-time posterior probabilities across `TREND`, `CHOP`, and `CASCADE` states alongside state velocity and Shannon entropy.
@@ -109,7 +109,8 @@ Validated via the LLVM-compiled `Numba` causal portfolio engine (`backtest/fast_
 |---|---|---|---|---|---|---|---|---|
 | Mature 24-Pair Baseline (`MultiPod v2` + Champion Rules) | — | — | — | `+405.1%` | `33.2%` | `44.5%` | `1.55` | `1.240` |
 | 33-Pair Watchlist (`MultiPod v2` + Champion Rules) | `+99.8%` | `+12.4%` | `+129.3%` | `+414.8%` | `21.8%` | `38.9%` | `1.58` | `1.232` |
-| **Active 40-Pair Slot-Accretive Watchlist (`config/watchlist.yaml`)** | **`+140.7%`** | **`+33.1%`** | **`+654.5%`** | **`+2,317.0%`** | **`25.7%`** | **`32.7%`** | **`2.40`** | **`1.656`** |
+| **Active 40-Pair Slot-Accretive Watchlist (`0.75` Slot Cap)** | `+140.7%` | `+33.1%` | `+654.5%` | `+2,317.0%` | **`25.7%`** | **`32.7%`** | `2.40` | **`1.656`** |
+| **Active 40-Pair Slot-Accretive Watchlist (`0.90` Slot Cap — Default)** | — | — | — | **`+2,869.4%`** | `28.0%` | `34.9%` | **`2.48`** | `1.587` |
 
 *(By comparison, equal-weight buy-and-hold across the underlying altcoin universe suffered `-28.7%` 3-year return with `-79.7%` max drawdown over the same window.)*
 
@@ -228,12 +229,12 @@ Key `.env` variables (see `config/.env.example` for the full list):
 | `RISK_MAX_OPEN_POSITIONS` | `3` | Max concurrent open positions across the 40-pair watchlist |
 | `RISK_MAX_SAME_DIRECTION_POSITIONS` | `2` | Max concurrent `LONG` or `SHORT` positions (prevents altcoin beta wipeouts) |
 | `RISK_MAX_RISK_PER_TRADE_PCT` | `0.03` | Base stop-loss dollar risk per trade (`3.0%` of live equity, auto-scaled by vol & shields) |
-| `RISK_MAX_POSITION_EQUITY_PCT` | `0.75` | Max notional per slot as a fraction of live equity (`75%` auto-compounding) |
+| `RISK_MAX_POSITION_EQUITY_PCT` | `0.90` | Max notional per slot as a fraction of live equity (`90%` auto-compounding within `3.0x` portfolio cap) |
 | `RISK_MAX_PORTFOLIO_LEVERAGE` | `3.0` | Hard portfolio gross leverage ceiling (`3.0x`) |
 | `RISK_SOFT_DRAWDOWN_THROTTLE_PCT` | `0.05` | Peak-to-trough drawdown (`5%`) where sizing automatically halves (`0.50x`) |
 | `RISK_MAX_DAILY_DRAWDOWN_PCT` | `0.10` | Hard daily loss kill switch (`10%`) — cancels open orders, flattens, and halts entries |
 | `TRAILING_STOP_ENABLED` | `true` | Server-side `+1.5R` breakeven lock + `2.0x ATR` monotonic trailing stop |
-| `PARTIAL_TP_ENABLED` | `true` | `+4.0R` `20%` climax profit scale-out via reduce-only maker order |
+| `PARTIAL_TP_ENABLED` | `true` | 2-stage climax profit scale-out (`+4.0R` `20%` + `+7.0R` `25%` via reduce-only maker orders) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | `""` | Enables mobile notifications & two-way Telegram remote control |
 | `GEMINI_API_KEY` | `""` | *(Optional)* Upgrades `CatalystGuard` from deterministic keyword rules to `gemini-3.5-flash-lite` |
 

@@ -274,6 +274,9 @@ class LiveRunner:
                 enabled=settings.partial_tp_enabled,
                 trigger_r_multiple=settings.partial_tp_r_multiple,
                 scale_out_fraction=settings.partial_tp_fraction,
+                stage2_enabled=settings.partial_tp_stage2_enabled,
+                stage2_r_multiple=settings.partial_tp_stage2_r_multiple,
+                stage2_fraction=settings.partial_tp_stage2_fraction,
             )
         )
         self._heartbeat_ping_url = settings.heartbeat_ping_url.get_secret_value().strip()
@@ -1616,7 +1619,8 @@ class LiveRunner:
                 else:
                     res = await broker.place_order(decision.order)
                 if res.status in {OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED, OrderStatus.SUBMITTED}:
-                    self._partial_tp.mark_scaled(symbol)
+                    target_st = int((decision.order.metadata or {}).get("partial_tp_stage") or 0) or None
+                    self._partial_tp.mark_scaled(symbol, stage=target_st)
                     await self._log_order(broker_name=broker.name, order=decision.order, result=res, risk_reason="APPROVED")
                     self._recent_events.appendleft(
                         {"ts": utc_now().strftime("%Y-%m-%d %H:%M"), "type": "PARTIAL_TP", "symbol": symbol, "detail": ptp_reason}

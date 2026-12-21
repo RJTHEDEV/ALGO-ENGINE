@@ -50,10 +50,10 @@ class Settings(BaseSettings):
     risk_max_risk_per_trade_pct: float = Field(default=0.03, gt=0.0, le=0.25)
     risk_max_position_notional_usd: float = Field(default=25_000.0, gt=0.0)
     risk_max_position_equity_pct: float | None = Field(
-        default=0.75,
+        default=0.90,
         gt=0.0,
         le=5.0,
-        description="Percentage of live equity per position slot for auto-compounding.",
+        description="Percentage of live equity per position slot for auto-compounding (3Y 40-pair optimal=0.90).",
     )
     risk_max_portfolio_leverage: float = Field(default=3.75, gt=0.0)
     risk_max_daily_drawdown_pct: float = Field(default=0.10, gt=0.0, le=0.50)
@@ -96,8 +96,14 @@ class Settings(BaseSettings):
         default=True,
         description="Bank 20% climax slice via reduce-only maker order at +4.0R while keeping 80% runner.",
     )
-    partial_tp_r_multiple: float = Field(default=4.0, gt=0.5, le=10.0)
+    partial_tp_r_multiple: float = Field(default=4.0, gt=0.5, le=15.0)
     partial_tp_fraction: float = Field(default=0.20, gt=0.0, lt=1.0)
+    partial_tp_stage2_enabled: bool = Field(
+        default=True,
+        description="Bank second 25% parabolic climax slice at +7.0R when runner clears $5 min notional.",
+    )
+    partial_tp_stage2_r_multiple: float = Field(default=7.0, gt=0.5, le=25.0)
+    partial_tp_stage2_fraction: float = Field(default=0.25, gt=0.0, lt=1.0)
     risk_vol_target_enabled: bool = Field(
         default=True,
         description="Scale position sizes inversely to realized asset volatility (Volatility-Targeted Risk Parity).",
