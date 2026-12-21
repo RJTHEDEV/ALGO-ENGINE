@@ -1,0 +1,34 @@
+# VC Cliff Token Unlock & Supply-Dilution Calendar (Asymmetric LONG-only Veto)
+# Blocks LONG entries in [-pre_hours, +post_hours] around >= 1.5% circulating-supply unlocks,
+# while allowing SHORT trend signals to trade dilution breakdowns freely.
+
+enabled: true
+min_supply_pct: 1.5
+pre_hours: 24.0
+post_hours: 18.0
+
+# Recurring monthly vesting cliff schedules for VC-backed watchlist perpetuals
+monthly_recurring:
+  - symbol: SUIUSDT
+    day_of_month: 1
+    hour_utc: 0
+    pct_circulating: 2.1
+    note: "SUI Monthly Series A/B & Community Cliff"
+  - symbol: ENAUSDT
+    day_of_month: 2
+    hour_utc: 7
+    pct_circulating: 1.8
+    note: "ENA Core Contributors & Investors Vesting"
+  - symbol: ONDOUSDT
+    day_of_month: 18
+    hour_utc: 0
+    pct_circulating: 2.4
+    note: "ONDO Ecosystem & Investor Unlock Window"
+  - symbol: WLDUSDT
+    day_of_month: 24
+    hour_utc: 0
+    pct_circulating: 1.7
+    note: "WLD TFH & Investor Vesting Tranche"
+
+# Explicit one-off major cliff unlock events (ISO-8601 UTC)
+events: []

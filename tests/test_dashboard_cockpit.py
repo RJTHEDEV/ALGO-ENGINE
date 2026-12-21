@@ -124,6 +124,15 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
             "macro_shield",
             {"enabled": True, "blackout": False, "next_event": {"name": "CPI"}, "minutes_to_next": 95.0},
         )
+        await db.save_state(
+            "market_intel",
+            {
+                "alt_venues": {"tracked_coins": 33, "hl_watchlist_oi_m": 830.7, "spot_backed": ["MNT", "BNB"], "perp_froth": ["NOT"]},
+                "stablecoins": {"total_b": 239.3, "delta_7d_b": -2.71, "delta_30d_b": -4.62, "regime": "LIQUIDITY_DRAIN"},
+                "token_unlocks": {"enabled": True, "active_long_vetoes": [], "upcoming_5d": ["WLD(71h)"]},
+                "session": {"name": "US_INSTITUTIONAL", "mins_to_funding": 140.0, "mult": 1.0},
+            },
+        )
 
     asyncio.run(_seed())
     data = asyncio.run(_fetch_dashboard_data(db_path, settings, fetch_live=False))
@@ -165,6 +174,9 @@ def test_dashboard_cockpit_renders_full_layout_drift_banner_and_empty_db(tmp_pat
     assert "$250 Goal:" in output
     assert "1.16x" in output
     assert "Student-t HMM" in output
+    assert "Hyperliquid & Spot" in output
+    assert "USDT+USDC Fuel" in output
+    assert "VC Cliff Unlocks" in output
     assert "Thompson Sampling Bandit" in output
     assert "Pend:2" in output
     assert "×4" in output

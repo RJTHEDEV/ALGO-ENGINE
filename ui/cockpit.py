@@ -246,6 +246,13 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
             h.append(" | Opt:STRESS(0.65x)", style="yellow")
         if cx.get("depeg_alert"):
             h.append(" | USDC DEPEG!", style="bold red")
+    stbl = m_intel.get("stablecoins") if isinstance(m_intel.get("stablecoins"), dict) else None
+    if stbl and stbl.get("total_b"):
+        d7 = float(stbl.get("delta_7d_b") or 0.0)
+        s_reg = str(stbl.get("regime") or "NEUTRAL")
+        s_col = "green" if s_reg == "INFLOW_EXPANSION" else ("yellow" if s_reg == "LIQUIDITY_DRAIN" else "dim")
+        h.append(" | Stbl7d:", style="dim")
+        h.append(f"{d7:+.1f}B", style=s_col)
     macro = data.get("macro_shield") or {}
     if isinstance(macro, dict) and macro.get("enabled"):
         if macro.get("blackout"):
@@ -874,6 +881,42 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
             "USDC Peg & F&G",
             f"USDC:${float(usdc):.4f}" if usdc else "USDC:-",
             f"Fear & Greed: {fg if fg is not None else '-'} ({cx.get('fear_greed_label') or '-'})",
+        )
+
+    alt_v = mi.get("alt_venues") if isinstance(mi.get("alt_venues"), dict) else {}
+    if alt_v:
+        hl_m = float(alt_v.get("hl_watchlist_oi_m") or 0.0)
+        sb = ", ".join(alt_v.get("spot_backed") or []) or "None"
+        pf = ", ".join(alt_v.get("perp_froth") or []) or "None"
+        left_t.add_row(
+            "Hyperliquid & Spot",
+            f"[cyan]HL OI: ${hl_m:,.1f}M[/cyan] | SpotLead: {sb}",
+            f"Perp-Froth Trim(0.65x): {pf}",
+        )
+
+    stbl_i = mi.get("stablecoins") if isinstance(mi.get("stablecoins"), dict) else {}
+    if stbl_i and stbl_i.get("total_b"):
+        s_reg = str(stbl_i.get("regime") or "NEUTRAL")
+        sc = "green" if s_reg == "INFLOW_EXPANSION" else ("yellow" if s_reg == "LIQUIDITY_DRAIN" else "white")
+        left_t.add_row(
+            "USDT+USDC Fuel",
+            f"[{sc}]${float(stbl_i['total_b']):.1f}B ({float(stbl_i.get('delta_7d_b', 0)):+.2f}B/7d)[/{sc}]",
+            f"30d: {float(stbl_i.get('delta_30d_b', 0)):+.2f}B | Regime: {s_reg}",
+        )
+
+    ul_i = mi.get("token_unlocks") if isinstance(mi.get("token_unlocks"), dict) else {}
+    if ul_i:
+        act_u = ", ".join(ul_i.get("active_long_vetoes") or [])
+        up_u = ", ".join(ul_i.get("upcoming_5d") or []) or "None"
+        u_st = f"[bold yellow]LONG VETO({act_u})[/bold yellow]" if act_u else "[green]CLEAR[/green]"
+        left_t.add_row("VC Cliff Unlocks", u_st, f"Upcoming 5d Cliffs: {up_u}")
+
+    sess_i = mi.get("session") if isinstance(mi.get("session"), dict) else {}
+    if sess_i:
+        left_t.add_row(
+            "Session & Funding",
+            f"{sess_i.get('name', '-')} ({float(sess_i.get('mult', 1.0)):.2f}x)",
+            f"Next 8h Funding Snapshot in {float(sess_i.get('mins_to_funding', 0)):.0f}m",
         )
 
     macro = data.get("macro_shield") or {}
