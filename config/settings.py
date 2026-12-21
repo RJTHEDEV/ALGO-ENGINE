@@ -92,6 +92,12 @@ class Settings(BaseSettings):
         default=True,
         description="Dynamically ratchet server-side stop-losses (breakeven at +1.5R, 2x ATR trail).",
     )
+    partial_tp_enabled: bool = Field(
+        default=True,
+        description="Bank 20% climax slice via reduce-only maker order at +4.0R while keeping 80% runner.",
+    )
+    partial_tp_r_multiple: float = Field(default=4.0, gt=0.5, le=10.0)
+    partial_tp_fraction: float = Field(default=0.20, gt=0.0, lt=1.0)
     risk_vol_target_enabled: bool = Field(
         default=True,
         description="Scale position sizes inversely to realized asset volatility (Volatility-Targeted Risk Parity).",

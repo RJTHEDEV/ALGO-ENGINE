@@ -44,6 +44,7 @@ from data.sentiment import BybitSentimentClient, SentimentSnapshot
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
 from execution.batch_ranker import SignalBatchRanker, score_entry_signal
+from execution.partial_tp import PartialTakeProfitManager, PartialTPConfig
 from execution.shadow_arena import ShadowArena
 from execution.state_db import StateDB
 from execution.telegram_control import TelegramController
@@ -263,6 +264,13 @@ class LiveRunner:
         self._trailing_stop = TrailingStopManager(
             TrailingStopConfig(enabled=settings.trailing_stop_enabled)
         )
+        self._partial_tp = PartialTakeProfitManager(
+            PartialTPConfig(
+                enabled=settings.partial_tp_enabled,
+                trigger_r_multiple=settings.partial_tp_r_multiple,
+                scale_out_fraction=settings.partial_tp_fraction,
+            )
+        )
         self._heartbeat_ping_url = settings.heartbeat_ping_url.get_secret_value().strip()
         self._metrics = ExecutionMetricsTracker()
         self._regime_allocator = RegimeAllocator()
@@ -393,6 +401,9 @@ class LiveRunner:
                 saved_sl = await self._db.load_state("trailing_stop_state")
                 if isinstance(saved_sl, dict):
                     self._trailing_stop.restore_state(saved_sl)
+                saved_ptp = await self._db.load_state("partial_tp_state")
+                if isinstance(saved_ptp, dict):
+                    self._partial_tp.restore_state(saved_ptp)
                 saved_decay = await self._db.load_state("alpha_decay_state")
                 if isinstance(saved_decay, dict):
                     self._alpha_decay.restore_state(saved_decay)
@@ -591,6 +602,7 @@ class LiveRunner:
                 if abs(event.position_qty) <= 1e-12:
                     closed_prev = self._positions.pop(event.symbol, None)
                     self._trailing_stop.clear_symbol(event.symbol)
+                    self._partial_tp.clear_symbol(event.symbol)
                 elif entry is not None:
                     prev = self._positions.get(event.symbol)
                     keep_ts = (
@@ -1140,6 +1152,7 @@ class LiveRunner:
                         )
                         if self._running and l_pos is not None and abs(b_qty) <= 1e-8 and abs(l_qty) > 1e-8:
                             self._trailing_stop.clear_symbol(symbol)
+                            self._partial_tp.clear_symbol(symbol)
                             closed_by_exchange.append((name, l_pos))
                     if symbol in broker_map:
                         bp = broker_map[symbol]
@@ -1403,6 +1416,10 @@ class LiveRunner:
             )
             if live_px is None or live_px <= 0:
                 continue
+            self._partial_tp.anchor_initial_r(
+                current_pos,
+                fallback_r=self._trailing_stop.export_state().get(symbol),
+            )
             new_sl, sl_reason = self._trailing_stop.compute_new_stop(
                 current_pos,
                 entry_df,
@@ -1436,6 +1453,79 @@ class LiveRunner:
                         )
                 except Exception as exc:
                     logger.debug("Intra-bar trailing SL check skipped for %s: %s", symbol, exc)
+
+    async def _evaluate_partial_tp_intrabar(self) -> None:
+        """Bank 20% climax slice at +4.0R via RiskManager-gated reduce-only order while keeping 80% runner."""
+        if not self._partial_tp.config.enabled or not self._positions:
+            return
+        equity = max(sum(self._broker_equities.values()), 1.0)
+        for symbol, current_pos in list(self._positions.items()):
+            if current_pos.is_flat or symbol in self._inflight_orders or self._partial_tp.is_scaled(symbol):
+                continue
+            entry = self._symbol_to_entry.get(symbol)
+            if entry is None:
+                continue
+            broker = self._brokers.get(entry.broker)
+            stream_mgr = self._streams.get(entry.broker)
+            if broker is None:
+                continue
+            book = stream_mgr.get_orderbook(symbol) if stream_mgr is not None else None
+            live_px = (
+                book.mid_price
+                if (book is not None and book.mid_price > 0)
+                else (current_pos.market_price if current_pos.market_price > 0 else 0.0)
+            )
+            if live_px <= 0.0:
+                continue
+
+            self._partial_tp.anchor_initial_r(
+                current_pos,
+                fallback_r=self._trailing_stop.export_state().get(symbol),
+            )
+            order, be_sl, ptp_reason = self._partial_tp.evaluate(
+                current_pos,
+                mark_price=live_px,
+                strategy_id=self._strategy.strategy_id,
+            )
+            if be_sl is not None and hasattr(broker, "modify_position_sl"):
+                try:
+                    if await broker.modify_position_sl(entry.instrument, be_sl):
+                        current_pos.stop_loss = be_sl
+                except Exception:
+                    pass
+            if order is None:
+                if ptp_reason:
+                    self._partial_tp.mark_scaled(symbol)
+                continue
+
+            decision = self._risk.evaluate(
+                order,
+                equity=equity,
+                open_positions=list(self._positions.values()),
+                mark_price=live_px,
+            )
+            if not decision.approved or decision.order is None:
+                continue
+
+            async with self._order_lock:
+                self._inflight_orders[symbol] = decision.order
+            try:
+                if self._maker_executor is not None and entry.broker == "bybit":
+                    res = await self._maker_executor.execute(broker, decision.order)
+                else:
+                    res = await broker.place_order(decision.order)
+                if res.status in {OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED, OrderStatus.SUBMITTED}:
+                    self._partial_tp.mark_scaled(symbol)
+                    await self._log_order(broker_name=broker.name, order=decision.order, result=res, risk_reason="APPROVED")
+                    self._recent_events.appendleft(
+                        {"ts": utc_now().strftime("%Y-%m-%d %H:%M"), "type": "PARTIAL_TP", "symbol": symbol, "detail": ptp_reason}
+                    )
+                    await self._alerter.send("FILL", f"[PARTIAL_TP] {symbol} {ptp_reason} @ ~{live_px:.5g}")
+            except Exception as exc:
+                logger.debug("Partial TP order skipped on %s: %s", symbol, exc)
+            finally:
+                async with self._order_lock:
+                    self._inflight_orders.pop(symbol, None)
 
     async def _capture_post_fill_markout(
         self,
@@ -1503,6 +1593,10 @@ class LiveRunner:
         if self._running and status == "OK":
             await self._ratchet_open_stops_intrabar()
             try:
+                await self._evaluate_partial_tp_intrabar()
+            except Exception as exc:
+                logger.debug("Partial TP evaluation skipped: %s", exc)
+            try:
                 await self._apply_macro_breakeven_locks()
             except Exception as exc:
                 logger.debug("Macro breakeven lock skipped: %s", exc)
@@ -1531,6 +1625,7 @@ class LiveRunner:
                     "risk_throttle": throttle_model.to_wire_string(),
                     "risk_runtime_state": self._risk.export_runtime_state(),
                     "trailing_stop_state": self._trailing_stop.export_state(),
+                    "partial_tp_state": self._partial_tp.export_state(),
                 }
                 # Persist L2 microstructure, lead-lag & feed health snapshot
                 live_l2 = 0
