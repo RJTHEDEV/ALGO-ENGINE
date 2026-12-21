@@ -57,6 +57,8 @@ from risk.manager import RiskDecision, RiskManager
 from risk.pipeline import OrderSizingPipeline
 from strategy.base import BaseStrategy
 from strategy.crypto_algos import (
+    SupertrendADXConfig,
+    SupertrendADXStrategy,
     SupertrendEnsembleConfig,
     SupertrendEnsembleStrategy,
     compute_pair_scanner_snapshot,
@@ -65,6 +67,7 @@ from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrat
 from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
 from strategy.regime_allocator import RegimeAllocator
 from strategy.universe_rotator import HurstUniverseRotator
+from strategy.volume_clock_pod import VolumeClockStrategyAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +242,17 @@ class LiveRunner:
                 ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe="1h", trend_timeframe="4h")),
                 SupertrendEnsembleStrategy(SupertrendEnsembleConfig(entry_timeframe="1h", trend_timeframe="4h")),
                 LiquidationExhaustionStrategy(LiquidationExhaustionConfig(entry_timeframe="1h")),
+                VolumeClockStrategyAdapter(
+                    SupertrendADXStrategy(
+                        SupertrendADXConfig(
+                            entry_timeframe="1h",
+                            trend_timeframe="4h",
+                            st_multiplier=3.5,
+                            adx_threshold=28.0,
+                        )
+                    ),
+                    bucket_mult=1.25,
+                ),
             ]
         )
         self._bandit = self._shadow_arena.bandit

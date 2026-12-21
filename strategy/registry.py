@@ -29,6 +29,7 @@ from strategy.mtf_trend_breakout import MTFTrendBreakoutConfig, MTFTrendBreakout
 from strategy.multi_pod import ADXGatedStrategy, MultiPodStrategy
 from strategy.starter_momentum import StarterDonchianATRConfig, StarterDonchianATRStrategy
 from strategy.universe_rotator import HurstGatedStrategy, HurstUniverseRotator, UniverseRotatorConfig
+from strategy.volume_clock_pod import VolumeClockStrategyAdapter
 
 StrategyFactory = Callable[[str, str, float, dict[str, Any]], BaseStrategy]
 
@@ -230,3 +231,16 @@ def _make_multipod(tf: str, trend_tf: str, _risk: float, params: dict[str, Any])
         )
         return HurstGatedStrategy(core_mp, rotator, preserve_strategy_id=True)
     return core_mp
+
+
+@register_strategy("volclock")
+def _make_volclock(tf: str, trend_tf: str, risk: float, params: dict[str, Any]) -> BaseStrategy:
+    """Information-driven Adaptive Dollar-Volume Clock MultiPod challenger (25.2% 3Y MaxDD)."""
+    base_mp = _make_multipod(tf, trend_tf, risk, params)
+    return VolumeClockStrategyAdapter(
+        base_mp,
+        entry_timeframe=tf,
+        trend_timeframe=trend_tf,
+        bucket_mult=float(params.get("bucket_mult", 1.25)),
+        max_merge_bars=int(params.get("max_merge_bars", 4)),
+    )
