@@ -64,6 +64,7 @@ from strategy.crypto_algos import (
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
 from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
 from strategy.regime_allocator import RegimeAllocator
+from strategy.universe_rotator import HurstUniverseRotator
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +252,7 @@ class LiveRunner:
         self._heartbeat_ping_url = settings.heartbeat_ping_url.get_secret_value().strip()
         self._metrics = ExecutionMetricsTracker()
         self._regime_allocator = RegimeAllocator()
+        self._universe_rotator = HurstUniverseRotator()
         self._recent_events: deque[dict[str, str]] = deque(maxlen=8)
         self._lead_lag_watcher: CrossVenueLeadLagWatcher | None = None
         self._entries_paused: bool = False
@@ -1526,7 +1528,7 @@ class LiveRunner:
                 lls: list[float] = []
                 per_sym_obi: dict[str, float] = {}
                 per_sym_matrix: dict[str, dict[str, Any]] = {}
-                is_v2_strat = "v2" in self._strategy.strategy_id.lower()
+                is_v2_strat = any(tag in self._strategy.strategy_id.lower() for tag in ("v2", "multipod"))
                 scan_st_mult = 3.5 if is_v2_strat else 2.5
                 scan_adx_thr = 28.0 if is_v2_strat else 20.0
                 for e in self._entries:
@@ -1633,6 +1635,16 @@ class LiveRunner:
                         state_batch["market_regime"] = reg.regime.value
                         state_batch["regime_posterior"] = reg.posterior
                         state_batch["hmm_regime_state"] = self._regime_allocator.hmm.export_state()
+                        ranked_univ = self._universe_rotator.rank_universe(univ_bars)
+                        state_batch["universe_rotation"] = {
+                            "leaders": [s.symbol.replace("USDT", "") for s in ranked_univ if s.tier == "LEADER"][:6],
+                            "coiled": [s.symbol.replace("USDT", "") for s in ranked_univ if s.tier == "COILED"][:6],
+                            "benched": [
+                                f"{s.symbol.replace('USDT', '')}(ER:{s.efficiency_ratio:.2f})"
+                                for s in ranked_univ
+                                if s.tier in {"BENCHED_CHOP", "BENCHED_EXHAUSTED"}
+                            ][:6],
+                        }
 
                 if self._recent_events:
                     state_batch["recent_events"] = list(self._recent_events)

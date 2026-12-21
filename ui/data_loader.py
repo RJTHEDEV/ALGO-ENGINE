@@ -168,7 +168,7 @@ async def _fetch_dashboard_data(
                     "('risk_throttle', 'risk_runtime_state', 'l2_telemetry', 'exec_metrics', 'market_regime', "
                     "'regime_posterior', 'recent_events', 'meta_filter', 'active_drift', 'market_intel', "
                     "'macro_shield', 'catalyst_guard', 'beta_hedge', 'shadow_leaderboard', 'bandit_summary', "
-                    "'alpha_decay_state', 'active_strategy')"
+                    "'alpha_decay_state', 'universe_rotation', 'active_strategy')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -287,7 +287,10 @@ async def _fetch_dashboard_data(
                                 )
                                 if len(b1) < 25 or len(b4) < 25:
                                     return w_entry.instrument.symbol, None
-                                is_v2 = "v2" in str(bot_kv.get("active_strategy") or "multipod_v2").lower()
+                                is_v2 = any(
+                                    tag in str(bot_kv.get("active_strategy") or "multipod_v2").lower()
+                                    for tag in ("v2", "multipod")
+                                )
                                 snap = compute_pair_scanner_snapshot(
                                     bars_to_dataframe(b1),
                                     bars_to_dataframe(b4),
@@ -377,6 +380,7 @@ async def _fetch_dashboard_data(
         "shadow_leaderboard": bot_kv.get("shadow_leaderboard") if isinstance(bot_kv.get("shadow_leaderboard"), list) else [],
         "bandit_summary": bot_kv.get("bandit_summary") if isinstance(bot_kv.get("bandit_summary"), list) else [],
         "alpha_decay_state": bot_kv.get("alpha_decay_state") if isinstance(bot_kv.get("alpha_decay_state"), dict) else {},
+        "universe_rotation": bot_kv.get("universe_rotation") if isinstance(bot_kv.get("universe_rotation"), dict) else {},
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,
     }

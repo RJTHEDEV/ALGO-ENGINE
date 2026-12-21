@@ -894,6 +894,12 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
         )
         left_t.add_row("Catalyst Veto Guard", c_st, f"Engine: {cat.get('model', 'deterministic_fallback')}")
 
+    urot = data.get("universe_rotation") or {}
+    if isinstance(urot, dict) and urot:
+        ld = ", ".join(urot.get("leaders") or []) or "None"
+        bn = ", ".join(urot.get("benched") or []) or "None"
+        left_t.add_row("Universe Rotator", f"[green]Lead: {ld}[/green]", f"Exhaustion Benched(ER>0.355): {bn}")
+
     right_t = Table(title="Thompson Sampling Bandit & Shadow Arena Pods", expand=True, box=None, pad_edge=False, padding=(0, 1))
     right_t.add_column("Pod / Challenger", style="bold white", no_wrap=True)
     right_t.add_column("Ret%", justify="right", no_wrap=True)
