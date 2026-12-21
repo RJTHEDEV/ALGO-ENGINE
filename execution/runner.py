@@ -1171,11 +1171,17 @@ class LiveRunner:
                     stop_loss=decision.order.stop_loss,
                     updated_at=result.timestamp,
                 )
+        pull_note = str((result.raw or {}).get("pull_reason") or "").strip() if isinstance(result.raw, dict) else ""
+        eff_reason = (
+            f"SHIELD: {pull_note}"
+            if (pull_note and result.status == OrderStatus.CANCELLED and result.filled_qty <= 0)
+            else decision.reason
+        )
         await self._log_order(
             broker_name=broker.name,
             order=decision.order,
             result=result,
-            risk_reason=decision.reason,
+            risk_reason=eff_reason,
         )
 
         if result.filled_qty > 0:
