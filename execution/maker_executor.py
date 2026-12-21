@@ -167,7 +167,13 @@ class MakerOrderExecutor:
             if adverse_ll >= self._config.max_adverse_lead_lag_bps:
                 return f"LEAD_LAG_PULL({adverse_ll:.1f}bps>={self._config.max_adverse_lead_lag_bps:.1f}bps)"
             if micro.hawkes_intensity >= self._config.max_hawkes_intensity:
-                return f"HAWKES_CASCADE_PULL({micro.hawkes_intensity:.2f}>={self._config.max_hawkes_intensity:.2f})"
+                # Only pull when liquidation cascade pushes adversely into our passive resting side
+                adverse_cascade = (
+                    (order.side == Side.BUY and micro.liquidation_imbalance <= 0.0)
+                    or (order.side == Side.SELL and micro.liquidation_imbalance >= 0.0)
+                )
+                if adverse_cascade:
+                    return f"HAWKES_CASCADE_PULL({micro.hawkes_intensity:.2f}>={self._config.max_hawkes_intensity:.2f})"
             adverse_ofi = -micro.ofi if order.side == Side.BUY else micro.ofi
             if adverse_ofi >= self._config.max_adverse_ofi:
                 return f"OFI_ADVERSE_PULL({adverse_ofi:.2f}>={self._config.max_adverse_ofi:.2f})"

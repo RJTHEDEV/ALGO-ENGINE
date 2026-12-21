@@ -63,12 +63,19 @@ async def test_bybit_ws_sharding_scales_cleanly_to_50_pairs() -> None:
 
     l2_keys = [k for k in adapter._ws_clients if k.startswith("linear:l2:")]
     kline_keys = [k for k in adapter._ws_clients if k.startswith("linear:kline:")]
-    assert len(l2_keys) == 5
+    assert len(l2_keys) == 8
     assert len(kline_keys) == 2
     for k in l2_keys:
-        assert len(adapter._ws_clients[k].l2_subs) == 10
+        assert len(adapter._ws_clients[k].l2_subs) <= 7
     for k in kline_keys:
         assert len(adapter._ws_clients[k].liq_subs) == 25
+
+
+def test_lead_lag_rejects_single_venue_ticker_collision_outlier() -> None:
+    watcher = CrossVenueLeadLagWatcher(["INITUSDT"], local_mid_provider=lambda _: 0.316)
+    # Different token on external spot trading 27% away (+2700 bps) must be ignored as a ticker collision
+    assert watcher.on_external_bbo("INITUSDT", 0.401, 0.402) == 0.0
+    assert watcher.get_dislocation_bps("INITUSDT") == 0.0
 
 
 def test_lead_lag_1000x_contract_scaling() -> None:

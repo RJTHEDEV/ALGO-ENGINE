@@ -204,8 +204,15 @@ class CrossVenueLeadLagWatcher:
             fair_px, dislocation_bps, _ = self._fv_engine.compute(sym, local_mid=local_mid, now=ts)
             self._fair_prices[sym] = fair_px
         else:
+            raw_disloc_bps = ((bbo.mid - local_mid) / local_mid) * 10_000.0
+            # Reject cross-exchange ticker collisions (e.g. different tokens sharing a ticker >150 bps apart)
+            if abs(raw_disloc_bps) > self._fv_engine._outlier_bps:
+                self._dislocations_bps[sym] = 0.0
+                if self._on_dislocation is not None:
+                    self._on_dislocation(sym, 0.0)
+                return 0.0
             self._fair_prices[sym] = bbo.mid
-            dislocation_bps = ((bbo.mid - local_mid) / local_mid) * 10_000.0
+            dislocation_bps = raw_disloc_bps
 
         self._dislocations_bps[sym] = dislocation_bps
         if self._on_dislocation is not None:

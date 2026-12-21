@@ -108,7 +108,7 @@ class BybitAdapter(BaseBroker):
     def _l2_pool_key(self, category: str, symbol: str) -> str:
         key = (category, symbol)
         if key not in self._symbol_l2_shard:
-            idx = len(self._symbol_l2_shard) % 5
+            idx = len(self._symbol_l2_shard) % 8
             self._symbol_l2_shard[key] = f"{category}:l2:{idx}"
         return self._symbol_l2_shard[key]
 
@@ -160,9 +160,9 @@ class BybitAdapter(BaseBroker):
             self._ws_clients[key] = WebSocket(
                 testnet=self._settings.bybit_testnet,
                 channel_type=channel_type,
-                ping_interval=20,
-                ping_timeout=15,
-                retries=20,
+                ping_interval=25,
+                ping_timeout=20,
+                retries=30,
             )
         return self._ws_clients[key]
 
@@ -619,13 +619,15 @@ class BybitAdapter(BaseBroker):
         def _on_message(raw_msg: Any) -> None:
             msg = _fast_loads(raw_msg)
             for item in msg.get("data") or []:
+                # Note: Bybit V5 publicTrade ``"L"`` is tickDirection ("PlusTick"/"MinusTick"), NOT liquidation;
+                # genuine forced liquidations arrive on the dedicated ``allLiquidation`` stream.
                 tick = TradeTick(
                     symbol=str(item.get("s", instrument.symbol)),
                     timestamp_utc=ensure_utc(int(item.get("T") or int(utc_now().timestamp() * 1000))),
                     price=float(item.get("p") or 0.0),
                     size=float(item.get("v") or 0.0),
                     side=Side.BUY if str(item.get("S", "")).lower() == "buy" else Side.SELL,
-                    is_liquidation=bool(item.get("L")) or str(item.get("BT", "")).lower() == "true",
+                    is_liquidation=False,
                 )
                 res = callback(tick)
                 if inspect.isawaitable(res):
