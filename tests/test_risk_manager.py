@@ -389,3 +389,41 @@ def test_vol_target_upscale_never_exceeds_effective_max_position_notional() -> N
     )
     dec = rm.evaluate(order, equity=19.10, open_positions=[], mark_price=0.2810)
     assert dec.approved is True, dec.reason
+
+
+def test_blown_out_capitulation_stop_and_min_lot_risk_override_blocked() -> None:
+    init_inst = Instrument(
+        symbol="INITUSDT",
+        exchange="BYBIT",
+        currency="USDT",
+        asset_class=AssetClass.CRYPTO_PERP,
+        tick_size=1e-5,
+        qty_step=1.0,
+        min_qty=1.0,
+    )
+    rm = RiskManager(
+        RiskConfig(
+            max_risk_per_trade_pct=0.03,
+            max_position_equity_pct=0.90,
+            max_portfolio_leverage=3.0,
+            duplicate_order_window_seconds=0,
+        )
+    )
+    # Exact live INITUSDT capitulation crash case: entry=0.1294, stop=0.19983 (+54.4% stop distance > 30% cap)
+    assert rm.calculate_position_size(
+        equity=68.19,
+        entry_price=0.1294,
+        stop_loss=0.19983,
+        instrument=init_inst,
+    ) == 0.0
+
+    bad_order = OrderRequest(
+        instrument=init_inst,
+        side=Side.SELL,
+        quantity=43.0,
+        stop_loss=0.19983,
+        timestamp=datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc),
+    )
+    dec = rm.evaluate(bad_order, equity=68.19, open_positions=[], mark_price=0.12529)
+    assert dec.approved is False
+    assert "BLOWN_OUT_STOP" in dec.reason

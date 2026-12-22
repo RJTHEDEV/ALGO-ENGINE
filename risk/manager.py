@@ -50,6 +50,12 @@ class RiskConfig(BaseModel):
     max_same_direction_positions: int | None = Field(default=None, ge=1)
     max_spread_bps: float = Field(default=35.0, gt=0.0)
     max_adverse_funding_rate: float = Field(default=0.0005, gt=0.0)
+    max_stop_distance_pct: float = Field(
+        default=0.30,
+        gt=0.02,
+        le=1.0,
+        description="Reject new entries whose initial 1R stop distance exceeds 30% (impossible-R capitulation blow-off guard).",
+    )
     vol_target_enabled: bool = Field(default=True)
     target_annual_vol: float = Field(default=0.80, gt=0.05, le=3.0)
     kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
@@ -366,7 +372,11 @@ class RiskManager:
         notional_cap = min(hard_notional_cap, hard_notional_cap * effective_scale)
         notional_cap_qty = notional_cap / (entry_price * instrument.contract_multiplier)
 
+        risk_per_unit = 0.0
         if stop_loss is not None and stop_loss > 0 and abs(entry_price - stop_loss) > 0:
+            stop_dist_pct = abs(entry_price - stop_loss) / entry_price
+            if stop_dist_pct > self._config.max_stop_distance_pct:
+                return 0.0
             risk_dollars = equity * eff_risk_pct * effective_scale
             risk_per_unit = abs(entry_price - stop_loss) * instrument.contract_multiplier
             risk_based_qty = risk_dollars / risk_per_unit
@@ -375,14 +385,18 @@ class RiskManager:
             raw_qty = notional_cap_qty
 
         qty = instrument.round_qty(raw_qty)
-        # Enforce Bybit linear perp $5.00 minimum order notional cleanly before submission
+        # Enforce Bybit linear perp $5.00 minimum order notional cleanly before submission,
+        # WITHOUT ever letting the $5.50 minimum lot override the account's max dollar stop risk!
         if instrument.asset_class == AssetClass.CRYPTO_PERP and equity >= 8.0 and qty > 0:
             min_notional_usd = 5.50
             unit_notional = entry_price * instrument.contract_multiplier
             if qty * unit_notional < min_notional_usd:
                 step = max(instrument.qty_step, 1e-8)
                 min_lot_qty = instrument.round_qty(((min_notional_usd / unit_notional) // step + 1) * step)
-                if min_lot_qty * unit_notional <= self.effective_max_position_notional(equity) * 1.0001:
+                max_allowed_risk_usd = equity * self._config.max_risk_per_trade_pct * 1.20
+                within_notional = min_lot_qty * unit_notional <= self.effective_max_position_notional(equity) * 1.0001
+                within_risk = (risk_per_unit <= 0.0) or (min_lot_qty * risk_per_unit <= max_allowed_risk_usd)
+                if within_notional and within_risk:
                     qty = min_lot_qty
                 else:
                     return 0.0
@@ -680,8 +694,23 @@ class RiskManager:
                         ),
                     )
 
-        # 5. Per-symbol notional exposure cap
+        # 5. Per-symbol notional exposure cap & blown-out stop-distance sanity gate
         ref_price = order.limit_price or mark_price
+        if (
+            not order.reduce_only
+            and order.stop_loss is not None
+            and order.stop_loss > 0
+            and ref_price > 0
+        ):
+            stop_dist_pct = abs(ref_price - order.stop_loss) / ref_price
+            if stop_dist_pct > self._config.max_stop_distance_pct:
+                return RiskDecision(
+                    approved=False,
+                    reason=(
+                        f"BLOWN_OUT_STOP: stop_dist={stop_dist_pct:.1%} > "
+                        f"limit={self._config.max_stop_distance_pct:.1%}"
+                    ),
+                )
         proposed_notional = order.instrument.notional_value(order.quantity, ref_price)
         if not order.reduce_only:
             existing_symbol_notional = sum(
