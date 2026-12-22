@@ -675,7 +675,7 @@ class BacktestEngine:
                     avg_entry_price=pos_entry_price,
                     market_price=mid,
                     unrealized_pnl=unrealized,
-                    updated_at=ts,
+                    updated_at=pos_entry_time,
                 )
                 if pos_qty != 0.0
                 else None
