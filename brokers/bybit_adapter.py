@@ -520,7 +520,22 @@ class BybitAdapter(BaseBroker):
                 )
             params["qty"] = f"{Decimal(str(rounded_qty)):f}".rstrip("0").rstrip(".")
 
-        resp = await asyncio.to_thread(http.amend_order, **params)
+        try:
+            resp = await asyncio.to_thread(http.amend_order, **params)
+        except Exception as exc:
+            if "110001" in str(exc) or "too late to" in str(exc).lower() or "order not exists" in str(exc).lower():
+                return OrderResult(
+                    client_order_id=broker_order_id,
+                    broker_order_id=broker_order_id,
+                    instrument=instrument,
+                    side=Side.BUY,
+                    quantity=rounded_qty or 0.0,
+                    limit_price=rounded_price,
+                    status=OrderStatus.REJECTED,
+                    timestamp=utc_now(),
+                    raw={"retCode": 110001, "retMsg": str(exc)},
+                )
+            raise
         ret_code = int(resp.get("retCode", 0) or 0)
         result = resp.get("result", {})
         return OrderResult(
@@ -808,13 +823,19 @@ class BybitAdapter(BaseBroker):
         """Cancel a single open order on Bybit."""
         self.validate_instrument(instrument)
         http = self._ensure_http()
-        resp = await asyncio.to_thread(
-            http.cancel_order,
-            category=self._category_for(instrument.asset_class),
-            symbol=instrument.symbol,
-            orderId=broker_order_id,
-        )
-        return resp.get("retCode", -1) == 0
+        try:
+            resp = await asyncio.to_thread(
+                http.cancel_order,
+                category=self._category_for(instrument.asset_class),
+                symbol=instrument.symbol,
+                orderId=broker_order_id,
+            )
+            return resp.get("retCode", -1) == 0
+        except Exception as exc:
+            # Bybit ErrCode 110001: order already filled or cancelled milliseconds before cancel arrived
+            if "110001" in str(exc) or "too late to cancel" in str(exc).lower() or "order not exists" in str(exc).lower():
+                return False
+            raise
 
     async def cancel_all_orders(
         self,
