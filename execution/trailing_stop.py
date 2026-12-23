@@ -25,7 +25,16 @@ class TrailingStopConfig(BaseModel):
         description="Extra favorable buffer past entry price when ratcheting to breakeven (covers fees).",
     )
     atr_period: int = Field(default=14, ge=2)
-    atr_trail_multiplier: float = Field(default=2.0, gt=0.1)
+    atr_trail_multiplier: float = Field(
+        default=2.5,
+        gt=0.1,
+        description="3-year-validated 2.5x ATR trailing distance once atr_trail_start_r is reached.",
+    )
+    atr_trail_start_r: float = Field(
+        default=2.5,
+        ge=0.0,
+        description="Minimum R-multiple profit required before ATR trailing tightens past breakeven (prevents choking early entries).",
+    )
     min_step_improvement_pct: float = Field(
         default=0.0015,
         ge=0.0,
@@ -132,16 +141,26 @@ class TrailingStopManager:
         trail_dist = atr * self._config.atr_trail_multiplier
 
         if position.quantity > 0:
-            # LONG position: SL must stay below current_price and only move UP
-            candidate = current_price - trail_dist
-            reason = f"ATR_TRAIL({self._config.atr_trail_multiplier:.1f}x)"
-
+            # LONG position: never choke initial structural stop before +breakeven_r_multiple!
             profit = current_price - entry
-            if profit >= initial_r * self._config.breakeven_r_multiple:
-                be_sl = entry * (1.0 + self._config.breakeven_buffer_pct)
-                if be_sl > candidate:
-                    candidate = be_sl
-                    reason = f"BREAKEVEN_RATCHET(>=+{self._config.breakeven_r_multiple:.1f}R)"
+            cur_r = profit / max(initial_r, 1e-12)
+            if cur_r < self._config.breakeven_r_multiple and cur_r < self._config.atr_trail_start_r:
+                return None, ""
+
+            candidate: float | None = None
+            reason = ""
+            if cur_r >= self._config.breakeven_r_multiple:
+                candidate = entry * (1.0 + self._config.breakeven_buffer_pct)
+                reason = f"BREAKEVEN_RATCHET(>=+{self._config.breakeven_r_multiple:.1f}R)"
+
+            if cur_r >= self._config.atr_trail_start_r:
+                atr_cand = current_price - trail_dist
+                if candidate is None or atr_cand > candidate:
+                    candidate = atr_cand
+                    reason = f"ATR_TRAIL({self._config.atr_trail_multiplier:.1f}x)"
+
+            if candidate is None:
+                return None, ""
 
             candidate = position.instrument.round_price(candidate)
             if candidate <= 0 or candidate >= current_price:
@@ -153,16 +172,26 @@ class TrailingStopManager:
                     return None, ""
             return candidate, reason
 
-        # SHORT position: SL must stay above current_price and only move DOWN
-        candidate = current_price + trail_dist
-        reason = f"ATR_TRAIL({self._config.atr_trail_multiplier:.1f}x)"
-
+        # SHORT position: never choke initial structural stop before +breakeven_r_multiple!
         profit = entry - current_price
-        if profit >= initial_r * self._config.breakeven_r_multiple:
-            be_sl = entry * (1.0 - self._config.breakeven_buffer_pct)
-            if be_sl < candidate:
-                candidate = be_sl
-                reason = f"BREAKEVEN_RATCHET(>=+{self._config.breakeven_r_multiple:.1f}R)"
+        cur_r = profit / max(initial_r, 1e-12)
+        if cur_r < self._config.breakeven_r_multiple and cur_r < self._config.atr_trail_start_r:
+            return None, ""
+
+        candidate = None
+        reason = ""
+        if cur_r >= self._config.breakeven_r_multiple:
+            candidate = entry * (1.0 - self._config.breakeven_buffer_pct)
+            reason = f"BREAKEVEN_RATCHET(>=+{self._config.breakeven_r_multiple:.1f}R)"
+
+        if cur_r >= self._config.atr_trail_start_r:
+            atr_cand = current_price + trail_dist
+            if candidate is None or atr_cand < candidate:
+                candidate = atr_cand
+                reason = f"ATR_TRAIL({self._config.atr_trail_multiplier:.1f}x)"
+
+        if candidate is None:
+            return None, ""
 
         candidate = position.instrument.round_price(candidate)
         if candidate <= 0 or candidate <= current_price:

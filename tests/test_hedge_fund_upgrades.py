@@ -100,6 +100,30 @@ def test_trailing_stop_long_breakeven_and_never_widens() -> None:
     assert wider_sl is None
 
 
+def test_trailing_stop_never_chokes_structural_stop_before_breakeven_r() -> None:
+    inst = _perp("MNTUSDT", tick=0.0001)
+    mgr = TrailingStopManager(
+        TrailingStopConfig(
+            enabled=True,
+            breakeven_r_multiple=1.5,
+            atr_trail_start_r=2.5,
+            atr_trail_multiplier=2.5,
+            atr_period=5,
+        )
+    )
+    # Exact MNTUSDT SHORT scenario: Entry=0.1863, structural SL=0.1919 (1R=0.0056)
+    pos = Position(instrument=inst, quantity=-54.0, avg_entry_price=0.1863, market_price=0.1865, stop_loss=0.1919)
+    df_flat = _bars_df([0.1863, 0.1864, 0.1862, 0.1865, 0.1864, 0.1865], spread=0.0005)
+    # At 0R / slightly underwater, must NEVER tighten SL from 0.1919 -> 0.1900!
+    sl_early, _ = mgr.compute_new_stop(pos, df_flat, live_mark_price=0.1866)
+    assert sl_early is None
+
+    # At +1.6R (0.1773), locks breakeven (+fee buffer) without choking with tight ATR
+    sl_be, reason_be = mgr.compute_new_stop(pos, df_flat, live_mark_price=0.1773)
+    assert sl_be is not None and sl_be < 0.1863
+    assert "BREAKEVEN" in reason_be
+
+
 def test_trailing_stop_short_ratchets_down_only() -> None:
     inst = _perp("XRPUSDT", tick=0.0001)
     mgr = TrailingStopManager(

@@ -1051,7 +1051,7 @@ class LiveRunner:
                         df=entry_df,
                         side=cand_side_e,
                         entry_price=bar.close,
-                        proposed_sl=signal_obj.stop_loss,
+                        proposed_sl=signal_obj.stop_loss_price,
                     )
                     if cl_assess is not None:
                         new_meta = dict(signal_obj.metadata)

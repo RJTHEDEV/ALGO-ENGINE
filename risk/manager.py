@@ -393,7 +393,7 @@ class RiskManager:
             if qty * unit_notional < min_notional_usd:
                 step = max(instrument.qty_step, 1e-8)
                 min_lot_qty = instrument.round_qty(((min_notional_usd / unit_notional) // step + 1) * step)
-                max_allowed_risk_usd = equity * self._config.max_risk_per_trade_pct * 1.20
+                max_allowed_risk_usd = equity * max(self._config.max_risk_per_trade_pct * 1.25, 0.02)
                 within_notional = min_lot_qty * unit_notional <= self.effective_max_position_notional(equity) * 1.0001
                 within_risk = (risk_per_unit <= 0.0) or (min_lot_qty * risk_per_unit <= max_allowed_risk_usd)
                 if within_notional and within_risk:
