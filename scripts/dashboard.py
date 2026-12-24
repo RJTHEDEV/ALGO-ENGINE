@@ -21,7 +21,13 @@ from rich.live import Live
 
 from config.settings import Settings
 from ui.cockpit import _render_dashboard, render_dashboard
-from ui.data_loader import _deduplicate_decisions, _fetch_dashboard_data, deduplicate_decisions, fetch_dashboard_data
+from ui.data_loader import (
+    _deduplicate_decisions,
+    _fetch_dashboard_data,
+    deduplicate_decisions,
+    fetch_dashboard_data,
+    silence_tui_background_loggers,
+)
 
 __all__ = [
     "_deduplicate_decisions",
@@ -63,6 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings = Settings()
+    silence_tui_background_loggers()
     db_path = args.db or settings.execution_sqlite_path
     fetch_live = (not args.offline) and (args.db is None)
     console = Console()

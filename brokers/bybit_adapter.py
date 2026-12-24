@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
@@ -57,6 +58,77 @@ _TIMEFRAME_TO_BYBIT_INTERVAL: dict[str, str] = {
 }
 
 _BYBIT_KLINE_PAGE_LIMIT = 1000
+_BYBIT_CLOCK_OFFSET_MS: int = 0
+_BYBIT_CLOCK_LAST_SYNC_MONO: float = 0.0
+_PYBIT_TIMESTAMP_PATCHED: bool = False
+
+
+def _install_pybit_clock_offset_hook() -> None:
+    """Patch ``pybit._helpers.generate_timestamp`` once so REST & WS auth track Bybit server time."""
+    global _PYBIT_TIMESTAMP_PATCHED
+    if _PYBIT_TIMESTAMP_PATCHED:
+        return
+    try:
+        import pybit._helpers as _pybit_helpers
+
+        def _synced_generate_timestamp() -> int:
+            return int(time.time() * 1000) + _BYBIT_CLOCK_OFFSET_MS
+
+        _pybit_helpers.generate_timestamp = _synced_generate_timestamp
+        _PYBIT_TIMESTAMP_PATCHED = True
+    except Exception:
+        pass
+
+
+def _update_clock_offset_from_server_resp(resp: Any, t0_ms: int, t1_ms: int) -> int | None:
+    """Update ``_BYBIT_CLOCK_OFFSET_MS`` from a Bybit ``/v5/market/time`` response."""
+    global _BYBIT_CLOCK_OFFSET_MS, _BYBIT_CLOCK_LAST_SYNC_MONO
+    if not isinstance(resp, dict):
+        return None
+    res = resp.get("result")
+    if not isinstance(res, dict):
+        return None
+    srv_ms: int | None = None
+    if res.get("timeNano"):
+        try:
+            srv_ms = int(res["timeNano"]) // 1_000_000
+        except (TypeError, ValueError):
+            srv_ms = None
+    elif res.get("timeSecond"):
+        try:
+            srv_ms = int(res["timeSecond"]) * 1000
+        except (TypeError, ValueError):
+            srv_ms = None
+    if srv_ms is None or srv_ms <= 0:
+        return None
+    _install_pybit_clock_offset_hook()
+    local_mid_ms = (t0_ms + t1_ms) // 2
+    new_offset = int(srv_ms - local_mid_ms)
+    prev_offset = _BYBIT_CLOCK_OFFSET_MS
+    _BYBIT_CLOCK_OFFSET_MS = new_offset
+    _BYBIT_CLOCK_LAST_SYNC_MONO = time.monotonic()
+    if abs(new_offset) >= 1500 and abs(new_offset - prev_offset) >= 1000:
+        logger.info(
+            "Synchronized Bybit clock offset: local PC clock drift %+d ms compensated automatically.",
+            -new_offset,
+        )
+    return new_offset
+
+
+def sync_bybit_clock(http: Any, *, force: bool = False, ttl_seconds: float = 300.0) -> int:
+    """Synchronize ``pybit`` signing timestamps against Bybit ``get_server_time`` (RTT-compensated)."""
+    if not hasattr(http, "get_server_time"):
+        return _BYBIT_CLOCK_OFFSET_MS
+    if not force and _BYBIT_CLOCK_LAST_SYNC_MONO > 0.0 and (time.monotonic() - _BYBIT_CLOCK_LAST_SYNC_MONO) < ttl_seconds:
+        return _BYBIT_CLOCK_OFFSET_MS
+    try:
+        t0 = int(time.time() * 1000)
+        resp = http.get_server_time()
+        t1 = int(time.time() * 1000)
+        _update_clock_offset_from_server_resp(resp, t0, t1)
+    except Exception:
+        pass
+    return _BYBIT_CLOCK_OFFSET_MS
 
 
 @dataclass(frozen=True)
@@ -140,12 +212,14 @@ class BybitAdapter(BaseBroker):
         if self._http is None:
             from pybit.unified_trading import HTTP
 
+            _install_pybit_clock_offset_hook()
             self._http = HTTP(
                 testnet=self._settings.bybit_testnet,
                 api_key=self._settings.bybit_api_key.get_secret_value() or None,
                 api_secret=self._settings.bybit_api_secret.get_secret_value() or None,
-                recv_window=20000,
+                recv_window=30000,
             )
+            sync_bybit_clock(self._http)
         return self._http
 
     def _ensure_ws(self, channel_type: str, *, pool_key: str | None = None) -> Any:
@@ -210,7 +284,10 @@ class BybitAdapter(BaseBroker):
     async def connect(self) -> None:
         http = self._ensure_http()
         logger.info("Connecting to Bybit (testnet=%s)", self._settings.bybit_testnet)
-        await asyncio.to_thread(http.get_server_time)
+        t0 = int(time.time() * 1000)
+        resp = await asyncio.to_thread(http.get_server_time)
+        t1 = int(time.time() * 1000)
+        _update_clock_offset_from_server_resp(resp, t0, t1)
         self._connected = True
 
     async def disconnect(self) -> None:
@@ -225,7 +302,10 @@ class BybitAdapter(BaseBroker):
             return False
         try:
             http = self._ensure_http()
+            t0 = int(time.time() * 1000)
             resp = await asyncio.to_thread(http.get_server_time)
+            t1 = int(time.time() * 1000)
+            _update_clock_offset_from_server_resp(resp, t0, t1)
             return resp.get("retCode", -1) == 0
         except Exception:
             return False

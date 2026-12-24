@@ -16,7 +16,27 @@ logging.getLogger("ib_async").setLevel(logging.CRITICAL)
 logging.getLogger("eventkit").setLevel(logging.CRITICAL)
 logging.getLogger("brokers.ibkr_adapter").setLevel(logging.CRITICAL)
 
-from brokers.bybit_adapter import BybitAdapter
+
+def silence_tui_background_loggers() -> None:
+    """Prevent third-party SDKs (pybit, urllib3, ib_async) from attaching raw stderr StreamHandlers over Rich TUI."""
+    if not logging.root.handlers:
+        logging.root.addHandler(logging.NullHandler())
+    for name in (
+        "pybit",
+        "pybit._http_manager",
+        "pybit._websocket_stream",
+        "urllib3",
+        "ib_async",
+        "eventkit",
+        "brokers.ibkr_adapter",
+    ):
+        lg = logging.getLogger(name)
+        lg.handlers.clear()
+        lg.setLevel(logging.CRITICAL + 10)
+        lg.propagate = False
+
+
+from brokers.bybit_adapter import BybitAdapter, sync_bybit_clock
 from brokers.ibkr_adapter import IBKRAdapter
 from config.settings import Settings
 from core.models import Position, bars_to_dataframe, ensure_utc, utc_now
@@ -26,6 +46,16 @@ from strategy.crypto_algos import compute_pair_scanner_snapshot
 
 _FALLBACK_SCAN_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
 _ENTRY_TS_CACHE: dict[tuple[str, str, float], datetime] = {}
+_DASHBOARD_BYBIT_CACHE: tuple[tuple[bool, bool, str], BybitAdapter] | None = None
+
+
+def _get_dashboard_bybit_adapter(settings: Settings) -> BybitAdapter:
+    """Reuse a single read-only Bybit HTTP session across TUI refreshes (avoids handler leaks & TCP churn)."""
+    global _DASHBOARD_BYBIT_CACHE
+    key = (settings.is_live, settings.bybit_testnet, settings.bybit_api_key.get_secret_value()[:6])
+    if _DASHBOARD_BYBIT_CACHE is None or _DASHBOARD_BYBIT_CACHE[0] != key:
+        _DASHBOARD_BYBIT_CACHE = (key, BybitAdapter(settings))
+    return _DASHBOARD_BYBIT_CACHE[1]
 
 
 def _deduplicate_decisions(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -201,10 +231,11 @@ async def _fetch_dashboard_data(
     ibkr_status: dict[str, Any] = {"connected": False, "equity": 0.0, "positions": 0}
 
     if fetch_live and settings.bybit_api_key.get_secret_value():
-        bybit = BybitAdapter(settings)
+        bybit = _get_dashboard_bybit_adapter(settings)
         try:
-            positions = await bybit.get_positions()
             http = bybit._ensure_http()
+            await asyncio.to_thread(sync_bybit_clock, http)
+            positions = await bybit.get_positions()
 
             # Hydrate true entry timestamp (survives bot/dashboard restarts instead of resetting to 00h00m)
             hydrated_positions: list[Position] = []
@@ -314,8 +345,6 @@ async def _fetch_dashboard_data(
                     bot_kv["l2_telemetry"] = l2_copy
         except Exception as exc:
             live_pos_error = str(exc)[:60]
-        finally:
-            await bybit.disconnect()
 
     if fetch_live:
         ibkr_dash_settings = settings.model_copy(update={"ibkr_client_id": settings.ibkr_client_id + 99})

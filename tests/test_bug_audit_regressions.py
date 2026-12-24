@@ -510,3 +510,37 @@ def test_multipod_prefer_highest_confidence_without_attribute_error() -> None:
     sig = mp.on_bars(inst, {"1h": _make_df(10)})
     assert sig is not None
     assert sig.metadata["pod_id"] == "pod_high"
+
+
+def test_bybit_clock_offset_sync_and_tui_logger_handler_guard() -> None:
+    import logging
+    import time
+    import pybit._helpers as pybit_helpers
+    from pybit.unified_trading import HTTP
+    import brokers.bybit_adapter as ba
+    from ui.data_loader import silence_tui_background_loggers
+
+    prev_offset = ba._BYBIT_CLOCK_OFFSET_MS
+    try:
+        # Simulate local PC clock lagging Bybit server by 21.5 seconds (ErrCode 10002 trigger)
+        fake_srv_ms = int(time.time() * 1000) + 21_500
+
+        class _DriftedServerHTTP:
+            def get_server_time(self) -> dict[str, Any]:
+                return {"retCode": 0, "result": {"timeNano": str(fake_srv_ms * 1_000_000)}}
+
+        offset = ba.sync_bybit_clock(_DriftedServerHTTP(), force=True)
+        assert 21_000 <= offset <= 22_000
+        synced_ts = pybit_helpers.generate_timestamp()
+        assert abs(synced_ts - fake_srv_ms) < 250
+
+        # TUI logger guard prevents pybit HTTP() from accumulating stderr StreamHandlers across refreshes
+        silence_tui_background_loggers()
+        hm_logger = logging.getLogger("pybit._http_manager")
+        for _ in range(5):
+            HTTP(testnet=True)
+        assert len(hm_logger.handlers) == 0
+        assert hm_logger.propagate is False
+    finally:
+        ba._BYBIT_CLOCK_OFFSET_MS = prev_offset
+
