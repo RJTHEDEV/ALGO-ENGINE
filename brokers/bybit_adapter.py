@@ -102,6 +102,7 @@ class BybitAdapter(BaseBroker):
         self._kline_page_limit = max(1, min(kline_page_limit, _BYBIT_KLINE_PAGE_LIMIT))
         self._connected = False
         self._filter_cache: dict[tuple[str, str], BybitInstrumentFilter] = {}
+        self._preloaded_categories: set[str] = set()
         self._symbol_l2_shard: dict[tuple[str, str], str] = {}
         self._symbol_kline_shard: dict[tuple[str, str], str] = {}
 
@@ -865,20 +866,85 @@ class BybitAdapter(BaseBroker):
             cancelled += len(resp.get("result", {}).get("list", []))
         return cancelled
 
+    async def _preload_category_filters(self, category: str = "linear") -> None:
+        """Bulk-cache Bybit instrument filters in one request so get_positions() always has accurate qty_step/tick_size."""
+        if category in self._preloaded_categories:
+            return
+        self._preloaded_categories.add(category)
+        http = self._ensure_http()
+        if not hasattr(http, "get_instruments_info"):
+            return
+        try:
+            resp = await asyncio.to_thread(http.get_instruments_info, category=category, limit=1000)
+        except TypeError:
+            try:
+                resp = await asyncio.to_thread(http.get_instruments_info, category=category)
+            except Exception:
+                return
+        except Exception:
+            return
+        for info in resp.get("result", {}).get("list", []) or []:
+            sym = str(info.get("symbol") or "").strip()
+            if not sym or (category, sym) in self._filter_cache:
+                continue
+            price_filter = info.get("priceFilter", {}) or {}
+            lot_filter = info.get("lotSizeFilter", {}) or {}
+            raw_tick = price_filter.get("tickSize")
+            raw_step = lot_filter.get("qtyStep") or lot_filter.get("basePrecision")
+            raw_min = lot_filter.get("minOrderQty")
+            if not raw_tick or not raw_step:
+                continue
+            try:
+                t_dec = Decimal(str(raw_tick))
+                s_dec = Decimal(str(raw_step))
+                m_dec = Decimal(str(raw_min)) if raw_min else s_dec
+                if t_dec > 0 and s_dec > 0 and m_dec > 0:
+                    self._filter_cache[(category, sym)] = BybitInstrumentFilter(
+                        tick_size=t_dec,
+                        qty_step=s_dec,
+                        min_order_qty=m_dec,
+                    )
+            except Exception:
+                continue
+
     async def get_positions(self) -> list[Position]:
         http = self._ensure_http()
+        await self._preload_category_filters("linear")
         resp = await asyncio.to_thread(http.get_positions, category="linear", settleCoin="USDT")
         positions: list[Position] = []
         for item in resp.get("result", {}).get("list", []):
-            size = float(item.get("size", 0.0) or 0.0)
+            raw_size_str = str(item.get("size", "0") or "0").strip()
+            size = float(raw_size_str or 0.0)
             if size == 0.0:
                 continue
+            sym = str(item["symbol"])
             signed_qty = size if item.get("side", "").lower() == "buy" else -size
+            flt = self._filter_cache.get(("linear", sym))
+            if flt is not None:
+                tick_sz = float(flt.tick_size)
+                qty_st = float(flt.qty_step)
+                min_q: float | None = float(flt.min_order_qty)
+            else:
+                # Safe decimal precision fallback so fractional positions (e.g. 0.28 VVVUSDT) never floor to 0.0
+                d_size = abs(Decimal(raw_size_str)).normalize()
+                size_exp = int(-d_size.as_tuple().exponent) if d_size.as_tuple().exponent < 0 else 0
+                qty_st = float(Decimal(10) ** (-size_exp)) if size_exp > 0 else 1.0
+                min_q = qty_st
+                raw_px_str = str(item.get("avgPrice") or item.get("markPrice") or "0.01").strip()
+                try:
+                    d_px = abs(Decimal(raw_px_str)).normalize()
+                    px_exp = int(-d_px.as_tuple().exponent) if d_px.as_tuple().exponent < 0 else 2
+                    tick_sz = float(Decimal(10) ** (-max(2, min(px_exp, 8))))
+                except Exception:
+                    tick_sz = 0.01
             inst = Instrument(
-                symbol=str(item["symbol"]),
+                symbol=sym,
                 exchange="BYBIT",
                 currency="USDT",
                 asset_class=AssetClass.CRYPTO_PERP,
+                tick_size=tick_sz,
+                qty_step=qty_st,
+                min_qty=min_q,
             )
             sl_raw = float(item.get("stopLoss") or 0.0)
             liq_raw = float(item.get("liqPrice") or 0.0)

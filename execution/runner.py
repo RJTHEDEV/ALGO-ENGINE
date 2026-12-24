@@ -309,6 +309,8 @@ class LiveRunner:
         }
         self._positions: dict[str, Position] = {}
         self._inflight_orders: dict[str, OrderRequest] = {}
+        self._optimistic_reservations: set[str] = set()
+        self._seen_closed_pnl_keys: set[str] = set()
         self._broker_equities: dict[str, float] = {}
         self._last_health: dict[str, bool] = {}
         self._running = False
@@ -394,11 +396,8 @@ class LiveRunner:
                 await stream_mgr.subscribe_orderbook(entry.instrument, depth=50)
                 await stream_mgr.subscribe_trades(entry.instrument)
                 await stream_mgr.subscribe_liquidations(entry.instrument)
-                if resync_l2 and hasattr(brk, "fetch_orderbook_snapshot"):
-                    snap = await brk.fetch_orderbook_snapshot(entry.instrument, depth=50)
-                    book = stream_mgr._orderbooks.get(entry.instrument.symbol)
-                    if book is not None:
-                        book.apply_snapshot(snap)
+                if resync_l2:
+                    await stream_mgr.resync_orderbook(entry.instrument, depth=50)
             except Exception as exc:
                 logger.warning("L2/trade stream subscription failed for %s: %s", entry.instrument.symbol, exc)
 
@@ -643,10 +642,19 @@ class LiveRunner:
             entry = self._symbol_to_entry.get(event.symbol)
             if event.event_type == "position" and event.position_qty is not None:
                 if abs(event.position_qty) <= 1e-12:
-                    closed_prev = self._positions.pop(event.symbol, None)
+                    if event.symbol in self._inflight_orders:
+                        # Resting/cancelling PostOnly entry quote is still in-flight; keep optimistic reservation
+                        # and NEVER mistake a 0-size WS position echo for a closed real position!
+                        return
+                    was_unfilled_reservation = event.symbol in self._optimistic_reservations
+                    self._optimistic_reservations.discard(event.symbol)
+                    popped = self._positions.pop(event.symbol, None)
+                    if not was_unfilled_reservation:
+                        closed_prev = popped
                     self._trailing_stop.clear_symbol(event.symbol)
                     self._partial_tp.clear_symbol(event.symbol)
                 elif entry is not None:
+                    self._optimistic_reservations.discard(event.symbol)
                     prev = self._positions.get(event.symbol)
                     keep_ts = (
                         prev.updated_at
@@ -663,6 +671,7 @@ class LiveRunner:
                         updated_at=keep_ts,
                     )
             elif event.event_type == "execution" and event.filled_qty > 0 and entry is not None:
+                self._optimistic_reservations.discard(event.symbol)
                 res = OrderResult(
                     client_order_id=event.client_order_id or event.broker_order_id,
                     broker_order_id=event.broker_order_id,
@@ -710,17 +719,46 @@ class LiveRunner:
             try:
                 http = broker._ensure_http()
                 if hasattr(http, "get_closed_pnl"):
-                    resp = await asyncio.to_thread(
-                        http.get_closed_pnl,
-                        category="linear",
-                        symbol=symbol,
-                        limit=1,
-                    )
-                    rows = (resp.get("result") or {}).get("list") or []
-                    if rows:
-                        top = rows[0]
-                        realized_pnl = float(top.get("closedPnl") or 0.0)
-                        exit_px = float(top.get("avgExitPrice") or exit_px or 0.0)
+                    for attempt in range(2):
+                        resp = await asyncio.to_thread(
+                            http.get_closed_pnl,
+                            category="linear",
+                            symbol=symbol,
+                            limit=3,
+                        )
+                        rows = (resp.get("result") or {}).get("list") or []
+                        matched_row: dict[str, Any] | None = None
+                        now_utc = utc_now()
+                        min_valid_dt = closed_pos.updated_at - timedelta(seconds=60)
+                        max_age_cutoff = now_utc - timedelta(minutes=30)
+                        for row in rows:
+                            raw_ts = row.get("updatedTime") or row.get("createdTime")
+                            oid = str(row.get("orderId") or "").strip()
+                            dedup_key = f"{symbol}:{oid}:{raw_ts or ''}" if (oid or raw_ts) else ""
+                            if dedup_key and dedup_key in self._seen_closed_pnl_keys:
+                                continue
+                            if raw_ts:
+                                try:
+                                    row_dt = ensure_utc(int(raw_ts))
+                                    if row_dt < min_valid_dt or row_dt < max_age_cutoff:
+                                        continue
+                                except (TypeError, ValueError):
+                                    pass
+                            matched_row = row
+                            if dedup_key:
+                                self._seen_closed_pnl_keys.add(dedup_key)
+                                if len(self._seen_closed_pnl_keys) > 2000:
+                                    self._seen_closed_pnl_keys.pop()
+                            break
+                        if matched_row is not None:
+                            realized_pnl = float(matched_row.get("closedPnl") or 0.0)
+                            exit_px = float(matched_row.get("avgExitPrice") or exit_px or 0.0)
+                            break
+                        if attempt == 0 and rows:
+                            # Exchange closed-pnl ledger can lag WS position event by ~0.5s; retry once
+                            await asyncio.sleep(0.6)
+                        else:
+                            break
             except Exception as exc:
                 logger.debug("Closed PnL lookup skipped for %s: %s", symbol, exc)
 
@@ -1103,7 +1141,10 @@ class LiveRunner:
                 self._inflight_orders[symbol] = decision.order
                 if decision.order.reduce_only:
                     self._positions.pop(symbol, None)
+                    self._optimistic_reservations.discard(symbol)
                 else:
+                    if prev_pos is None or prev_pos.is_flat:
+                        self._optimistic_reservations.add(symbol)
                     signed_qty = (
                         decision.order.quantity
                         if decision.order.side.value == "BUY"
@@ -1133,6 +1174,7 @@ class LiveRunner:
             logger.error("Order execution failed for %s: %s", symbol, exc)
             async with self._order_lock:
                 self._inflight_orders.pop(symbol, None)
+                self._optimistic_reservations.discard(symbol)
                 if prev_pos is not None:
                     self._positions[symbol] = prev_pos
                 else:
@@ -1150,7 +1192,7 @@ class LiveRunner:
         self._metrics.record_signal_to_ack((t_ack_ns - t_sig_ns) / 1_000_000.0)
         if result.filled_qty > 0:
             self._metrics.record_fill_type(
-                is_maker=(self._maker_executor is not None and decision.order.time_in_force == TimeInForce.POST_ONLY)
+                is_maker=(self._maker_executor is not None and result.order_type == OrderType.LIMIT)
             )
 
         # Atomically clear in-flight flag AND roll back or commit position under one lock
@@ -1158,11 +1200,13 @@ class LiveRunner:
         async with self._order_lock:
             self._inflight_orders.pop(symbol, None)
             if result.filled_qty <= 0 and result.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
+                self._optimistic_reservations.discard(symbol)
                 if prev_pos is not None:
                     self._positions[symbol] = prev_pos
                 else:
                     self._positions.pop(symbol, None)
             elif result.filled_qty > 0 and not decision.order.reduce_only:
+                self._optimistic_reservations.discard(symbol)
                 signed_fill = (
                     result.filled_qty if result.side.value == "BUY" else -result.filled_qty
                 )
@@ -1251,14 +1295,18 @@ class LiveRunner:
                     l_pos = self._positions.get(symbol)
                     l_qty = l_pos.quantity if (l_pos is not None and not l_pos.is_flat) else 0.0
                     if abs(b_qty - l_qty) > 1e-8:
-                        broker_discrepancies.append(
-                            {"broker": name, "symbol": symbol, "local_qty": l_qty, "broker_qty": b_qty}
-                        )
-                        if self._running and l_pos is not None and abs(b_qty) <= 1e-8 and abs(l_qty) > 1e-8:
-                            self._trailing_stop.clear_symbol(symbol)
-                            self._partial_tp.clear_symbol(symbol)
-                            closed_by_exchange.append((name, l_pos))
+                        was_unfilled_res = symbol in self._optimistic_reservations and abs(b_qty) <= 1e-8
+                        self._optimistic_reservations.discard(symbol)
+                        if not was_unfilled_res:
+                            broker_discrepancies.append(
+                                {"broker": name, "symbol": symbol, "local_qty": l_qty, "broker_qty": b_qty}
+                            )
+                            if self._running and l_pos is not None and abs(b_qty) <= 1e-8 and abs(l_qty) > 1e-8:
+                                self._trailing_stop.clear_symbol(symbol)
+                                self._partial_tp.clear_symbol(symbol)
+                                closed_by_exchange.append((name, l_pos))
                     if symbol in broker_map:
+                        self._optimistic_reservations.discard(symbol)
                         bp = broker_map[symbol]
                         entry_cfg = self._symbol_to_entry.get(symbol)
                         upd: dict[str, Any] = {}
@@ -1570,7 +1618,7 @@ class LiveRunner:
             return
         equity = max(sum(self._broker_equities.values()), 1.0)
         for symbol, current_pos in list(self._positions.items()):
-            if current_pos.is_flat or symbol in self._inflight_orders or self._partial_tp.is_scaled(symbol):
+            if current_pos.is_flat or symbol in self._inflight_orders or self._partial_tp.is_fully_scaled(symbol):
                 continue
             entry = self._symbol_to_entry.get(symbol)
             if entry is None:
@@ -1624,7 +1672,12 @@ class LiveRunner:
                     res = await self._maker_executor.execute(broker, decision.order)
                 else:
                     res = await broker.place_order(decision.order)
-                if res.status in {OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED, OrderStatus.SUBMITTED}:
+                did_fill = (
+                    res.filled_qty > 0
+                    or res.status in {OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED}
+                    or (res.status == OrderStatus.SUBMITTED and self._maker_executor is None)
+                )
+                if did_fill:
                     target_st = int((decision.order.metadata or {}).get("partial_tp_stage") or 0) or None
                     self._partial_tp.mark_scaled(symbol, stage=target_st)
                     await self._log_order(broker_name=broker.name, order=decision.order, result=res, risk_reason="APPROVED")
@@ -1951,8 +2004,19 @@ class LiveRunner:
             for name, brk in self._brokers.items():
                 try:
                     if not await brk.health_check():
+                        # Confirm with a second probe 2s later to ignore single transient REST hiccups
+                        await asyncio.sleep(2.0)
+                        if await brk.health_check():
+                            continue
                         logger.warning("Watchdog detected unhealthy broker '%s'; reconnecting...", name)
                         await self._alerter.send("DISCONNECT", f"Watchdog reconnecting broker '{name}'...")
+                        try:
+                            await brk.disconnect()
+                        except Exception:
+                            pass
+                        sm = self._streams.get(name)
+                        if sm is not None:
+                            sm.reset_subscriptions()
                         await brk.connect()
                         try:
                             await brk.subscribe_private_executions(self._on_private_execution)
@@ -1961,6 +2025,7 @@ class LiveRunner:
                         for entry in self._entries:
                             if entry.broker == name:
                                 await self._subscribe_entry_streams(entry, resync_l2=True)
+                                await asyncio.sleep(0.06)
                         await self.reconcile_once()
                         logger.info("Watchdog successfully restored broker '%s' (bars + L2 + private WS).", name)
                 except (ConnectionError, OSError, TimeoutError) as exc:

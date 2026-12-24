@@ -832,6 +832,7 @@ class TelegramController:
 
         target_sym = pos.instrument.symbol
         entry_cfg = self._runner._symbol_to_entry.get(target_sym)
+        inst = entry_cfg.instrument if entry_cfg is not None else pos.instrument
         brk_name = entry_cfg.broker if entry_cfg is not None else next(iter(self._runner._brokers.keys()))
         brk = self._runner._brokers[brk_name]
         if not hasattr(brk, "modify_position_sl"):
@@ -844,7 +845,7 @@ class TelegramController:
         fee_buf = 0.0012  # 12 bps covers round-trip fees + slight profit
 
         if pos.quantity > 0:
-            be_px = pos.instrument.round_price(pos.avg_entry_price * (1.0 + fee_buf))
+            be_px = inst.round_price(pos.avg_entry_price * (1.0 + fee_buf), mode="up")
             if mark <= be_px:
                 return (
                     f"Cannot lock BE on LONG <b>{html.escape(target_sym)}</b> yet: "
@@ -853,7 +854,7 @@ class TelegramController:
             if pos.stop_loss is not None and pos.stop_loss >= be_px:
                 return f"<b>{html.escape(target_sym)}</b> SL <code>{pos.stop_loss:.5g}</code> is already at or above breakeven!"
         else:
-            be_px = pos.instrument.round_price(pos.avg_entry_price * (1.0 - fee_buf))
+            be_px = inst.round_price(pos.avg_entry_price * (1.0 - fee_buf), mode="down")
             if mark >= be_px:
                 return (
                     f"Cannot lock BE on SHORT <b>{html.escape(target_sym)}</b> yet: "
@@ -862,7 +863,7 @@ class TelegramController:
             if pos.stop_loss is not None and pos.stop_loss > 0 and pos.stop_loss <= be_px:
                 return f"<b>{html.escape(target_sym)}</b> SL <code>{pos.stop_loss:.5g}</code> is already at or below breakeven!"
 
-        ok = await brk.modify_position_sl(pos.instrument, be_px)
+        ok = await brk.modify_position_sl(inst, be_px)
         if not ok:
             return f"Exchange rejected breakeven SL <code>{be_px:.5g}</code> on <b>{html.escape(target_sym)}</b>."
         pos.stop_loss = be_px
@@ -929,7 +930,13 @@ class TelegramController:
                         total_cancelled += await brk.cancel_all_orders(None, include_stop_orders=True)
                     except TypeError:
                         total_cancelled += await brk.cancel_all_orders(None)
-                positions = await brk.get_positions()
+                raw_positions = await brk.get_positions()
+                positions = [
+                    p.model_copy(update={"instrument": e_cfg.instrument})
+                    if (e_cfg := self._runner._symbol_to_entry.get(p.instrument.symbol)) is not None
+                    else p
+                    for p in raw_positions
+                ]
                 flatten_orders = RiskManager.build_flatten_orders(positions)
                 for order in flatten_orders:
                     order = order.model_copy(

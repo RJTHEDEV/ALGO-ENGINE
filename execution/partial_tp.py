@@ -82,6 +82,11 @@ class PartialTakeProfitManager:
     def current_stage(self, symbol: str) -> int:
         return self._stage_by_symbol.get(symbol.upper(), 0)
 
+    @property
+    def max_stages(self) -> int:
+        cfg = self._config
+        return 2 if (cfg.stage2_enabled and cfg.stage2_r_multiple > cfg.trigger_r_multiple) else 1
+
     def mark_scaled(self, symbol: str, *, stage: int | None = None) -> None:
         sym = symbol.upper()
         cur = self._stage_by_symbol.get(sym, 0)
@@ -90,6 +95,10 @@ class PartialTakeProfitManager:
 
     def is_scaled(self, symbol: str) -> bool:
         return self.current_stage(symbol) >= 1
+
+    def is_fully_scaled(self, symbol: str) -> bool:
+        """Return True only when all enabled climax scale-out stages (Stage 1 + optional Stage 2) are complete."""
+        return self.current_stage(symbol) >= self.max_stages
 
     def anchor_initial_r(self, position: Position, fallback_r: float | None = None) -> float:
         sym = position.instrument.symbol.upper()

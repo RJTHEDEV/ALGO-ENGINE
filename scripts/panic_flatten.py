@@ -40,7 +40,10 @@ async def panic_flatten_brokers(
     for name, brk in brokers.items():
         await brk.connect()
         try:
-            cancelled = await brk.cancel_all_orders(None)
+            try:
+                cancelled = await brk.cancel_all_orders(None, include_stop_orders=True)
+            except TypeError:
+                cancelled = await brk.cancel_all_orders(None)
             positions = await brk.get_positions()
             flatten_orders = RiskManager.build_flatten_orders(positions)
 

@@ -81,21 +81,34 @@ class LocalOrderBook:
 
     def apply_snapshot(
         self,
+        snapshot: OrderBookSnapshot | None = None,
         *,
-        bids: list[tuple[float, float]],
-        asks: list[tuple[float, float]],
-        update_id: int,
-        timestamp_utc: datetime,
+        bids: list[tuple[float, float]] | None = None,
+        asks: list[tuple[float, float]] | None = None,
+        update_id: int | None = None,
+        timestamp_utc: datetime | None = None,
         seq: int | None = None,
         checksum: int | None = None,
     ) -> OrderBookSnapshot:
         """Replace the local book with an authoritative snapshot and clear the stale flag."""
-        self._bids = {float(p): float(s) for p, s in bids if float(p) > 0 and float(s) > 0}
-        self._asks = {float(p): float(s) for p, s in asks if float(p) > 0 and float(s) > 0}
-        self._last_update_id = int(update_id)
+        if snapshot is not None:
+            raw_bids = [(lvl.price, lvl.size) for lvl in snapshot.bids]
+            raw_asks = [(lvl.price, lvl.size) for lvl in snapshot.asks]
+            eff_uid = snapshot.update_id if update_id is None else update_id
+            eff_ts = snapshot.timestamp_utc if timestamp_utc is None else timestamp_utc
+            eff_checksum = snapshot.checksum if checksum is None else checksum
+        else:
+            raw_bids = bids or []
+            raw_asks = asks or []
+            eff_uid = 1 if update_id is None else update_id
+            eff_ts = utc_now() if timestamp_utc is None else timestamp_utc
+            eff_checksum = checksum
+        self._bids = {float(p): float(s) for p, s in raw_bids if float(p) > 0 and float(s) > 0}
+        self._asks = {float(p): float(s) for p, s in raw_asks if float(p) > 0 and float(s) > 0}
+        self._last_update_id = int(eff_uid)
         self._last_seq = int(seq) if seq is not None else None
-        self._last_timestamp = ensure_utc(timestamp_utc)
-        self._checksum = checksum
+        self._last_timestamp = ensure_utc(eff_ts)
+        self._checksum = eff_checksum
         self._is_stale = False
         return self.snapshot()
 
@@ -388,11 +401,22 @@ class LiveStreamManager:
         # Phase 1: L2 order-book & microstructure state per symbol
         self._orderbooks: dict[str, LocalOrderBook] = {}
         self._trackers: dict[str, MicrostructureTracker] = {}
+        self._bar_subscribed: set[tuple[str, AssetClass, str]] = set()
+        self._ob_subscribed: set[str] = set()
         self._trade_subscribed: set[str] = set()
         self._liq_subscribed: set[str] = set()
         self._book_listeners: dict[str, list[OrderBookListener]] = defaultdict(list)
         self._trade_listeners: dict[str, list[TradeTickListener]] = defaultdict(list)
         self._resync_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    def reset_subscriptions(self) -> None:
+        """Clear underlying broker WS subscription flags before a watchdog reconnect without losing buffers/listeners."""
+        self._bar_subscribed.clear()
+        self._ob_subscribed.clear()
+        self._trade_subscribed.clear()
+        self._liq_subscribed.clear()
+        for book in self._orderbooks.values():
+            book.mark_stale()
 
     def seed_bars(self, instrument: Instrument, timeframe: str, df: pd.DataFrame) -> None:
         """Preload historical bars into the rolling buffer before starting live streaming."""
@@ -444,9 +468,10 @@ class LiveStreamManager:
     ) -> None:
         """Register a listener and subscribe to live bars on the underlying broker."""
         key = (instrument.symbol, instrument.asset_class, timeframe)
-        first_listener = len(self._listeners[key]) == 0
-        self._listeners[key].append(listener)
-        if first_listener:
+        if listener not in self._listeners[key]:
+            self._listeners[key].append(listener)
+        if key not in self._bar_subscribed:
+            self._bar_subscribed.add(key)
             await self._broker.subscribe_bars(instrument, timeframe, self._on_bar)
 
     async def subscribe_orderbook(
@@ -460,12 +485,12 @@ class LiveStreamManager:
         if not hasattr(self._broker, "subscribe_orderbook"):
             return
         sym = instrument.symbol
-        first = sym not in self._orderbooks
         self._orderbooks.setdefault(sym, LocalOrderBook(sym, depth=depth))
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
-        if listener is not None:
+        if listener is not None and listener not in self._book_listeners[sym]:
             self._book_listeners[sym].append(listener)
-        if first:
+        if sym not in self._ob_subscribed:
+            self._ob_subscribed.add(sym)
             await self._broker.subscribe_orderbook(
                 instrument,
                 lambda msg: self._handle_orderbook_frame(instrument, msg),
@@ -479,13 +504,31 @@ class LiveStreamManager:
     ) -> None:
         """Subscribe to public trade tape ticks and update rolling CVD / VPIN state."""
         sym = instrument.symbol
-        first = sym not in self._trade_subscribed
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
-        if listener is not None:
+        if listener is not None and listener not in self._trade_listeners[sym]:
             self._trade_listeners[sym].append(listener)
-        if first and hasattr(self._broker, "subscribe_trades"):
+        if sym not in self._trade_subscribed and hasattr(self._broker, "subscribe_trades"):
             self._trade_subscribed.add(sym)
             await self._broker.subscribe_trades(instrument, self._handle_trade_tick)
+
+    async def resync_orderbook(
+        self,
+        instrument: Instrument,
+        *,
+        depth: int = 50,
+    ) -> OrderBookSnapshot | None:
+        """Fetch a fresh REST order-book snapshot and apply it to both local book and microstructure tracker."""
+        if not hasattr(self._broker, "fetch_orderbook_snapshot"):
+            return None
+        sym = instrument.symbol
+        async with self._resync_locks[sym]:
+            snap: OrderBookSnapshot = await self._broker.fetch_orderbook_snapshot(instrument, depth=depth)
+            book = self._orderbooks.setdefault(sym, LocalOrderBook(sym, depth=depth))
+            applied = book.apply_snapshot(snap)
+            tracker = self._trackers.setdefault(sym, MicrostructureTracker(sym))
+            state = tracker.on_orderbook(applied, is_stale=False)
+            await self._dispatch_book(sym, applied, state)
+            return applied
 
     async def subscribe_liquidations(self, instrument: Instrument) -> None:
         """Subscribe to real-time forced liquidation prints and route into ``MicrostructureTracker``."""

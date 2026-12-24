@@ -148,7 +148,15 @@ class MultiPodStrategy(BaseStrategy):
             return None
 
         chosen_pod, chosen_sig = (
-            max(candidates, key=lambda item: float(item[1].confidence))
+            max(
+                candidates,
+                key=lambda item: float(
+                    item[1].metadata.get(
+                        "confidence",
+                        item[1].metadata.get("meta_prob", item[1].strength),
+                    )
+                ),
+            )
             if self._prefer_highest_confidence
             else candidates[0]
         )
