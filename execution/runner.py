@@ -1260,8 +1260,14 @@ class LiveRunner:
                             closed_by_exchange.append((name, l_pos))
                     if symbol in broker_map:
                         bp = broker_map[symbol]
+                        entry_cfg = self._symbol_to_entry.get(symbol)
+                        upd: dict[str, Any] = {}
+                        if entry_cfg is not None:
+                            upd["instrument"] = entry_cfg.instrument
                         if l_pos is not None and not l_pos.is_flat and (l_pos.quantity * bp.quantity > 0):
-                            bp = bp.model_copy(update={"updated_at": l_pos.updated_at})
+                            upd["updated_at"] = l_pos.updated_at
+                        if upd:
+                            bp = bp.model_copy(update=upd)
                         new_positions[symbol] = bp
 
                 per_broker_discs[name] = broker_discrepancies

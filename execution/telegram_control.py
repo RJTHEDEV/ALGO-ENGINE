@@ -877,6 +877,8 @@ class TelegramController:
 
         target_sym = pos.instrument.symbol
         entry = self._runner._symbol_to_entry.get(target_sym)
+        if entry is not None:
+            pos = pos.model_copy(update={"instrument": entry.instrument})
         brk_name = entry.broker if entry is not None else next(iter(self._runner._brokers.keys()))
         brk = self._runner._brokers[brk_name]
 
