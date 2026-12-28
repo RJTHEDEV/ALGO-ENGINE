@@ -102,15 +102,19 @@ def _update_clock_offset_from_server_resp(resp: Any, t0_ms: int, t1_ms: int) -> 
     if srv_ms is None or srv_ms <= 0:
         return None
     _install_pybit_clock_offset_hook()
+    rtt_ms = max(0, t1_ms - t0_ms)
+    if _BYBIT_CLOCK_LAST_SYNC_MONO > 0.0 and rtt_ms > 1500:
+        return _BYBIT_CLOCK_OFFSET_MS
     local_mid_ms = (t0_ms + t1_ms) // 2
-    new_offset = int(srv_ms - local_mid_ms)
+    new_offset = int(srv_ms - local_mid_ms) - 250
     prev_offset = _BYBIT_CLOCK_OFFSET_MS
     _BYBIT_CLOCK_OFFSET_MS = new_offset
     _BYBIT_CLOCK_LAST_SYNC_MONO = time.monotonic()
     if abs(new_offset) >= 1500 and abs(new_offset - prev_offset) >= 1000:
         logger.info(
-            "Synchronized Bybit clock offset: local PC clock drift %+d ms compensated automatically.",
+            "Synchronized Bybit clock offset: local PC clock drift %+d ms compensated automatically (rtt=%dms).",
             -new_offset,
+            rtt_ms,
         )
     return new_offset
 

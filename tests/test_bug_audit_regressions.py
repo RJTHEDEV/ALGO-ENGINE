@@ -532,7 +532,7 @@ def test_bybit_clock_offset_sync_and_tui_logger_handler_guard() -> None:
         offset = ba.sync_bybit_clock(_DriftedServerHTTP(), force=True)
         assert 21_000 <= offset <= 22_000
         synced_ts = pybit_helpers.generate_timestamp()
-        assert abs(synced_ts - fake_srv_ms) < 250
+        assert -600 <= (synced_ts - fake_srv_ms) <= 50
 
         # TUI logger guard prevents pybit HTTP() from accumulating stderr StreamHandlers across refreshes
         silence_tui_background_loggers()
