@@ -266,7 +266,7 @@ async def run_live_or_paper_mode(
         MakerOrderExecutor(
             MakerExecutionConfig(
                 enabled=True,
-                timeout_seconds=30.0,
+                timeout_seconds=settings.maker_timeout_seconds,
                 max_chase_bps=settings.maker_max_chase_bps,
                 max_toxicity_score=settings.maker_max_toxicity_score,
                 max_adverse_lead_lag_bps=settings.maker_max_adverse_lead_lag_bps,

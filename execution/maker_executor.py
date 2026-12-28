@@ -26,14 +26,14 @@ class MakerExecutionConfig(BaseModel):
     """Configuration for Dynamic BBO-Pegged PostOnly maker execution."""
 
     enabled: bool = True
-    timeout_seconds: float = Field(default=30.0, gt=0.0)
+    timeout_seconds: float = Field(default=45.0, gt=0.0)
     poll_interval_seconds: float = Field(default=0.5, gt=0.0)
     max_chase_bps: float = Field(
-        default=12.0,
+        default=16.0,
         ge=0.0,
         description="Maximum basis points to chase moving BBO via amend_order from initial anchor price.",
     )
-    max_amends: int = Field(default=8, ge=0)
+    max_amends: int = Field(default=10, ge=0)
     min_queue_volume_ratio: float = Field(
         default=0.20,
         ge=0.0,
@@ -47,7 +47,7 @@ class MakerExecutionConfig(BaseModel):
         description="Pull resting quote immediately if MicrostructureState.toxicity_score >= this threshold.",
     )
     max_adverse_lead_lag_bps: float = Field(
-        default=8.0,
+        default=16.0,
         gt=0.0,
         description="Pull resting quote immediately if external reference venue moves against us by >= this bps.",
     )
@@ -199,6 +199,11 @@ class MakerOrderExecutor:
         elif "meta_prob" in meta:
             meta_prob = float(meta["meta_prob"])
             expected_alpha_bps = max(0.0, (meta_prob - 0.50) * 180.0)
+        elif "htf_adx" in meta or "adx" in meta:
+            adx_val = float(meta.get("htf_adx") or meta.get("adx") or 0.0)
+            if adx_val < 28.0:
+                return False, ""
+            expected_alpha_bps = min(40.0, 12.0 + (adx_val - 28.0) * 1.2)
         else:
             return False, ""
 

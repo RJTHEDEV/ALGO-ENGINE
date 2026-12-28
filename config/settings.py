@@ -60,10 +60,10 @@ class Settings(BaseSettings):
     risk_max_open_positions: int = Field(default=5, ge=1)
     risk_duplicate_order_window_seconds: int = Field(default=30, ge=0)
     risk_soft_drawdown_throttle_pct: float = Field(
-        default=0.05,
+        default=0.12,
         gt=0.0,
         le=0.50,
-        description="Peak-to-trough drawdown threshold that halves position sizing until recovery.",
+        description="Peak-to-trough drawdown threshold that halves position sizing until recovery (clears at half).",
     )
     risk_throttle_scale: float = Field(default=0.5, gt=0.0, le=1.0)
     risk_max_correlation: float = Field(
@@ -158,9 +158,10 @@ class Settings(BaseSettings):
         default=True,
         description="Watch external reference venue (Binance BBO) for cross-venue lead-lag quote pulling.",
     )
-    maker_max_chase_bps: float = Field(default=12.0, ge=0.0)
+    maker_timeout_seconds: float = Field(default=45.0, gt=1.0)
+    maker_max_chase_bps: float = Field(default=16.0, ge=0.0)
     maker_max_toxicity_score: float = Field(default=0.75, gt=0.0, le=1.0)
-    maker_max_adverse_lead_lag_bps: float = Field(default=8.0, gt=0.0)
+    maker_max_adverse_lead_lag_bps: float = Field(default=16.0, gt=0.0)
     signal_batch_window_seconds: float = Field(
         default=1.2,
         ge=0.0,

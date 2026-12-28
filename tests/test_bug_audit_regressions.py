@@ -544,3 +544,40 @@ def test_bybit_clock_offset_sync_and_tui_logger_handler_guard() -> None:
     finally:
         ba._BYBIT_CLOCK_OFFSET_MS = prev_offset
 
+
+def test_expected_alpha_ioc_routes_high_adx_breakout_without_meta_prob() -> None:
+    from core.models import MicrostructureState
+    from execution.maker_executor import MakerExecutionConfig, MakerOrderExecutor
+
+    inst = Instrument(symbol="ONDOUSDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.0001, qty_step=1.0)
+    ex = MakerOrderExecutor(MakerExecutionConfig())
+    assert ex.config.timeout_seconds == 45.0
+    assert ex.config.max_chase_bps == 16.0
+    assert ex.config.max_adverse_lead_lag_bps == 16.0
+
+    micro = MicrostructureState(
+        symbol="ONDOUSDT",
+        timestamp_utc=datetime.now(timezone.utc),
+        spread_bps=4.0,
+        lead_lag_dislocation_bps=5.5,
+        micro_price_edge_bps=1.2,
+    )
+    high_adx_order = OrderRequest(
+        instrument=inst,
+        side=Side.BUY,
+        quantity=20.0,
+        metadata={"htf_adx": 34.0},
+    )
+    route, reason = ex.should_route_expected_alpha_ioc(high_adx_order, micro)
+    assert route is True and "ALPHA_IOC" in reason
+
+    low_adx_order = OrderRequest(
+        instrument=inst,
+        side=Side.BUY,
+        quantity=20.0,
+        metadata={"htf_adx": 22.0},
+    )
+    route_low, _ = ex.should_route_expected_alpha_ioc(low_adx_order, micro)
+    assert route_low is False
+
+
