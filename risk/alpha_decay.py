@@ -73,10 +73,10 @@ class CUSUMAlphaDecayGuard:
         cfg = self._config
         st.trades += 1
 
-        # One-sided downward CUSUM: accumulates when return_pct < expected - slack;
-        # recovers when winning trades exceed expected + slack.
+        # One-sided bounded downward CUSUM: accumulates when return_pct < expected - slack;
+        # capped at 1.25x threshold_h so historical outliers never permanently lock a symbol at 0.25x.
         drift = (cfg.expected_return_pct - cfg.slack_k) - float(return_pct)
-        st.cusum_neg = max(0.0, st.cusum_neg + drift)
+        st.cusum_neg = min(cfg.threshold_h * 1.25, max(0.0, st.cusum_neg + drift))
 
         if st.cusum_neg >= cfg.threshold_h:
             st.decayed = True
@@ -108,11 +108,13 @@ class CUSUMAlphaDecayGuard:
     def restore_state(self, payload: dict[str, Any] | None) -> None:
         if not isinstance(payload, dict):
             return
+        cap = self._config.threshold_h * 1.25
         for sym, item in payload.items():
             if not isinstance(item, dict):
                 continue
+            raw_c = min(cap, max(0.0, float(item.get("cusum_neg") or 0.0)))
             self._states[str(sym).upper()] = _SymbolDecayState(
-                cusum_neg=float(item.get("cusum_neg") or 0.0),
+                cusum_neg=raw_c,
                 trades=int(item.get("trades") or 0),
-                decayed=bool(item.get("decayed", False)),
+                decayed=bool(item.get("decayed", False)) and raw_c > self._config.threshold_h * self._config.recovery_ratio,
             )

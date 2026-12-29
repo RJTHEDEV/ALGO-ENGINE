@@ -498,11 +498,17 @@ class LiveRunner:
                         end_utc,
                     )
                     if hist_bars:
+                        hist_df = bars_to_dataframe(hist_bars)
                         stream_mgr.seed_bars(
                             entry.instrument,
                             tf,
-                            bars_to_dataframe(hist_bars),
+                            hist_df,
                         )
+                        if tf == entry.timeframe:
+                            self._l2_scalper_sleeve.seed_symbol_bars(entry.instrument.symbol, hist_df)
+                            for s_acc in self._shadow_arena._accounts.values():
+                                if hasattr(s_acc.strategy, "seed_symbol_bars"):
+                                    s_acc.strategy.seed_symbol_bars(entry.instrument.symbol, hist_df)
                         logger.info(
                             "Seeded %d warmup %s bars for %s (%s)",
                             len(hist_bars),

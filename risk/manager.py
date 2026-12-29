@@ -253,6 +253,7 @@ class RiskManager:
             "peak_equity": self._peak_equity,
             "last_equity": self._last_equity,
             "throttle_active": self._throttle_active,
+            "soft_drawdown_throttle_pct": self._config.soft_drawdown_throttle_pct,
             "kill_switch_active": self._kill_switch_active,
             "kill_switch_reason": self._kill_switch_reason,
         }
@@ -271,7 +272,18 @@ class RiskManager:
         if last_eq > 0 and self._last_equity <= 0:
             self._last_equity = last_eq
         if payload.get("throttle_active") is not None:
-            self._throttle_active = bool(payload["throttle_active"])
+            restored_thr = bool(payload["throttle_active"])
+            saved_thr_cfg = payload.get("soft_drawdown_throttle_pct")
+            cur_dd = self.current_peak_drawdown
+            # If user raised soft_drawdown_throttle_pct above current drawdown, clear stale legacy throttle
+            if (
+                restored_thr
+                and (saved_thr_cfg is None or float(saved_thr_cfg) != self._config.soft_drawdown_throttle_pct)
+                and cur_dd < self._config.soft_drawdown_throttle_pct
+            ):
+                self._throttle_active = False
+            else:
+                self._throttle_active = restored_thr
 
         if payload.get("utc_day") == today_iso:
             d_start = payload.get("daily_start_equity")

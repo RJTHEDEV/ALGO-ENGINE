@@ -74,14 +74,24 @@ class _StreamingL2SymbolState:
         closes = clean["close"].astype(float).to_numpy()
         highs = clean["high"].astype(float).to_numpy()
         lows = clean["low"].astype(float).to_numpy()
+        # Detect bar spacing: if seeded from 1h bars (60m = 4x 15m), interpolate 4 sub-steps per bar
+        # so 15m EMA8/EMA21 separation matches true 15m scale instead of 4x wider 1h separation.
+        ts_diffs = clean["timestamp"].diff().dt.total_seconds().dropna()
+        med_dt_s = float(ts_diffs.median()) if not ts_diffs.empty else 900.0
+        sub_steps = max(1, min(8, int(round(med_dt_s / 900.0))))
         e8 = float(closes[0])
         e21 = float(closes[0])
+        prev_c = float(closes[0])
         for c in closes[1:]:
-            e8 = (2.0 / 9.0) * float(c) + (7.0 / 9.0) * e8
-            e21 = (2.0 / 22.0) * float(c) + (20.0 / 22.0) * e21
+            cur_c = float(c)
+            for step_k in range(1, sub_steps + 1):
+                interp_c = prev_c + (cur_c - prev_c) * (step_k / float(sub_steps))
+                e8 = (2.0 / 9.0) * interp_c + (7.0 / 9.0) * e8
+                e21 = (2.0 / 22.0) * interp_c + (20.0 / 22.0) * e21
+            prev_c = cur_c
         self.ema8_15 = e8
         self.ema21_15 = e21
-        self.bars_15m = max(self.bars_15m, len(closes))
+        self.bars_15m = max(self.bars_15m, len(closes) * sub_steps)
         last_c = max(float(closes[-1]), 1e-9)
         last_bar_ts = float(clean["timestamp"].iloc[-1].timestamp())
         med_rng_pct = float(pd.Series((highs - lows) / last_c).median())
@@ -254,6 +264,10 @@ class L2MakerScalperConfig(BaseModel):
         description="Fee-covering buffer (+9 bps covers 2bp maker entry + 6.5bp taker scratch).",
     )
     target_risk_pct: float | None = Field(default=0.015, gt=0.0, le=0.15)
+    allowed_symbols: tuple[str, ...] | None = Field(
+        default=None,
+        description="Optional whitelist of ultra-liquid tight-spread major symbols eligible for L2 scalping.",
+    )
 
     @classmethod
     def champion_v2(cls) -> "L2MakerScalperConfig":
@@ -280,6 +294,20 @@ class L2MakerScalperConfig(BaseModel):
             breakeven_trigger_r=1.0,
             breakeven_buffer_pct=0.0009,
             target_risk_pct=0.015,
+            allowed_symbols=(
+                "SOLUSDT",
+                "XRPUSDT",
+                "DOGEUSDT",
+                "SUIUSDT",
+                "UNIUSDT",
+                "LINKUSDT",
+                "BCHUSDT",
+                "ADAUSDT",
+                "LTCUSDT",
+                "NEARUSDT",
+                "ENAUSDT",
+                "AVAXUSDT",
+            ),
         )
 
 
@@ -579,6 +607,8 @@ class L2MakerScalperStrategy(BaseStrategy):
     ) -> Signal | None:
         cfg = self._config
         sym = instrument.symbol.upper()
+        if cfg.allowed_symbols is not None and sym not in cfg.allowed_symbols:
+            return None
         ts = state.timestamp_utc
 
         if state.toxicity_score >= cfg.max_entry_toxicity:

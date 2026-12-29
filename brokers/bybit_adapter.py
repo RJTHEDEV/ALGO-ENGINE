@@ -405,13 +405,19 @@ class BybitAdapter(BaseBroker):
         ws = self._ensure_ws(channel_type, pool_key=self._kline_pool_key(channel_type, instrument.symbol))
 
         loop = asyncio.get_running_loop()
+        last_confirmed_start_ms = -1
 
         def _handle_kline(message: dict[str, Any]) -> None:
+            nonlocal last_confirmed_start_ms
             for item in message.get("data", []):
                 if not item.get("confirm", False):
                     continue
+                start_ms = int(item["start"])
+                if start_ms <= last_confirmed_start_ms:
+                    continue
+                last_confirmed_start_ms = start_ms
                 bar = Bar(
-                    timestamp=ensure_utc(int(item["start"])),
+                    timestamp=ensure_utc(start_ms),
                     open=float(item["open"]),
                     high=float(item["high"]),
                     low=float(item["low"]),

@@ -581,3 +581,93 @@ def test_expected_alpha_ioc_routes_high_adx_breakout_without_meta_prob() -> None
     assert route_low is False
 
 
+@pytest.mark.asyncio
+async def test_bybit_kline_dedup_stale_throttle_clear_and_scalper_major_whitelist() -> None:
+    from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
+
+    # 1. Stale 5% throttle_active=True clears automatically when config is raised to 12% (at 7.37% DD)
+    rm_new = RiskManager(RiskConfig(soft_drawdown_throttle_pct=0.12))
+    rm_new.restore_runtime_state(
+        {
+            "peak_equity": 69.35,
+            "last_equity": 64.24,
+            "throttle_active": True,
+            "soft_drawdown_throttle_pct": 0.05,
+        }
+    )
+    assert rm_new.throttle_active is False
+    assert rm_new.current_risk_scale == 1.0
+
+    # 2. BybitAdapter.subscribe_bars deduplicates 3x duplicate confirm=True packets for the same candle
+    captured_ws_cb: dict[str, Any] = {}
+
+    class _MockWS:
+        def kline_stream(self, *, interval: str, symbol: str, callback: Any) -> None:
+            captured_ws_cb["cb"] = callback
+
+    settings = Settings(_env_file=None, bybit_testnet=True, live_trading=False)
+    adapter = BybitAdapter(settings, ws_clients={"linear": _MockWS()})
+    inst = Instrument(symbol="ZECUSDT", exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP)
+    received: list[Bar] = []
+    await adapter.subscribe_bars(inst, "1h", lambda b: received.append(b))
+
+    kline_pkt = {
+        "data": [
+            {
+                "start": 1798498800000,
+                "open": "810.0",
+                "high": "820.0",
+                "low": "809.0",
+                "close": "817.67",
+                "volume": "150.0",
+                "confirm": True,
+            }
+        ]
+    }
+    captured_ws_cb["cb"](kline_pkt)
+    captured_ws_cb["cb"](kline_pkt)
+    captured_ws_cb["cb"](kline_pkt)
+    assert len(received) == 1
+
+    # 3. champion_v2 L2 scalper blocks illiquid micro-caps (BLESSUSDT) even when spread/OFI pass
+    scalper = L2MakerScalperStrategy(L2MakerScalperConfig.champion_v2())
+    bless_inst = Instrument(symbol="BLESSUSDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.00001, qty_step=10.0)
+    wed_t0 = datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc)
+    up_1h = pd.DataFrame(
+        [
+            {
+                "timestamp": wed_t0 + timedelta(hours=i),
+                "open": 0.0100 + i * 0.0001,
+                "high": 0.0102 + i * 0.0001,
+                "low": 0.0099 + i * 0.0001,
+                "close": 0.0101 + i * 0.0001,
+                "volume": 50000.0,
+            }
+            for i in range(25)
+        ]
+    )
+    scalper.seed_symbol_bars("BLESSUSDT", up_1h)
+    from core.models import MicrostructureState
+
+    ts_tick = wed_t0 + timedelta(hours=26)
+    book = OrderBookSnapshot(
+        symbol="BLESSUSDT",
+        timestamp_utc=ts_tick,
+        update_id=1,
+        bids=(OrderBookLevel(0.01260, 50000.0),),
+        asks=(OrderBookLevel(0.01261, 5000.0),),
+    )
+    micro = MicrostructureState(
+        symbol="BLESSUSDT",
+        timestamp_utc=ts_tick,
+        obi=0.70,
+        ofi=0.40,
+        cvd=50000.0,
+        toxicity_score=0.20,
+        spread_bps=book.spread_bps,
+        micro_price_edge_bps=book.micro_price_edge_bps,
+    )
+    assert scalper.on_l2_tick(bless_inst, book, micro, None) is None
+
+
+
