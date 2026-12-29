@@ -28,28 +28,29 @@ Engineered for **all-weather survival and compounding across bull, bear, and cho
 ```mermaid
 flowchart LR
     subgraph Feeds["Real-Time Market & Macro Feeds"]
-        BY["Bybit V5 Sharded WS\n(5x L2 orderbook.50 + 2x Kline/Liq + Private WS)"]
-        LL["Binance + Coinbase Spot WS\n(Synthetic Fair-Value BBO)"]
+        BY["Bybit V5 Sharded WS + Clock Sync\n(8x L2 orderbook.50 + 2x Kline/Liq + Private WS)"]
+        LL["Binance + Coinbase Spot WS\n(Synthetic Fair-Value BBO + 1000* Scaling)"]
         INTEL["Cross-Exchange & Macro Intel\n(Hyperliquid Whale OI, Deribit DVOL,\nETH/BTC 4h, Stablecoin Mints, Bybit Announcements)"]
     end
 
     subgraph Alpha["Decoupled Strategy & Regime Stack"]
-        MP["MultiPod v2 Coordinator\n(Supertrend 3.5/ADX28 + Chandelier/ADX28\n+ ER72 <= 0.355 Exhaustion Gate)"]
+        MP["MultiPod v2 Coordinator (1h/4h)\n(Supertrend 3.5/ADX28 + Chandelier/ADX28\n+ ER72 <= 0.355 Exhaustion Gate)"]
+        SCALP["Sub-Second 1s L2 Maker Scalper (scalper_v2)\n(Stoikov Micro-Price + CKS OFI + OBI + 15m Gap\nLive ShadowArena + Optional CHOP Sleeve)"]
         HMM["Student-t HMM Regime &\nThompson Bandit / Shadow Arena"]
         SHIELDS["Pre-Trade Shields\n(Macro FOMC/CPI/NFP, VC Cliff Unlocks,\nCatalyst Veto Guard, Weekend/Funding Trim)"]
     end
 
     subgraph Exec["Risk & Execution Engine"]
         RANK["1.2s SignalBatchRanker\n(Top-of-Hour Priority Ranking)"]
-        RISK["Mandatory RiskManager Gate\n(Vol-Targeted Risk Parity, 3 Slots / 2 Dir,\n5% Soft DD Throttle, 10% Kill Switch)"]
-        MAKER["Dynamic BBO PostOnly MakerExecutor\n(Avellaneda-Stoikov Skew, OFI/VPIN/Hawkes\n& Lead-Lag Adverse-Selection Pull)"]
-        SLTP["Server-Side SL & 2-Stage Climax TP\n(+1.5R Breakeven, 2x ATR Trail,\n+4.0R 20% & +7.0R 25% Scale-Out)"]
+        RISK["Mandatory RiskManager Gate\n(Vol-Targeted Parity, 3 Slots / 2 Dir, 30% Stop Cap,\n12% Soft DD Throttle, 10% Kill Switch)"]
+        MAKER["Dynamic BBO PostOnly MakerExecutor\n(45s Window, 16bp Chase & Lead-Lag Guard,\nHigh-ADX Alpha-IOC, OFI/VPIN/Hawkes Pull)"]
+        SLTP["Server-Side SL & 2-Stage Climax TP\n(+1.5R Breakeven, Gated +2.5R / 2.5x ATR Trail,\n+4.0R 20% & +7.0R 25% Scale-Out)"]
     end
 
     subgraph Ops["Audit & Operator Cockpits"]
         DB[("SQLite WAL StateDB\n(Restart-Safe KV + Audit Trail)")]
-        UI["4-Tab Rich Terminal Cockpit\n(Read-Only, 1s Refresh)"]
-        TG["Telegram Mobile Cockpit\n(/status /positions /pause /flatten)"]
+        UI["4-Tab Rich Terminal Cockpit\n(Read-Only, TUI-Isolated)"]
+        TG["Telegram Mobile Cockpit\n(/status /positions /lockbe /close /flatten)"]
     end
 
     Feeds --> Alpha --> RANK --> RISK --> MAKER --> SLTP
@@ -79,19 +80,26 @@ Continuously enforced by static AST and runtime tests in `tests/test_architectur
 ### Primary Alpha Engine (`multipod` — Default)
 - **Dual Trend Pods (`1h` entry / `4h` trend):** Pairs `SupertrendADX(mult=3.5, ADX>=28)` with `ChandelierTrend(22, 3.0x ATR, 4h ADX>=28)` inside `MultiPodStrategy`.
 - **72-Hour Vertical Exhaustion Gate (`ER72 <= 0.355`):** `HurstUniverseRotator` computes Kaufman's 3-day Efficiency Ratio and benches late vertical chase entries (`ER72 > 0.355`) while prioritizing coiled breakout setups (`Coiled`) and persistent trend leaders (`Lead`).
-- **2-Stage Climax Partial Take-Profit + Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` and a second `25%` parabolic climax slice at `+7.0R` (with small-account `min_qty` and `$5.00` runner-notional safety), locks server-side SL to fee-buffered breakeven at `+1.5R`, and ratchets server-side SL strictly monotonically at `2.0x ATR`.
+- **2-Stage Climax Partial Take-Profit + Gated Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` and a second `25%` parabolic climax slice at `+7.0R` (with small-account `min_qty` and `$5.00` runner-notional safety), leaves the initial structural stop untouched below `+1.5R` (preventing premature `0R` stop-choking), locks server-side SL to fee-buffered breakeven at `+1.5R`, and engages a `2.5x ATR` monotonic trail once profit reaches `>= +2.5R`.
+- **Capitulation Blow-Off & Small-Account Min-Lot Risk Guards:** `RiskManager` automatically vetoes blown-out initial stops (`> 30%` 1R distance) and caps `$5.50` exchange minimum-lot rounding so a minimum contract can never override the account's dollar risk ceiling.
+
+### Sub-Second `1s` L2 Microstructure Scalper (`scalper_v2` / `--l2-scalper-sleeve`)
+- **Event-Driven `O(1)` Streaming L2 Engine (`strategy/l2_scalper.py`):** Evaluates directly on `1s` `OrderBookSnapshot` + `MicrostructureState` updates (`on_l2_tick`) without waiting for `5m` or `1h` bar closes, maintaining causal streaming `5m ATR%`, `15m EMA(8/21)` separation, and `300s EWMA` mid-price Z-scores.
+- **8.79M-Event Queue-Physics Validated Entry & Exit Geometry:** Requires `5-level OBI >= 0.40`, `Multi-Level CKS OFI >= 0.22`, `Stoikov micro-price edge >= 0.50 bps`, aligned `60s CVD`, `15m |EMA8 - EMA21| / mid >= 15 bps` (blocks sideways chop whipsaws), `|Z300| < 1.8`, live spread `<= 3.5 bps`, `toxicity < 0.70`, and weekday institutional liquidity (`Mon 00:00 -> Fri 22:00 UTC`), paired with volatility-scaled `2.4R` passive Maker TP (`max(180 bps, 2.6x 5m_ATR%)`) and a `+1.0R -> +9 bps` fee-covered breakeven ratchet.
+- **Zero-Risk Live `ShadowArena` + Optional `CHOP` Sleeve:** Runs 24/7 on live `1s` L2 ticks inside `ShadowArena` by default; when enabled via `--l2-scalper-sleeve` (or `-L2ScalperSleeve` / `ENABLE_L2_CHOP_SCALPER=true`), trades tight-spread majors (`SOL`, `XRP`, `DOGE`, `SUI`, `UNI`, `LINK`, `BCH`, `ADA`, `LTC`, `NEAR`, `ENA`, `AVAX`) during `MEAN_REVERTING_CHOP` with strict `RiskManager` gating and pod-ownership isolation.
 
 ### Online Regime & Adaptive Capital Allocation
 - **Heavy-Tailed Student-$t$ HMM (`strategy/hmm_regime.py`):** Online Bayesian filter ($\nu = 4.0$) outputting real-time posterior probabilities across `TREND`, `CHOP`, and `CASCADE` states alongside state velocity and Shannon entropy.
 - **ETH/BTC 4h Alt-Season Filter & Cross-Market Breadth:** Automatically scales altcoin `LONG` sizing by `0.50x` during `BTC_DOMINANCE` (`ETH/BTC < 4h EMA50 * 0.998`) while keeping `SHORT` signals at full conviction during bear breakdowns.
-- **Shadow Arena & Discounted Thompson Sampling (`execution/shadow_arena.py`, `execution/bandit_allocator.py`):** Runs 4 virtual `$1,000` challenger pods (`chandelier_trend`, `supertrend_ensemble`, `liq_exhaustion_sniper`, and information-driven `supertrend_adx_volcloc`) in parallel on live bars—warm-seeded over the trailing 36 hours on cold start, persisted to SQLite across restarts, and combined with real live closed trades via Discounted Thompson Sampling ($\gamma = 0.97$, `[0.65x, 1.30x]` bounded multiplier).
+- **Shadow Arena & Discounted Thompson Sampling (`execution/shadow_arena.py`, `execution/bandit_allocator.py`):** Runs 5 virtual `$1,000` challenger pods (`l2_stoikov_ofi_scalper` on `1s` L2 ticks, `chandelier_trend`, `supertrend_ensemble`, `liq_exhaustion_sniper`, and information-driven `supertrend_adx_volcloc`) in parallel on live data—warm-seeded over the trailing 36 hours on cold start, persisted to SQLite across restarts, and combined with real live closed trades via Discounted Thompson Sampling ($\gamma = 0.97$, `[0.65x, 1.30x]` bounded multiplier).
 
-### Real-Time Microstructure & Cross-Exchange Shields
-- **50-Level L2 Order Book, Multi-Level OFI & Hawkes Cascade Detector (`data/streams.py`, `data/ofi_hawkes.py`):** Tracks 5-level Order Flow Imbalance (`OFI`), VPIN order-flow toxicity, Stoikov micro-price edge, and self-exciting Hawkes liquidation cascade intensity across 5 balanced L2 WebSocket shards.
-- **Dynamic BBO `PostOnly` Maker Executor (`execution/maker_executor.py`):** Quotes passively to capture `2.0 bps` maker fees (vs `5.5 bps` taker), amends quotes within `12 bps`, and aborts/pulls orders pre-fill (`$0` fee cost) on:
+### Real-Time Microstructure, Clock-Sync & Cross-Exchange Shields
+- **50-Level L2 Order Book, Multi-Level OFI & Hawkes Cascade Detector (`data/streams.py`, `data/ofi_hawkes.py`):** Tracks 5-level Cont-Kukanov-Stoikov Order Flow Imbalance (`OFI`), VPIN order-flow toxicity, Stoikov micro-price edge, and dedicated `allLiquidation` self-exciting Hawkes cascade intensity across **8 balanced L2 WebSocket shards** (`+ 2` low-traffic kline/liquidation shards).
+- **Automatic Bybit Atomic Clock Sync & Bulk Filter Preload (`brokers/bybit_adapter.py`):** RTT-compensated server-clock offset synchronization (`>1.5s` spike guard + `-250ms` future-overshoot bias) eliminates `ErrCode 10002` timestamp drift on Windows/VPS hosts, while bulk `get_instruments_info` preload ensures fractional lots (`0.01` / `0.001` `qty_step`) flatten and ratify accurately across reconciliation, kill-switch, Telegram `/close`, `/lockbe`, `/flatten`, and `panic_flatten.py`.
+- **Dynamic BBO `PostOnly` Maker Executor & Expected-Alpha IOC Router (`execution/maker_executor.py`):** Quotes passively across a `45s` window to capture `2.0 bps` maker fees (vs `5.5 bps` taker), amends quotes within `16 bps`, routes high-conviction runaway breakouts (`4h ADX >= 28` or calibrated `meta_prob` with favorable cross-venue drift) via `IOC`, and aborts/pulls resting quotes pre-fill (`$0` fee cost) on:
   - `TOXICITY_PULL` (`VPIN toxicity >= 0.75`)
-  - `LEAD_LAG_PULL` (`Binance + Coinbase` Synthetic Fair-Value BBO diverging `>= 8.0 bps` against quote)
-  - `HAWKES_CASCADE_PULL` (`Hawkes intensity >= 2.5`) & `OFI_ADVERSE_PULL` (`adverse OFI >= 0.70`)
+  - `LEAD_LAG_PULL` (`Binance + Coinbase` Synthetic Fair-Value BBO diverging `>= 16.0 bps` against quote, with `150 bps` single-venue ticker-collision outlier rejection)
+  - `HAWKES_CASCADE_PULL` (direction-aware adverse liquidation cascade `>= 2.5`) & `OFI_ADVERSE_PULL` (`adverse OFI >= 0.70`)
 - **Cross-Venue Whale, Macro & Token-Unlock Shields:**
   - **Hyperliquid On-Chain Whale OI + Bybit Spot-vs-Perp Basis (`data/alt_venue_intel.py`):** Trims leveraged retail perp-froth entries (`0.65x` when perp basis `>= +18 bps` on thin spot share) and boosts genuine spot-led accumulation (`1.10x`).
   - **Deribit Implied Volatility (`DVOL` + 25d Put Skew) & DefiLlama `USDT+USDC` 7d Mint/Burn Fuel.**
@@ -103,16 +111,24 @@ Continuously enforced by static AST and runtime tests in `tests/test_architectur
 
 ## 4. 3-Year Zero-Lookahead Benchmark Summary
 
-Validated via the LLVM-compiled `Numba` causal portfolio engine (`backtest/fast_jit.py`, `scripts/screen_50_pairs_3year.py`) over **3 full years (`2023-12` to `2026-12`)** including maker/taker stop fees, slippage, `3` max open slots, `2` max same-direction slots, `3.0x` max gross leverage, and 5,000-path Stationary Block-Bootstrap Monte Carlo:
+### A. 3-Year Portfolio & 5,000-Path Stationary Block-Bootstrap Monte Carlo (`2023-12` to `2026-12`)
+Validated via the LLVM-compiled `Numba` causal portfolio engine (`backtest/fast_jit.py`, `scripts/screen_50_pairs_3year.py`, `scripts/validate_6_strat_hypotheses.py`) including maker/taker stop fees, `3` max open slots, `2` max same-direction slots, `0.90` slot equity cap, `3.0x` max gross leverage, 2-stage Climax Partial TP (`+4R 20%` + `+7R 25%`), and gated `2.5x ATR @ 2.5R` trailing stops:
 
-| Configuration | Year 1 (`2024`) | Year 2 (`2025` Chop) | Year 3 (`2026`) | Full 3Y Return | MaxDD | MC95 Tail DD | Sharpe | Profit Factor |
-|---|---|---|---|---|---|---|---|---|
-| Mature 24-Pair Baseline (`MultiPod v2` + Champion Rules) | — | — | — | `+405.1%` | `33.2%` | `44.5%` | `1.55` | `1.240` |
-| 33-Pair Watchlist (`MultiPod v2` + Champion Rules) | `+99.8%` | `+12.4%` | `+129.3%` | `+414.8%` | `21.8%` | `38.9%` | `1.58` | `1.232` |
-| **Active 40-Pair Slot-Accretive Watchlist (`0.75` Slot Cap)** | `+140.7%` | `+33.1%` | `+654.5%` | `+2,317.0%` | **`25.7%`** | **`32.7%`** | `2.40` | **`1.656`** |
-| **Active 40-Pair Slot-Accretive Watchlist (`0.90` Slot Cap — Default)** | — | — | — | **`+2,869.4%`** | `28.0%` | `34.9%` | **`2.48`** | `1.587` |
+| Configuration | Year 1 (`2024`) | Year 2 (`2025` Chop) | Year 3 (`2026` OOS) | Full 3Y Return | MaxDD | MC50 / MC95 DD | Prob Profit / `>=50%` DD | Sharpe (DSR) | Profit Factor |
+|---|---|---|---|---|---|---|---|---|---|
+| Mature 26-Pair 3Y Conservative Floor *(no newer listings)* | `+112.7%` | `-5.4%` | `+117.5%` | `+337.6%` | `32.3%` | `29.0% / 45.5%` | `98.94% / 1.78%` | `1.52 (0.634)` | `1.22` |
+| 33-Pair Legacy Watchlist (`0.75` Slot Cap) | `+99.8%` | `+12.4%` | `+129.3%` | `+414.8%` | `21.8%` | `— / 38.9%` | `—` | `1.58 (0.953)` | `1.23` |
+| **Active 40-Pair Champion Watchlist (`0.90` Slot Cap — Default)** | **`+184.2%`** | **`+36.3%`** | **`+750.7%`** | **`+3,194.6%`** | **`27.7%`** | **`23.1% / 34.0%`** | **`100.0% / 0.04%`** | **`2.89 (0.997)`** | **`1.66`** |
 
 *(By comparison, equal-weight buy-and-hold across the underlying altcoin universe suffered `-28.7%` 3-year return with `-79.7%` max drawdown over the same window.)*
+
+### B. 12-Day (`287h` / `8.79M`-Event) Real L2 Queue-Depletion Scalper Benchmark
+Replayed across `1,733,907` recorded Bybit `orderbook.50` snapshots and `7,057,139` `publicTrade` ticks (`SOLUSDT`, `UNIUSDT`, `BCHUSDT`, `TRXUSDT` in `scripts/benchmark_l2_scalper_287h.py`) with exact resting L1 queue depletion, `2.0 bps` Maker entry/TP, `6.5 bps` Taker SL + slippage, and a `50/50` walk-forward split:
+
+| L2 Scalper Architecture | 12-Day Net Ret | IS (`143.5h`) | OOS (`143.5h`) | Profit Factor | MaxDD | Win% | VIP0 Fees (`$1k`/sym) |
+|---|---|---|---|---|---|---|---|
+| Legacy Default (`+70/-35bp`, 5m CD, soft OBI-flip exit) | `-11.59%` | `-3.06%` | `-8.94%` | `0.68` | `24.03%` | `32.3%` | `$330.91` |
+| **Champion `scalper_v2` (`Stoikov + OFI + OBI + 15m Gap`, `+180/-75bp 2.4R`, `BE@1.0R`)** | **`+4.32%`** | **`+3.06%`** | **`+0.66%`** | **`1.97`** | **`6.71%`** | **`48.4%`** | **`$37.40` (`-89%`)** |
 
 ---
 
@@ -137,7 +153,7 @@ Algo-engine/
 │   └── models.py                    # Canonical Bar, Instrument, Signal, OrderRequest/Result, Position, L2 & Microstructure models
 ├── brokers/
 │   ├── base.py                      # Abstract async BaseBroker interface
-│   ├── bybit_adapter.py             # Bybit V5 Spot/Perps: 5x L2 WS shards, 2x Kline/Liq shards, private WS, amend_order & server SL
+│   ├── bybit_adapter.py             # Bybit V5 Spot/Perps: 8x L2 WS shards, 2x Kline/Liq shards, RTT clock sync, filter preload & server SL
 │   └── ibkr_adapter.py              # Interactive Brokers (ib_async) Equities & Futures adapter
 ├── data/
 │   ├── store.py                     # Partitioned Parquet store for OHLCV bars, L2 snapshots & trade ticks
@@ -158,11 +174,12 @@ Algo-engine/
 │   ├── session_timing.py            # 0.85x Weekend Thin-Liquidity trim & 8h pre-funding pin guard
 │   ├── volume_clock_pod.py          # Dollar-volume clock strategy adapter
 │   ├── dispersion_carry.py          # 1L/1S Market-Neutral 7d Relative-Strength Dispersion & Funding Carry pod
+│   ├── l2_scalper.py                # Sub-second O(1) on_l2_tick & 5m Stoikov+OFI+OBI Maker Scalper (scalper / scalper_v2)
 │   ├── conformal_sizer.py           # Split-Conformal LightGBM uncertainty interval meta-sizer
-│   └── crypto_algos.py / ...        # SupertrendADX, ChandelierTrend, LiquidationExhaustion, L2MakerScalper, MTF, etc.
+│   └── crypto_algos.py / ...        # SupertrendADX, ChandelierTrend, LiquidationExhaustion, MicrostructureFlow, MTF, etc.
 ├── risk/
-│   ├── manager.py                   # Mandatory RiskManager gate (vol-parity, Kelly, slots, direction cap, correlation, DD throttle, kill switch)
-│   ├── sizing_pipeline.py           # Composable pre-trade sizing multiplier pipeline
+│   ├── manager.py                   # Mandatory RiskManager gate (vol-parity, Kelly, slots, direction cap, 30% stop guard, DD throttle, kill switch)
+│   ├── pipeline.py                  # Composable pre-trade sizing multiplier pipeline
 │   ├── catalyst_guard.py            # Public announcement black-swan guard (deterministic + Gemini Interactions structured output)
 │   ├── token_unlock_shield.py       # VC cliff supply-dilution shield
 │   ├── liquidation_clusters.py      # Leverage liquidation pocket telemetry (25x/50x clusters)
@@ -170,11 +187,11 @@ Algo-engine/
 │   ├── macro_shield.py              # FOMC / CPI / NFP macro event blackout & breakeven SL lock
 │   └── beta_hedge.py                # Optional BTCUSDT tail-stress crash beta hedger
 ├── execution/
-│   ├── runner.py                    # Multi-broker async LiveRunner, 5s reconciliation, warm-seed & heartbeat persistence
-│   ├── maker_executor.py            # Avellaneda-Stoikov BBO-pegged PostOnly maker engine & adverse-selection pull shield
-│   ├── trailing_stop.py             # Monotonic +1.5R breakeven & 2.0x ATR server-side trailing SL manager
-│   ├── partial_tp.py                # +4.0R 20% climax partial take-profit manager
-│   ├── shadow_arena.py              # Parallel virtual challenger arena with 36h cold-start warm replay & SQLite persistence
+│   ├── runner.py                    # Multi-broker async LiveRunner, 1s L2 scalper hook, 5s reconciliation, warm-seed & heartbeat persistence
+│   ├── maker_executor.py            # Avellaneda-Stoikov BBO-pegged PostOnly maker engine, ADX Alpha-IOC & adverse-selection pull shield
+│   ├── trailing_stop.py             # Monotonic +1.5R breakeven & gated +2.5R (2.5x ATR) server-side trailing SL manager
+│   ├── partial_tp.py                # 2-stage climax (+4.0R 20% & +7.0R 25%) partial take-profit manager
+│   ├── shadow_arena.py              # Parallel 1s L2 & 1h bar virtual challenger arena with 36h cold-start warm replay & SQLite persistence
 │   ├── bandit_allocator.py          # Discounted Thompson Sampling multi-armed bandit capital allocator
 │   ├── batch_ranker.py              # 1.2s top-of-hour signal micro-batch priority ranker
 │   ├── state_db.py                  # Async SQLite (WAL) audit log & KV runtime state store
@@ -186,9 +203,9 @@ Algo-engine/
 │   └── walk_forward.py              # Rolling/anchored OOS walk-forward validator
 ├── ui/
 │   ├── cockpit.py                   # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
-│   └── data_loader.py               # Strictly read-only StateDB + cached exchange snapshot loader
-├── scripts/                         # Launchers, dashboard, 3Y validators, universe screeners & emergency utilities
-└── tests/                           # 170-test pytest suite (unit, async execution, Numba parity & AST architecture invariants)
+│   └── data_loader.py               # Strictly read-only StateDB + TUI-silenced persistent Bybit HTTP snapshot loader
+├── scripts/                         # Launchers, dashboard, 3Y & 287h L2 validators, universe screeners & emergency utilities
+└── tests/                           # 182-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
 ```
 
 ---
@@ -231,10 +248,13 @@ Key `.env` variables (see `config/.env.example` for the full list):
 | `RISK_MAX_RISK_PER_TRADE_PCT` | `0.03` | Base stop-loss dollar risk per trade (`3.0%` of live equity, auto-scaled by vol & shields) |
 | `RISK_MAX_POSITION_EQUITY_PCT` | `0.90` | Max notional per slot as a fraction of live equity (`90%` auto-compounding within `3.0x` portfolio cap) |
 | `RISK_MAX_PORTFOLIO_LEVERAGE` | `3.0` | Hard portfolio gross leverage ceiling (`3.0x`) |
-| `RISK_SOFT_DRAWDOWN_THROTTLE_PCT` | `0.05` | Peak-to-trough drawdown (`5%`) where sizing automatically halves (`0.50x`) |
+| `RISK_SOFT_DRAWDOWN_THROTTLE_PCT` | `0.12` | Peak-to-trough drawdown (`12%`, clears at `6%`) where sizing automatically halves (`0.50x`) |
 | `RISK_MAX_DAILY_DRAWDOWN_PCT` | `0.10` | Hard daily loss kill switch (`10%`) — cancels open orders, flattens, and halts entries |
-| `TRAILING_STOP_ENABLED` | `true` | Server-side `+1.5R` breakeven lock + `2.0x ATR` monotonic trailing stop |
+| `TRAILING_STOP_ENABLED` | `true` | Server-side `+1.5R` breakeven lock + gated `+2.5R` (`2.5x ATR`) monotonic trailing stop |
 | `PARTIAL_TP_ENABLED` | `true` | 2-stage climax profit scale-out (`+4.0R` `20%` + `+7.0R` `25%` via reduce-only maker orders) |
+| `MAKER_TIMEOUT_SECONDS` / `MAKER_MAX_CHASE_BPS` | `45.0` / `16.0` | Dynamic BBO `PostOnly` quote window (`45s`) and max passive BBO chase (`16 bps`) |
+| `MAKER_MAX_ADVERSE_LEAD_LAG_BPS` | `16.0` | Cross-venue Binance+Coinbase fair-value adverse pull threshold (`16 bps`) |
+| `ENABLE_L2_CHOP_SCALPER` | `false` | Enables live `1s` `scalper_v2` sleeve on tight-spread majors during `CHOP` (`ShadowArena` always active) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | `""` | Enables mobile notifications & two-way Telegram remote control |
 | `GEMINI_API_KEY` | `""` | *(Optional)* Upgrades `CatalystGuard` from deterministic keyword rules to `gemini-3.5-flash-lite` |
 
@@ -251,14 +271,17 @@ Key `.env` variables (see `config/.env.example` for the full list):
 `scripts/run_overnight.ps1` prevents Windows from sleeping (`SetThreadExecutionState`), prompts once for `CONFIRM LIVE`, runs `MultiPod v2` + Dynamic BBO Maker + L2 Shields across all 40 pairs, and automatically supervises/restarts the process on unexpected network crashes:
 
 ```powershell
-# Default 24/7 Live Mode (MultiPod v2 + Dynamic BBO PostOnly Maker + All Shields)
+# Default 24/7 Live Mode (MultiPod v2 + Dynamic BBO PostOnly Maker + 1s Shadow Scalper + All Shields)
 .\scripts\run_overnight.ps1
+
+# Enable live 1s Stoikov+OFI+OBI L2 Maker Scalper sleeve on liquid majors during CHOP regimes
+.\scripts\run_overnight.ps1 -L2ScalperSleeve
 
 # Supervised Paper / Bybit Testnet Mode
 .\scripts\run_overnight.ps1 -Mode paper
 
 # Override primary strategy or disable auto-restart
-.\scripts\run_overnight.ps1 -Strategy volclock -NoAutoRestart
+.\scripts\run_overnight.ps1 -Strategy scalper_v2 -Mode paper -NoAutoRestart
 ```
 
 ### B. Direct CLI Execution (`main.py`)
@@ -269,8 +292,8 @@ Key `.env` variables (see `config/.env.example` for the full list):
 # Live trading (prompts interactively for 'CONFIRM LIVE')
 .\.venv\Scripts\python.exe main.py --mode live
 
-# Enable optional Market-Neutral 7d RS Dispersion Pod during CHOP regimes
-.\.venv\Scripts\python.exe main.py --mode live --dispersion-pod
+# Enable live 1s Stoikov+OFI+OBI L2 Maker Scalper sleeve alongside MultiPod v2 during CHOP
+.\.venv\Scripts\python.exe main.py --mode live --l2-scalper-sleeve
 
 # Enable optional Split-Conformal LightGBM uncertainty interval sizer
 .\.venv\Scripts\python.exe main.py --mode live --conformal-filter
@@ -279,10 +302,16 @@ Key `.env` variables (see `config/.env.example` for the full list):
 .\.venv\Scripts\python.exe main.py --mode paper --taker
 ```
 
-### C. High-Speed 3-Year Backtesting, Monte Carlo & Universe Screening
+### C. High-Speed 3-Year Backtesting, Real L2 Queue-Physics Replay & Screening
 ```powershell
 # Standard single-pair or watchlist event-driven backtest (with optional CSV trade log)
 .\.venv\Scripts\python.exe main.py --mode backtest --strategy multipod --symbol SOLUSDT --export-csv trades.csv
+
+# 12-Day (~287h / 8.8M-Event) Real L2 Order-Book Queue-Depletion & VIP0 Fee Scalper Tournament
+.\.venv\Scripts\python.exe scripts\benchmark_l2_scalper_287h.py
+
+# 54-Scenario 3-Year Zero-Lookahead Numba Strategy Hypothesis Tournament
+.\.venv\Scripts\python.exe scripts\validate_6_strat_hypotheses.py
 
 # Numba LLVM-JIT 3-Year Portfolio Backtest + 5,000-Path Block-Bootstrap Monte Carlo (~1.5s warm)
 .\.venv\Scripts\python.exe scripts\fast_3year_mc.py
@@ -290,7 +319,7 @@ Key `.env` variables (see `config/.env.example` for the full list):
 # Nightly Walk-Forward Evolution Tournament (Deflated Sharpe Ratio gate -> config/evolution_manifest.json)
 .\.venv\Scripts\python.exe scripts\nightly_evolution.py
 
-# Screen Bybit USDT perpetuals for $68+ small-account min-notional & 3Y slot-accretive expansion
+# Screen Bybit USDT perpetuals for small-account min-notional & 3Y slot-accretive expansion
 .\.venv\Scripts\python.exe scripts\screen_50_pairs_3year.py
 ```
 
@@ -348,7 +377,8 @@ Selectable via `--strategy <name>` in `main.py` or `-Strategy <name>` in `script
 | `chandelier` | `ChandelierTrendStrategy` | 22-bar ATR Chandelier trailing breakout with `4h` EMA/Supertrend trend alignment |
 | `ensemble` | `SupertrendEnsembleStrategy` | Regime-switching `SupertrendADX` (high ADX) + Bollinger/RSI mean-reversion (low ADX) |
 | `liq_sniper` | `LiquidationExhaustionStrategy` | Capitulation wick + volume climax + Hawkes liquidation cascade exhaustion reversal pod |
-| `scalper` | `L2MakerScalperStrategy` | `5m` Maker-only L2 OBI/CVD + cross-venue lead-lag micro-scalper |
+| **`scalper_v2`** | `L2MakerScalperStrategy` | **287h L2 Champion (`+4.32%` 12d, `PF 1.97`):** Sub-second `on_l2_tick` Stoikov + CKS OFI + OBI + `15m` gap + `2.4R` passive Maker TP |
+| `scalper` | `L2MakerScalperStrategy` | Configurable `5m` / sub-second Maker-only L2 OBI/CVD + cross-venue lead-lag micro-scalper |
 | `microflow` | `MicrostructureFlowStrategy` | Real-time L2 OBI + Cumulative Volume Delta divergence strategy |
 | `mtf` | `MTFTrendBreakoutStrategy` | `4h` EMA(10/30) trend filter + `1h` 20-bar Donchian breakout + ATR stop/target |
 | `pullback` | `TrendPullbackStrategy` | Higher-timeframe trend pullback to dynamic EMA value zone |
