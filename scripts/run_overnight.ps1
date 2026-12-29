@@ -8,10 +8,11 @@
 param(
     [ValidateSet("live", "paper")]
     [string]$Mode = "live",
-    [ValidateSet("multipod", "supertrend", "chandelier", "ensemble", "liq_sniper", "microflow", "mtf", "pullback", "starter")]
+    [ValidateSet("multipod", "supertrend", "chandelier", "ensemble", "liq_sniper", "microflow", "mtf", "pullback", "starter", "scalper", "scalper_v2")]
     [string]$Strategy = "multipod",
     [switch]$NoMaker,
     [switch]$MetaFilter,
+    [switch]$L2ScalperSleeve,
     [switch]$NoAutoRestart,
     [int]$RestartDelaySeconds = 15
 )
@@ -62,6 +63,9 @@ try {
             $argsList += "--meta-filter"
         } else {
             $argsList += "--no-meta-filter"
+        }
+        if ($L2ScalperSleeve) {
+            $argsList += "--l2-scalper-sleeve"
         }
 
         if ($liveConfirmed) {

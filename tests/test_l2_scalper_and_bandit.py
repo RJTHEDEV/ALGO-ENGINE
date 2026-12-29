@@ -120,3 +120,130 @@ def test_adaptive_bandit_shifts_weights_toward_winners_within_bounds() -> None:
     assert updated_w["l2_scalper"] > updated_w["trend"]
     assert all(0.04 <= v <= 0.71 for v in updated_w.values())
     assert sum(updated_w.values()) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_champion_v2_subsecond_on_l2_tick_and_shadow_arena_asymmetric_fees() -> None:
+    from execution.shadow_arena import ShadowArena
+    from strategy.registry import build_strategy
+
+    inst = Instrument(
+        symbol="SOLUSDT",
+        exchange="BYBIT",
+        currency="USDT",
+        asset_class=AssetClass.CRYPTO_PERP,
+        tick_size=0.01,
+        qty_step=0.1,
+    )
+    strat = build_strategy("scalper_v2", "5m")
+    assert isinstance(strat, L2MakerScalperStrategy)
+    assert strat.supports_l2_tick is True
+
+    # Seed strong 15m uptrend (EMA8 > EMA21 by > 15 bps) on a Wednesday (weekday)
+    wed_t0 = datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc)
+    up_df = pd.DataFrame(
+        [
+            {
+                "timestamp": wed_t0 + timedelta(minutes=15 * i),
+                "open": 100.0 + i * 0.25,
+                "high": 100.3 + i * 0.25,
+                "low": 99.9 + i * 0.25,
+                "close": 100.2 + i * 0.25,
+                "volume": 1000.0,
+            }
+            for i in range(25)
+        ]
+    )
+    strat.seed_symbol_bars("SOLUSDT", up_df)
+
+    # 1. Weekend tick blocked by weekday_only=True
+    sat_ts = datetime(2026, 12, 26, 14, 0, tzinfo=timezone.utc)
+    sat_book = OrderBookSnapshot(
+        symbol="SOLUSDT",
+        timestamp_utc=sat_ts,
+        update_id=1,
+        bids=(OrderBookLevel(106.00, 80.0),),
+        asks=(OrderBookLevel(106.02, 20.0),),
+    )
+    sat_micro = MicrostructureState(
+        symbol="SOLUSDT",
+        timestamp_utc=sat_ts,
+        obi=0.60,
+        ofi=0.35,
+        cvd=250.0,
+        toxicity_score=0.30,
+        spread_bps=sat_book.spread_bps,
+        micro_price_edge_bps=sat_book.micro_price_edge_bps,
+    )
+    assert strat.on_l2_tick(inst, sat_book, sat_micro, None) is None
+
+    # 2. Wide spread (> 3.5 bps) blocked
+    wed_ts = wed_t0 + timedelta(hours=7)
+    wide_book = OrderBookSnapshot(
+        symbol="SOLUSDT",
+        timestamp_utc=wed_ts,
+        update_id=2,
+        bids=(OrderBookLevel(106.00, 80.0),),
+        asks=(OrderBookLevel(106.10, 20.0),),  # ~9.4 bps > 3.5 bps
+    )
+    wide_micro = MicrostructureState(
+        symbol="SOLUSDT",
+        timestamp_utc=wed_ts,
+        obi=0.60,
+        ofi=0.35,
+        cvd=250.0,
+        toxicity_score=0.30,
+        spread_bps=wide_book.spread_bps,
+        micro_price_edge_bps=wide_book.micro_price_edge_bps,
+    )
+    assert strat.on_l2_tick(inst, wide_book, wide_micro, None) is None
+
+    # 3. Tight weekday spread (1.89 bps) + Stoikov micro-price edge (0.66 bps >= 0.50 bps) + OFI>=0.22 + OBI>=0.40 -> LONG!
+    wed_ts2 = wed_ts + timedelta(seconds=2)
+    tight_book = OrderBookSnapshot(
+        symbol="SOLUSDT",
+        timestamp_utc=wed_ts2,
+        update_id=3,
+        bids=(OrderBookLevel(106.00, 95.0),),
+        asks=(OrderBookLevel(106.02, 10.0),),
+    )
+    good_micro = MicrostructureState(
+        symbol="SOLUSDT",
+        timestamp_utc=wed_ts2,
+        obi=0.65,
+        ofi=0.32,
+        cvd=300.0,
+        toxicity_score=0.32,
+        spread_bps=tight_book.spread_bps,
+        micro_price_edge_bps=tight_book.micro_price_edge_bps,
+    )
+    sig = strat.on_l2_tick(inst, tight_book, good_micro, None)
+    assert sig is not None and sig.action == SignalAction.LONG
+    assert sig.entry_price == pytest.approx(106.00)
+    assert (sig.take_profit - 106.00) / (106.00 - sig.stop_loss_price) == pytest.approx(2.4, rel=0.05)
+
+    # 4. +1.0R profit locks fee-covered breakeven (+9 bps above 106.00 -> >= 106.10)
+    pos = Position(instrument=inst, quantity=1.0, avg_entry_price=106.00, market_price=106.95, stop_loss=sig.stop_loss_price)
+    be_sl = strat.compute_breakeven_stop(pos, live_bid=106.95, live_ask=106.97)
+    assert be_sl is not None and be_sl >= 106.10
+
+    # 5. ShadowArena.on_l2_tick executes entry + passive maker TP cleanly
+    arena_strat = L2MakerScalperStrategy(L2MakerScalperConfig.champion_v2())
+    arena_strat.seed_symbol_bars("SOLUSDT", up_df)
+    arena = ShadowArena([arena_strat])
+    arena.on_l2_tick(instrument=inst, book=tight_book, microstructure=good_micro)
+    assert arena.has_activity is True
+    assert len(arena._accounts[arena_strat.strategy_id].positions) == 1
+
+    arena._last_l2_tick_mono.clear()
+    tp_book = OrderBookSnapshot(
+        symbol="SOLUSDT",
+        timestamp_utc=wed_ts2 + timedelta(minutes=8),
+        update_id=4,
+        bids=(OrderBookLevel(108.50, 50.0),),
+        asks=(OrderBookLevel(108.52, 50.0),),
+    )
+    tp_micro = MicrostructureState(symbol="SOLUSDT", timestamp_utc=wed_ts2 + timedelta(minutes=8), obi=0.1, ofi=0.0)
+    arena.on_l2_tick(instrument=inst, book=tp_book, microstructure=tp_micro)
+    lb = arena.leaderboard()[0]
+    assert lb["trades"] == 1 and lb["return_pct"] > 0.0
+

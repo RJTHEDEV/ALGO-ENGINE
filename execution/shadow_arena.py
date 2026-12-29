@@ -8,13 +8,14 @@ Profit Factor without ever sending real broker orders.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
 
-from core.models import Bar, Instrument, OrderBookSnapshot, Position, SignalAction, ensure_utc
+from core.models import Bar, Instrument, MicrostructureState, OrderBookSnapshot, Position, SignalAction, ensure_utc
 from execution.bandit_allocator import DiscountedThompsonBandit
 from strategy.base import BaseStrategy
 
@@ -84,9 +85,11 @@ class ShadowArena:
             for s in challengers
         }
         self._fee_rate = fee_bps / 10_000.0
+        self._taker_stop_fee_rate = 6.5 / 10_000.0
         self._slot_equity_pct = slot_equity_pct
         self._max_open_positions = max_open_positions
         self._latest_marks: dict[str, float] = {}
+        self._last_l2_tick_mono: dict[str, float] = {}
         self._bandit: DiscountedThompsonBandit = bandit or DiscountedThompsonBandit(
             [s.strategy_id for s in challengers]
         )
@@ -124,18 +127,104 @@ class ShadowArena:
 
         for acc in self._accounts.values():
             try:
+                if getattr(acc.strategy, "supports_l2_tick", False):
+                    if hasattr(acc.strategy, "seed_symbol_bars"):
+                        first_df = next((df for df in bars_by_tf.values() if df is not None and not df.empty), None)
+                        if first_df is not None:
+                            acc.strategy.seed_symbol_bars(sym, first_df)
+                    continue
                 if microstructure is not None and hasattr(acc.strategy, "update_microstructure"):
                     acc.strategy.update_microstructure(sym, microstructure, bar.close)
                 self._step_account(acc, bar=bar, bars_by_tf=bars_by_tf, half_spread=half_spread)
             except Exception as exc:
                 logger.debug("Shadow challenger %s error on %s: %s", acc.strategy_id, sym, exc)
 
-    def _close_shadow_pos(self, acc: _ShadowAccount, sym: str, exit_px: float) -> None:
+    def on_l2_tick(
+        self,
+        *,
+        instrument: Instrument,
+        book: OrderBookSnapshot,
+        microstructure: MicrostructureState,
+    ) -> None:
+        """Evaluate event-driven sub-second L2 shadow challengers with VIP0 maker/taker fee asymmetry."""
+        if book.best_bid <= 0.0 or book.best_ask <= 0.0:
+            return
+        sym = instrument.symbol
+        now_m = time.monotonic()
+        if (now_m - self._last_l2_tick_mono.get(sym, 0.0)) < 0.95:
+            return
+        self._last_l2_tick_mono[sym] = now_m
+        self._latest_marks[sym] = book.mid_price
+
+        for acc in self._accounts.values():
+            if not getattr(acc.strategy, "supports_l2_tick", False):
+                continue
+            try:
+                pos = acc.positions.get(sym)
+                if pos is not None and not pos.is_flat:
+                    pos.market_price = book.mid_price
+                    if hasattr(acc.strategy, "compute_breakeven_stop"):
+                        be_sl = acc.strategy.compute_breakeven_stop(pos, book.best_bid, book.best_ask)
+                        if be_sl is not None:
+                            pos.stop_loss = be_sl
+
+                sig = acc.strategy.on_l2_tick(instrument, book, microstructure, pos)
+                if sig is not None:
+                    if sig.action in {SignalAction.FLAT, SignalAction.EXIT} and pos is not None:
+                        is_maker_exit = bool((sig.metadata or {}).get("maker_exit", False))
+                        exit_px = float(sig.entry_price or (book.best_bid if pos.quantity > 0 else book.best_ask))
+                        self._close_shadow_pos(
+                            acc,
+                            sym,
+                            exit_px,
+                            fee_rate=self._fee_rate if is_maker_exit else self._taker_stop_fee_rate,
+                        )
+                    elif sig.action in {SignalAction.LONG, SignalAction.SHORT} and pos is None:
+                        if len(acc.positions) < self._max_open_positions:
+                            eq = max(acc.equity(self._latest_marks), 0.0)
+                            fill_px = book.best_bid if sig.action == SignalAction.LONG else book.best_ask
+                            sl_px = sig.stop_loss or (fill_px * (0.9925 if sig.action == SignalAction.LONG else 1.0075))
+                            sl_dist_pct = max(abs(fill_px - sl_px) / max(fill_px, 1e-9), 0.001)
+                            risk_pct = float(sig.target_risk_pct or 0.015)
+                            notional = min(eq * self._slot_equity_pct, (eq * risk_pct) / sl_dist_pct)
+                            if fill_px > 0 and notional > 0:
+                                qty = notional / (fill_px * instrument.contract_multiplier)
+                                signed_qty = qty if sig.action == SignalAction.LONG else -qty
+                                fee = notional * self._fee_rate
+                                acc.cash -= fee
+                                acc.total_fees += fee
+                                acc.positions[sym] = Position(
+                                    instrument=instrument,
+                                    quantity=signed_qty,
+                                    avg_entry_price=fill_px,
+                                    market_price=fill_px,
+                                    stop_loss=sl_px,
+                                    updated_at=microstructure.timestamp_utc,
+                                )
+                cur_eq = acc.equity(self._latest_marks)
+                if cur_eq > acc.peak_equity:
+                    acc.peak_equity = cur_eq
+                if acc.peak_equity > 0:
+                    dd = max(0.0, (acc.peak_equity - cur_eq) / acc.peak_equity)
+                    if dd > acc.max_drawdown_pct:
+                        acc.max_drawdown_pct = dd
+            except Exception as exc:
+                logger.debug("L2 shadow challenger %s error on %s: %s", acc.strategy_id, sym, exc)
+
+    def _close_shadow_pos(
+        self,
+        acc: _ShadowAccount,
+        sym: str,
+        exit_px: float,
+        *,
+        fee_rate: float | None = None,
+    ) -> None:
         pos = acc.positions.pop(sym, None)
         if pos is None or pos.is_flat:
             return
+        eff_fee = self._fee_rate if fee_rate is None else fee_rate
         gross = (exit_px - pos.avg_entry_price) * pos.quantity * pos.instrument.contract_multiplier
-        fee = abs(pos.quantity) * exit_px * pos.instrument.contract_multiplier * self._fee_rate
+        fee = abs(pos.quantity) * exit_px * pos.instrument.contract_multiplier * eff_fee
         net = gross - fee
         acc.cash += net
         acc.total_fees += fee

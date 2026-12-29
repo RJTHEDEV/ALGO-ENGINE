@@ -102,6 +102,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable 1L/1S Market-Neutral 7d RS Dispersion Pod (+98.8% 3Y, -0.07 beta corr) during CHOP.",
     )
     parser.add_argument(
+        "--l2-scalper-sleeve",
+        action="store_true",
+        default=False,
+        help="Enable live 1s Stoikov+OFI+OBI L2 Maker Scalper sleeve (+4.32% 12d OOS-validated, PF 1.97) on liquid majors.",
+    )
+    parser.add_argument(
         "--watchlist",
         type=Path,
         default=None,
@@ -221,6 +227,7 @@ async def run_live_or_paper_mode(
     use_conformal_filter: bool = False,
     enable_statarb_pod: bool = False,
     enable_dispersion_pod: bool = False,
+    enable_l2_scalper_sleeve: bool = False,
 ) -> int:
     brokers = _build_brokers_for_watchlist(settings, entries)
     if not brokers:
@@ -279,10 +286,11 @@ async def run_live_or_paper_mode(
     )
 
     # Auto-enable L2 orderbook + trade tape + lead-lag guard when running --maker or --strategy microflow
-    if use_maker or strategy_name == "microflow":
-        settings = settings.model_copy(
-            update={"enable_l2_streams": True, "enable_lead_lag_guard": True}
-        )
+    if use_maker or strategy_name in {"microflow", "scalper", "scalper_v2"} or enable_l2_scalper_sleeve:
+        upd_cfg: dict[str, Any] = {"enable_l2_streams": True, "enable_lead_lag_guard": True}
+        if enable_l2_scalper_sleeve:
+            upd_cfg["enable_l2_chop_scalper"] = True
+        settings = settings.model_copy(update=upd_cfg)
 
     stat_arb_pod: Any = None
     if enable_dispersion_pod:
@@ -375,6 +383,7 @@ def main(
                 use_conformal_filter=bool(args.conformal_filter),
                 enable_statarb_pod=bool(args.statarb_pod),
                 enable_dispersion_pod=bool(args.dispersion_pod),
+                enable_l2_scalper_sleeve=bool(args.l2_scalper_sleeve),
             )
         )
 
@@ -393,6 +402,7 @@ def main(
                 use_conformal_filter=bool(args.conformal_filter),
                 enable_statarb_pod=bool(args.statarb_pod),
                 enable_dispersion_pod=bool(args.dispersion_pod),
+                enable_l2_scalper_sleeve=bool(args.l2_scalper_sleeve),
             )
         )
 

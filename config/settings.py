@@ -162,6 +162,14 @@ class Settings(BaseSettings):
     maker_max_chase_bps: float = Field(default=16.0, ge=0.0)
     maker_max_toxicity_score: float = Field(default=0.75, gt=0.0, le=1.0)
     maker_max_adverse_lead_lag_bps: float = Field(default=16.0, gt=0.0)
+    enable_l2_chop_scalper: bool = Field(
+        default=False,
+        description="Enable live 1s Stoikov+OFI+OBI L2 maker scalper sleeve on tight-spread majors during CHOP.",
+    )
+    l2_scalper_chop_only: bool = Field(
+        default=True,
+        description="Restrict live L2 scalper sleeve new entries to MEAN_REVERTING_CHOP regime so MultiPod v2 owns trends.",
+    )
     signal_batch_window_seconds: float = Field(
         default=1.2,
         ge=0.0,

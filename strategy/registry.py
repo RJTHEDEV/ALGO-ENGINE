@@ -147,6 +147,14 @@ def _make_scalper(tf: str, trend_tf: str, risk: float, params: dict[str, Any]) -
     return L2MakerScalperStrategy(L2MakerScalperConfig(**cfg_kwargs))
 
 
+@register_strategy("scalper_v2")
+def _make_scalper_v2(_tf: str, _trend_tf: str, risk: float, params: dict[str, Any]) -> BaseStrategy:
+    base_cfg = L2MakerScalperConfig.champion_v2()
+    updates: dict[str, Any] = {"target_risk_pct": min(risk, 0.02)}
+    updates.update(params)
+    return L2MakerScalperStrategy(base_cfg.model_copy(update=updates))
+
+
 @register_strategy("microflow")
 def _make_microflow(tf: str, _trend_tf: str, risk: float, params: dict[str, Any]) -> BaseStrategy:
     cfg_kwargs = {"timeframe": tf, "target_risk_pct": risk}

@@ -24,6 +24,8 @@ from core.models import (
     AssetClass,
     Bar,
     Instrument,
+    MicrostructureState,
+    OrderBookSnapshot,
     OrderRequest,
     OrderResult,
     OrderStatus,
@@ -69,8 +71,9 @@ from strategy.crypto_algos import (
     compute_pair_scanner_snapshot,
 )
 from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
+from strategy.l2_scalper import L2MakerScalperConfig, L2MakerScalperStrategy
 from strategy.liquidation_exhaustion import LiquidationExhaustionConfig, LiquidationExhaustionStrategy
-from strategy.regime_allocator import RegimeAllocator
+from strategy.regime_allocator import MarketRegime, RegimeAllocator
 from strategy.session_timing import SessionTimingModel
 from strategy.universe_rotator import HurstUniverseRotator
 from strategy.volume_clock_pod import VolumeClockStrategyAdapter
@@ -245,6 +248,7 @@ class LiveRunner:
         self._alpha_decay = alpha_decay_guard or CUSUMAlphaDecayGuard()
         self._shadow_arena: ShadowArena = shadow_arena or ShadowArena(
             [
+                L2MakerScalperStrategy(L2MakerScalperConfig.champion_v2()),
                 ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe="1h", trend_timeframe="4h")),
                 SupertrendEnsembleStrategy(SupertrendEnsembleConfig(entry_timeframe="1h", trend_timeframe="4h")),
                 LiquidationExhaustionStrategy(LiquidationExhaustionConfig(entry_timeframe="1h")),
@@ -261,8 +265,29 @@ class LiveRunner:
                 ),
             ]
         )
+        self._l2_scalper_sleeve = L2MakerScalperStrategy(L2MakerScalperConfig.champion_v2())
+        self._l2_scalper_owned_symbols: set[str] = set()
+        self._last_l2_sleeve_eval_mono: dict[str, float] = {}
+        self._last_market_regime: MarketRegime = MarketRegime.MEAN_REVERTING_CHOP
+        self._l2_scalper_major_whitelist: frozenset[str] = frozenset(
+            {
+                "SOLUSDT",
+                "XRPUSDT",
+                "DOGEUSDT",
+                "SUIUSDT",
+                "UNIUSDT",
+                "LINKUSDT",
+                "BCHUSDT",
+                "ADAUSDT",
+                "LTCUSDT",
+                "NEARUSDT",
+                "ENAUSDT",
+                "AVAXUSDT",
+            }
+        )
         self._bandit = self._shadow_arena.bandit
         self._bandit.register_arm(self._strategy.strategy_id)
+        self._bandit.register_arm(self._l2_scalper_sleeve.strategy_id)
         for child_pod in getattr(self._strategy, "_pods", ()):
             if hasattr(child_pod, "strategy_id"):
                 self._bandit.register_arm(child_pod.strategy_id)
@@ -393,7 +418,11 @@ class LiveRunner:
                     logger.debug("HTF %s subscription skipped for %s: %s", htf, entry.instrument.symbol, exc)
         if self._settings.enable_l2_streams:
             try:
-                await stream_mgr.subscribe_orderbook(entry.instrument, depth=50)
+                await stream_mgr.subscribe_orderbook(
+                    entry.instrument,
+                    listener=lambda snap, micro, _e=entry: self._on_l2_orderbook_tick(_e, snap, micro),
+                    depth=50,
+                )
                 await stream_mgr.subscribe_trades(entry.instrument)
                 await stream_mgr.subscribe_liquidations(entry.instrument)
                 if resync_l2:
@@ -648,6 +677,7 @@ class LiveRunner:
                         return
                     was_unfilled_reservation = event.symbol in self._optimistic_reservations
                     self._optimistic_reservations.discard(event.symbol)
+                    self._l2_scalper_owned_symbols.discard(event.symbol)
                     popped = self._positions.pop(event.symbol, None)
                     if not was_unfilled_reservation:
                         closed_prev = popped
@@ -808,6 +838,98 @@ class LiveRunner:
         )
         await self._alerter.send("TRADE_CLOSED", msg)
 
+    async def _on_l2_orderbook_tick(
+        self,
+        entry: WatchlistEntry,
+        book: OrderBookSnapshot,
+        micro: MicrostructureState,
+    ) -> None:
+        """Event-driven 1s L2 orderbook callback powering ShadowArena & optional live CHOP scalper sleeve."""
+        if not self._running or book.best_bid <= 0.0 or book.best_ask <= 0.0:
+            return
+        symbol = entry.instrument.symbol
+
+        # 1. Always feed zero-capital live ShadowArena (throttled internally to 1s/symbol)
+        if self._shadow_arena is not None:
+            self._shadow_arena.on_l2_tick(
+                instrument=entry.instrument,
+                book=book,
+                microstructure=micro,
+            )
+
+        # 2. Optional live Stoikov+OFI+OBI L2 Maker Scalper Sleeve (strictly RiskManager-gated)
+        if not self._settings.enable_l2_chop_scalper or symbol not in self._l2_scalper_major_whitelist:
+            return
+        if symbol in self._inflight_orders:
+            return
+        now_m = time.monotonic()
+        if (now_m - self._last_l2_sleeve_eval_mono.get(symbol, 0.0)) < 1.0:
+            return
+        self._last_l2_sleeve_eval_mono[symbol] = now_m
+
+        sm = self._streams.get(entry.broker)
+        broker = self._brokers.get(entry.broker)
+        if sm is None or broker is None:
+            return
+        df_1h = sm.get_dataframe(entry.instrument, entry.timeframe)
+        if not df_1h.empty:
+            self._l2_scalper_sleeve.seed_symbol_bars(symbol, df_1h)
+
+        cur_pos = self._positions.get(symbol)
+        has_open = cur_pos is not None and not cur_pos.is_flat
+        if has_open and symbol not in self._l2_scalper_owned_symbols:
+            # Never interfere with an open MultiPod v2 trend runner
+            return
+
+        # Intra-second +1.0R -> +9 bps fee-covered breakeven SL ratchet on scalper-owned positions
+        if has_open and cur_pos is not None and hasattr(broker, "modify_position_sl"):
+            be_sl = self._l2_scalper_sleeve.compute_breakeven_stop(cur_pos, book.best_bid, book.best_ask)
+            if be_sl is not None:
+                try:
+                    if await broker.modify_position_sl(entry.instrument, be_sl):
+                        cur_pos.stop_loss = be_sl
+                except Exception:
+                    pass
+
+        sig = self._l2_scalper_sleeve.on_l2_tick(entry.instrument, book, micro, cur_pos)
+        if sig is None:
+            return
+
+        if sig.action in {SignalAction.LONG, SignalAction.SHORT}:
+            if self._entries_paused:
+                return
+            if self._settings.l2_scalper_chop_only and self._last_market_regime != MarketRegime.MEAN_REVERTING_CHOP:
+                return
+            if len([p for p in self._positions.values() if not p.is_flat]) >= self._risk.config.max_open_positions:
+                return
+
+        if df_1h.empty:
+            return
+        mid = book.mid_price
+        synth_bar = Bar(
+            timestamp=micro.timestamp_utc,
+            open=mid,
+            high=max(mid, book.best_ask),
+            low=min(mid, book.best_bid),
+            close=mid,
+            volume=0.0,
+            instrument=entry.instrument,
+            timeframe=entry.timeframe,
+        )
+        if sig.action in {SignalAction.LONG, SignalAction.SHORT}:
+            self._symbol_pod_owner[symbol] = sig.strategy_id
+            self._l2_scalper_owned_symbols.add(symbol)
+        res = await self._execute_signal(
+            bar=synth_bar,
+            entry_df=df_1h,
+            signal_obj=sig,
+            t_sig_ns=time.perf_counter_ns(),
+        )
+        if sig.action in {SignalAction.LONG, SignalAction.SHORT} and (res is None or res.filled_qty <= 0):
+            self._l2_scalper_owned_symbols.discard(symbol)
+        elif sig.action in {SignalAction.FLAT, SignalAction.EXIT} and res is not None and res.filled_qty > 0:
+            self._l2_scalper_owned_symbols.discard(symbol)
+
     async def handle_bar(self, bar: Bar, entry_df: pd.DataFrame) -> OrderResult | None:
         """Closed-candle pipeline: bar window -> Strategy -> RiskManager -> Broker -> StateDB."""
         t0_ns = time.perf_counter_ns()
@@ -875,6 +997,9 @@ class LiveRunner:
                 book=stream_mgr.get_orderbook(symbol),
                 microstructure=micro_bar,
             )
+        self._l2_scalper_sleeve.seed_symbol_bars(symbol, entry_df)
+        if symbol in self._l2_scalper_owned_symbols and current_pos is not None and not current_pos.is_flat:
+            return None
 
         signal_obj = self._strategy.on_bars(
             instrument=entry.instrument,
@@ -1304,6 +1429,7 @@ class LiveRunner:
                             if self._running and l_pos is not None and abs(b_qty) <= 1e-8 and abs(l_qty) > 1e-8:
                                 self._trailing_stop.clear_symbol(symbol)
                                 self._partial_tp.clear_symbol(symbol)
+                                self._l2_scalper_owned_symbols.discard(symbol)
                                 closed_by_exchange.append((name, l_pos))
                     if symbol in broker_map:
                         self._optimistic_reservations.discard(symbol)
@@ -1905,6 +2031,7 @@ class LiveRunner:
                             bars_by_symbol=univ_bars,
                             spreads_by_symbol=univ_spreads,
                         )
+                        self._last_market_regime = reg.regime
                         state_batch["market_regime"] = reg.regime.value
                         state_batch["regime_posterior"] = reg.posterior
                         state_batch["hmm_regime_state"] = self._regime_allocator.hmm.export_state()
