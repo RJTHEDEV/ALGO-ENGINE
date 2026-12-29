@@ -71,7 +71,11 @@ class ADXGatedStrategy(BaseStrategy):
         if len(htf) < 20:
             return None
         adx_val = float(compute_adx_series(_fast_std_df(htf), 14)[-1])
-        return sig if adx_val >= self._min_adx else None
+        if adx_val < self._min_adx:
+            return None
+        meta = dict(sig.metadata)
+        meta.setdefault("htf_adx", round(adx_val, 3))
+        return sig.model_copy(update={"metadata": meta})
 
 
 class MultiPodStrategy(BaseStrategy):
@@ -114,6 +118,19 @@ class MultiPodStrategy(BaseStrategy):
             if hasattr(p, "update_microstructure"):
                 p.update_microstructure(symbol, state, mark_price)
 
+    def export_state(self) -> dict[str, str]:
+        """Export active per-symbol pod ownership so restarts never hand Chandelier positions to Supertrend."""
+        return {str(k): str(v) for k, v in self._owner_pod.items() if k and v}
+
+    def restore_state(self, payload: dict[str, str] | None) -> None:
+        """Restore persisted per-symbol pod ownership from ``StateDB``."""
+        if not isinstance(payload, dict):
+            return
+        for sym, pod_id in payload.items():
+            pid = str(pod_id)
+            if pid in self._pod_by_id:
+                self._owner_pod[str(sym)] = pid
+
     def on_bars(
         self,
         instrument: Instrument,
@@ -125,9 +142,25 @@ class MultiPodStrategy(BaseStrategy):
 
         if is_open:
             owner_id = self._owner_pod.get(sym)
-            owner = self._pod_by_id.get(owner_id) if owner_id else self._pods[0]
+            owner = self._pod_by_id.get(owner_id) if owner_id else None
             if owner is None:
-                owner = self._pods[0]
+                # Restart recovery fallback when ownership wasn't persisted yet:
+                # prefer a pod whose exit conditions are NOT already tripped so _pods[0] never
+                # prematurely dumps a position opened by _pods[1] (e.g. ChandelierTrend).
+                holding_pod: BaseStrategy | None = None
+                first_exit_sig: Signal | None = None
+                for candidate_pod in self._pods:
+                    cand_sig = candidate_pod.on_bars(instrument, bars_by_tf, current_position)
+                    if cand_sig is None or cand_sig.action not in {SignalAction.FLAT, SignalAction.EXIT}:
+                        holding_pod = candidate_pod
+                        break
+                    if first_exit_sig is None:
+                        first_exit_sig = cand_sig
+                if holding_pod is not None:
+                    self._owner_pod[sym] = holding_pod.strategy_id
+                    return None
+                return first_exit_sig
+
             sig = owner.on_bars(instrument, bars_by_tf, current_position)
             if sig is not None and sig.action in {SignalAction.FLAT, SignalAction.EXIT}:
                 self._owner_pod.pop(sym, None)

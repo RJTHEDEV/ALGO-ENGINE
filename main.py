@@ -278,6 +278,7 @@ async def run_live_or_paper_mode(
                 max_toxicity_score=settings.maker_max_toxicity_score,
                 max_adverse_lead_lag_bps=settings.maker_max_adverse_lead_lag_bps,
                 fallback_to_market_on_exit=True,
+                fallback_to_market_on_entry=settings.maker_fallback_to_ioc_on_clean_timeout,
             ),
             risk_manager=risk_manager,
         )

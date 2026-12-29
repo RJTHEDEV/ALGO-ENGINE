@@ -78,10 +78,10 @@ Continuously enforced by static AST and runtime tests in `tests/test_architectur
 ## 3. Multi-Layer Alpha, Regime & Shield Stack
 
 ### Primary Alpha Engine (`multipod` — Default)
-- **Dual Trend Pods (`1h` entry / `4h` trend):** Pairs `SupertrendADX(mult=3.5, ADX>=28)` with `ChandelierTrend(22, 3.0x ATR, 4h ADX>=28)` inside `MultiPodStrategy`.
+- **Dual Trend Pods (`1h` entry / `4h` trend) with Restart-Safe Ownership:** Pairs `SupertrendADX(mult=3.5, ADX>=28)` with `ChandelierTrend(22, 3.0x ATR, 4h ADX>=28)` inside `MultiPodStrategy`. Persists per-symbol pod ownership (`strategy_owner_state`) in `StateDB` across restarts (with cold-restart holding-pod inference) so a restart never hands an open `ChandelierTrend` winner to `SupertrendADX` for a premature `FLAT` exit, and ranks simultaneous top-of-hour breakouts by `4h ADX * Bandit` conviction (`SignalBatchRanker`).
 - **72-Hour Vertical Exhaustion Gate (`ER72 <= 0.355`):** `HurstUniverseRotator` computes Kaufman's 3-day Efficiency Ratio and benches late vertical chase entries (`ER72 > 0.355`) while prioritizing coiled breakout setups (`Coiled`) and persistent trend leaders (`Lead`).
 - **2-Stage Climax Partial Take-Profit + Gated Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` and a second `25%` parabolic climax slice at `+7.0R` (with small-account `min_qty` and `$5.00` runner-notional safety), leaves the initial structural stop untouched below `+1.5R` (preventing premature `0R` stop-choking), locks server-side SL to fee-buffered breakeven at `+1.5R`, and engages a `2.5x ATR` monotonic trail once profit reaches `>= +2.5R`.
-- **Capitulation Blow-Off & Small-Account Min-Lot Risk Guards:** `RiskManager` automatically vetoes blown-out initial stops (`> 30%` 1R distance) and caps `$5.50` exchange minimum-lot rounding so a minimum contract can never override the account's dollar risk ceiling.
+- **Capitulation Blow-Off, Bounded Soft-Trim & Small-Account Min-Lot Risk Guards:** `RiskManager` and `OrderSizingPipeline` automatically veto blown-out initial stops (`> 30%` 1R distance), bound stacked auxiliary soft macro/venue haircuts (`corr * sentiment * breadth * dvol`) at `>= 0.70x` (preserving full `vol_scale` parity and `0.25x` CUSUM alpha-decay authority without crushing A+ setups down to min-lot size), and cap `$5.50` exchange minimum-lot rounding so a minimum contract can never override the account's dollar risk ceiling.
 
 ### Sub-Second `1s` L2 Microstructure Scalper (`scalper_v2` / `--l2-scalper-sleeve`)
 - **Event-Driven `O(1)` Streaming L2 Engine (`strategy/l2_scalper.py`):** Evaluates directly on `1s` `OrderBookSnapshot` + `MicrostructureState` updates (`on_l2_tick`) without waiting for `5m` or `1h` bar closes, maintaining causal streaming `5m ATR%`, `15m EMA(8/21)` separation, and `300s EWMA` mid-price Z-scores.
@@ -96,7 +96,7 @@ Continuously enforced by static AST and runtime tests in `tests/test_architectur
 ### Real-Time Microstructure, Clock-Sync & Cross-Exchange Shields
 - **50-Level L2 Order Book, Multi-Level OFI & Hawkes Cascade Detector (`data/streams.py`, `data/ofi_hawkes.py`):** Tracks 5-level Cont-Kukanov-Stoikov Order Flow Imbalance (`OFI`), VPIN order-flow toxicity, Stoikov micro-price edge, and dedicated `allLiquidation` self-exciting Hawkes cascade intensity across **8 balanced L2 WebSocket shards** (`+ 2` low-traffic kline/liquidation shards).
 - **Automatic Bybit Atomic Clock Sync & Bulk Filter Preload (`brokers/bybit_adapter.py`):** RTT-compensated server-clock offset synchronization (`>1.5s` spike guard + `-250ms` future-overshoot bias) eliminates `ErrCode 10002` timestamp drift on Windows/VPS hosts, while bulk `get_instruments_info` preload ensures fractional lots (`0.01` / `0.001` `qty_step`) flatten and ratify accurately across reconciliation, kill-switch, Telegram `/close`, `/lockbe`, `/flatten`, and `panic_flatten.py`.
-- **Dynamic BBO `PostOnly` Maker Executor & Expected-Alpha IOC Router (`execution/maker_executor.py`):** Quotes passively across a `45s` window to capture `2.0 bps` maker fees (vs `5.5 bps` taker), amends quotes within `16 bps`, routes high-conviction runaway breakouts (`4h ADX >= 28` or calibrated `meta_prob` with favorable cross-venue drift) via `IOC`, and aborts/pulls resting quotes pre-fill (`$0` fee cost) on:
+- **Dynamic BBO `PostOnly` Maker Executor & Expected-Alpha IOC Router (`execution/maker_executor.py`):** Quotes passively across a `45s` window to capture `2.0 bps` maker fees (vs `5.5 bps` taker), amends quotes within `16 bps`, routes high-conviction runaway breakouts (`4h ADX >= 28` or calibrated `meta_prob` with favorable cross-venue drift) via `IOC`, crosses remaining directional breakout size via `IOC` on a clean `45s` timeout when price drift is `<= 25 bps` (never on `SHIELD:` pulls or `maker_only` scalps), and aborts/pulls resting quotes pre-fill (`$0` fee cost) on:
   - `TOXICITY_PULL` (`VPIN toxicity >= 0.75`)
   - `LEAD_LAG_PULL` (`Binance + Coinbase` Synthetic Fair-Value BBO diverging `>= 16.0 bps` against quote, with `150 bps` single-venue ticker-collision outlier rejection)
   - `HAWKES_CASCADE_PULL` (direction-aware adverse liquidation cascade `>= 2.5`) & `OFI_ADVERSE_PULL` (`adverse OFI >= 0.70`)
@@ -205,7 +205,7 @@ Algo-engine/
 │   ├── cockpit.py                   # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
 │   └── data_loader.py               # Strictly read-only StateDB + TUI-silenced persistent Bybit HTTP snapshot loader
 ├── scripts/                         # Launchers, dashboard, 3Y & 287h L2 validators, universe screeners & emergency utilities
-└── tests/                           # 182-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
+└── tests/                           # 187-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
 ```
 
 ---
@@ -254,6 +254,7 @@ Key `.env` variables (see `config/.env.example` for the full list):
 | `PARTIAL_TP_ENABLED` | `true` | 2-stage climax profit scale-out (`+4.0R` `20%` + `+7.0R` `25%` via reduce-only maker orders) |
 | `MAKER_TIMEOUT_SECONDS` / `MAKER_MAX_CHASE_BPS` | `45.0` / `16.0` | Dynamic BBO `PostOnly` quote window (`45s`) and max passive BBO chase (`16 bps`) |
 | `MAKER_MAX_ADVERSE_LEAD_LAG_BPS` | `16.0` | Cross-venue Binance+Coinbase fair-value adverse pull threshold (`16 bps`) |
+| `MAKER_FALLBACK_TO_IOC_ON_CLEAN_TIMEOUT` | `true` | Crosses remaining directional breakout qty via `IOC` on a clean `45s` timeout (`<= 25 bps` drift; skipped on pulls & `maker_only`) |
 | `ENABLE_L2_CHOP_SCALPER` | `false` | Enables live `1s` `scalper_v2` sleeve on tight-spread majors during `CHOP` (`ShadowArena` always active) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | `""` | Enables mobile notifications & two-way Telegram remote control |
 | `GEMINI_API_KEY` | `""` | *(Optional)* Upgrades `CatalystGuard` from deterministic keyword rules to `gemini-3.5-flash-lite` |

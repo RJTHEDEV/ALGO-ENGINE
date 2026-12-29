@@ -459,6 +459,9 @@ class LiveRunner:
                 saved_hmm = await self._db.load_state("hmm_regime_state")
                 if isinstance(saved_hmm, dict):
                     self._regime_allocator.hmm.restore_state(saved_hmm)
+                saved_owners = await self._db.load_state("strategy_owner_state")
+                if isinstance(saved_owners, dict) and hasattr(self._strategy, "restore_state"):
+                    self._strategy.restore_state(saved_owners)
             except Exception as exc:
                 logger.warning("Failed to restore persisted risk/SL state: %s", exc)
 
@@ -2064,6 +2067,8 @@ class LiveRunner:
                 state_batch["macro_shield"] = self._macro_shield.status()
                 state_batch["catalyst_guard"] = self._catalyst_guard.status()
                 state_batch["active_strategy"] = self._strategy.strategy_id
+                if hasattr(self._strategy, "export_state"):
+                    state_batch["strategy_owner_state"] = self._strategy.export_state()
                 state_batch["beta_hedge"] = {
                     "enabled": self._beta_hedger.config.enabled,
                     **self._beta_hedger.latest_snapshot.to_dict(),

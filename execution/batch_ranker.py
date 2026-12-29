@@ -25,12 +25,24 @@ def score_entry_signal(
     *,
     bandit_mult: float = 1.0,
 ) -> tuple[float, float, float, float]:
-    """Return ``(meta_prob * bandit_mult, -toxicity, -spread_bps, htf_adx)`` for descending rank ordering."""
-    meta_prob = float(signal_obj.metadata.get("meta_prob", 0.5)) * max(0.1, float(bandit_mult))
-    htf_adx = float(signal_obj.metadata.get("htf_adx", 0.0))
+    """Rank simultaneous bar-close signals by calibrated meta_prob (if active) or 4h ADX * bandit_mult (3Y Champion)."""
+    meta = signal_obj.metadata or {}
+    b_mult = max(0.1, float(bandit_mult))
+    htf_adx = float(meta.get("htf_adx") or meta.get("adx") or 0.0)
+    er72 = float(meta.get("er72", 0.20))
+    coil_freshness = max(0.0, 1.0 - er72)
     tox = micro.toxicity_score if micro is not None else 0.0
     sprd = micro.spread_bps if micro is not None else 0.0
-    return (round(meta_prob, 4), round(-tox, 3), round(-sprd, 2), round(htf_adx, 2))
+
+    if "meta_prob" in meta:
+        primary = float(meta["meta_prob"]) * b_mult
+        secondary = htf_adx if htf_adx > 0.0 else coil_freshness
+        return (round(primary, 4), round(secondary, 2), round(-tox, 3), round(-sprd, 2))
+
+    # Unfiltered MultiPod v2: rank by 4h ADX * Bandit conviction first (matching 3-Year Champion fast_jit.py),
+    # then coil freshness (1 - ER72), low L2 toxicity, and tight spread.
+    adx_conviction = ((htf_adx if htf_adx > 0.0 else 25.0) / 100.0) * b_mult
+    return (round(adx_conviction, 4), round(coil_freshness, 3), round(-tox, 3), round(-sprd, 2))
 
 
 class SignalBatchRanker:

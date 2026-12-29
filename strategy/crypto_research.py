@@ -614,6 +614,7 @@ class ChandelierTrendStrategy(BaseStrategy):
                 timestamp=ts,
                 entry_price=c_now,
                 stop_loss_price=max(1e-8, safe_sl),
+                metadata={"atr": round(atr_now, 6), "chandelier_stop": round(chand_long_stop, 6)},
             )
         if bias < 0 and c_now < ema_val - cfg.entry_atr_mult * atr_now and c_now < chand_short_stop:
             safe_sl = max(chand_short_stop, c_now + 1.5 * atr_now)
@@ -624,6 +625,7 @@ class ChandelierTrendStrategy(BaseStrategy):
                 timestamp=ts,
                 entry_price=c_now,
                 stop_loss_price=safe_sl,
+                metadata={"atr": round(atr_now, 6), "chandelier_stop": round(chand_short_stop, 6)},
             )
         return None
 

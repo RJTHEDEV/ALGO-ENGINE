@@ -670,4 +670,272 @@ async def test_bybit_kline_dedup_stale_throttle_clear_and_scalper_major_whitelis
     assert scalper.on_l2_tick(bless_inst, book, micro, None) is None
 
 
+def test_adx_gated_chandelier_metadata_and_batch_ranker_4h_adx_priority() -> None:
+    from core.models import MicrostructureState
+    from execution.batch_ranker import score_entry_signal
+    from strategy.crypto_research import ChandelierTrendConfig, ChandelierTrendStrategy
+    from strategy.multi_pod import ADXGatedStrategy
+    from strategy.universe_rotator import HurstGatedStrategy, HurstUniverseRotator, UniverseRotatorConfig
+
+    inst = Instrument(symbol="VVVUSDT", asset_class=AssetClass.CRYPTO_PERP)
+    base = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    # Build steady 1h coil followed by clean upside breakout with strong 4h ADX >= 28
+    rows_1h = []
+    px = 30.0
+    for i in range(160):
+        step = 0.04 if i < 120 else 0.18
+        px += step if (i % 3 != 0 or i >= 120) else -0.05
+        rows_1h.append(
+            {
+                "timestamp": base + timedelta(hours=i),
+                "open": px - 0.10,
+                "high": px + 0.22,
+                "low": px - 0.18,
+                "close": px + (0.65 if i == 159 else 0.0),
+                "volume": 2000.0,
+            }
+        )
+    df_1h = standardize_ohlcv_df(pd.DataFrame(rows_1h))
+
+    ch = ChandelierTrendStrategy(ChandelierTrendConfig(entry_timeframe="1h", trend_timeframe="4h"))
+    gated = HurstGatedStrategy(
+        ADXGatedStrategy(ch, min_htf_adx=28.0, entry_tf="1h", trend_tf="4h"),
+        HurstUniverseRotator(UniverseRotatorConfig(entry_timeframe="1h", max_exhaustion_er=0.95)),
+        preserve_strategy_id=True,
+    )
+    sig = gated.on_bars(inst, {"1h": df_1h})
+    assert sig is not None and sig.action == SignalAction.LONG
+    assert float(sig.metadata["htf_adx"]) >= 28.0
+    assert "atr" in sig.metadata and "er72" in sig.metadata
+
+    # High-ADX breakout (ADX=46.5) must outrank marginal-ADX coin (ADX=28.5) despite 0.007 higher toxicity
+    sig_strong = Signal(
+        strategy_id="multipod_st_chand",
+        instrument=inst,
+        action=SignalAction.LONG,
+        metadata={"htf_adx": 46.5, "er72": 0.18},
+    )
+    sig_weak = Signal(
+        strategy_id="multipod_st_chand",
+        instrument=Instrument(symbol="BLESSUSDT", asset_class=AssetClass.CRYPTO_PERP),
+        action=SignalAction.LONG,
+        metadata={"htf_adx": 28.5, "er72": 0.24},
+    )
+    now_utc = datetime.now(timezone.utc)
+    micro_strong = MicrostructureState(symbol="VVVUSDT", timestamp_utc=now_utc, toxicity_score=0.318, spread_bps=3.2)
+    micro_weak = MicrostructureState(symbol="BLESSUSDT", timestamp_utc=now_utc, toxicity_score=0.311, spread_bps=3.0)
+    assert score_entry_signal(sig_strong, micro_strong) > score_entry_signal(sig_weak, micro_weak)
+
+
+def test_multipod_owner_persistence_and_restart_recovery_without_premature_exit() -> None:
+    class _ExitWhenOpenPod(BaseStrategy):
+        """Simulates SupertrendADX (_pods[0]) wanting to emit FLAT on a ChandelierTrend trade."""
+
+        @property
+        def strategy_id(self) -> str:
+            return "supertrend_adx"
+
+        @property
+        def timeframes(self) -> tuple[str, ...]:
+            return ("1h",)
+
+        def on_bars(self, instrument, bars_by_tf, current_position=None) -> Signal | None:
+            if current_position is not None and not current_position.is_flat:
+                return Signal(strategy_id=self.strategy_id, instrument=instrument, action=SignalAction.FLAT)
+            return None
+
+    class _HoldingChandPod(BaseStrategy):
+        def __init__(self) -> None:
+            self.should_exit = False
+
+        @property
+        def strategy_id(self) -> str:
+            return "chandelier_trend_adx28"
+
+        @property
+        def timeframes(self) -> tuple[str, ...]:
+            return ("1h",)
+
+        def on_bars(self, instrument, bars_by_tf, current_position=None) -> Signal | None:
+            if current_position is not None and not current_position.is_flat:
+                if self.should_exit:
+                    return Signal(strategy_id=self.strategy_id, instrument=instrument, action=SignalAction.FLAT)
+                return None
+            return Signal(strategy_id=self.strategy_id, instrument=instrument, action=SignalAction.LONG)
+
+    inst = Instrument(symbol="ZECUSDT", asset_class=AssetClass.CRYPTO_PERP)
+    df = _make_df(15)
+    chand_1 = _HoldingChandPod()
+    mp_1 = MultiPodStrategy([_ExitWhenOpenPod(), chand_1], strategy_id="multipod_st_chand")
+
+    entry_sig = mp_1.on_bars(inst, {"1h": df}, None)
+    assert entry_sig is not None and entry_sig.action == SignalAction.LONG
+    saved_state = mp_1.export_state()
+    assert saved_state == {"ZECUSDT": "chandelier_trend_adx28"}
+
+    open_pos = Position(instrument=inst, quantity=0.01, avg_entry_price=819.56, market_price=824.27)
+
+    # 1. Warm restart WITH persisted StateDB payload -> restores chandelier_trend_adx28 and holds position
+    chand_2 = _HoldingChandPod()
+    mp_2 = MultiPodStrategy([_ExitWhenOpenPod(), chand_2], strategy_id="multipod_st_chand")
+    mp_2.restore_state(saved_state)
+    assert mp_2.on_bars(inst, {"1h": df}, open_pos) is None
+
+    # 2. Cold restart WITHOUT persisted StateDB payload -> infers chandelier_trend_adx28 instead of _pods[0] FLAT!
+    chand_3 = _HoldingChandPod()
+    mp_3 = MultiPodStrategy([_ExitWhenOpenPod(), chand_3], strategy_id="multipod_st_chand")
+    assert mp_3.on_bars(inst, {"1h": df}, open_pos) is None
+    assert mp_3.export_state() == {"ZECUSDT": "chandelier_trend_adx28"}
+
+    # Once Chandelier genuinely trips its trailing stop, MultiPod emits FLAT and clears ownership
+    chand_3.should_exit = True
+    exit_sig = mp_3.on_bars(inst, {"1h": df}, open_pos)
+    assert exit_sig is not None and exit_sig.action == SignalAction.FLAT
+    assert mp_3.export_state() == {}
+
+
+def test_order_sizing_pipeline_bounds_stacked_soft_haircuts_while_preserving_decay() -> None:
+    from risk.pipeline import OrderSizingPipeline
+
+    rm = RiskManager(RiskConfig())
+    pipeline = OrderSizingPipeline(rm)
+    inst = Instrument(symbol="SOLUSDT", asset_class=AssetClass.CRYPTO_PERP)
+    sig = Signal(strategy_id="multipod_st_chand", instrument=inst, action=SignalAction.LONG, target_risk_pct=0.05)
+
+    # 4 stacked soft macro trims (0.50 * 0.70 * 0.70 * 0.65 = 0.159 raw) must stay bounded >= 0.70x when healthy
+    bd_healthy = pipeline.compute_combined_scale(
+        signal=sig,
+        broker_equity=500.0,
+        sentiment_scale=0.70,
+        breadth_scale=0.70,
+        dvol_scale=0.65,
+        decay_scale=1.0,
+        is_symbol_decaying=False,
+    )
+    assert bd_healthy.combined_scale >= 0.70
+
+    # Decaying symbol (CUSUM tripped) still throttles down to 0.25x
+    bd_decay = pipeline.compute_combined_scale(
+        signal=sig,
+        broker_equity=500.0,
+        sentiment_scale=0.70,
+        breadth_scale=0.70,
+        dvol_scale=0.65,
+        decay_scale=0.25,
+        is_symbol_decaying=True,
+    )
+    assert bd_decay.combined_scale == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_maker_executor_clean_timeout_ioc_fallback_and_drift_maker_only_guards() -> None:
+    from core.models import MicrostructureState, TimeInForce
+    from execution.maker_executor import MakerExecutionConfig, MakerOrderExecutor
+
+    class _TimeoutMakerBroker(_AuditMockBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancelled_ids: list[str] = []
+            self.micro: MicrostructureState | None = None
+
+        async def get_best_bid_ask(self, instrument: Instrument) -> tuple[float, float]:
+            return (self.mid_bid, self.mid_ask)
+
+        async def place_order(self, order: OrderRequest) -> OrderResult:
+            self.placed.append(order)
+            if order.time_in_force == TimeInForce.POST_ONLY:
+                return OrderResult(
+                    client_order_id=order.client_order_id,
+                    broker_order_id=f"POST-{len(self.placed)}",
+                    instrument=order.instrument,
+                    side=order.side,
+                    order_type=OrderType.LIMIT,
+                    quantity=order.quantity,
+                    limit_price=order.limit_price,
+                    status=OrderStatus.SUBMITTED,
+                    filled_qty=0.0,
+                )
+            return OrderResult(
+                client_order_id=order.client_order_id,
+                broker_order_id=f"IOC-{len(self.placed)}",
+                instrument=order.instrument,
+                side=order.side,
+                order_type=order.order_type,
+                quantity=order.quantity,
+                status=OrderStatus.FILLED,
+                filled_qty=order.quantity,
+                avg_fill_price=self.mid_ask if order.side == Side.BUY else self.mid_bid,
+            )
+
+        async def get_order_status(self, broker_order_id: str, instrument: Instrument) -> OrderResult:
+            return OrderResult(
+                client_order_id=broker_order_id,
+                broker_order_id=broker_order_id,
+                instrument=instrument,
+                side=Side.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=1.0,
+                limit_price=self.mid_bid,
+                status=OrderStatus.SUBMITTED,
+                filled_qty=0.0,
+            )
+
+        async def cancel_order(self, broker_order_id: str, instrument: Instrument) -> bool:
+            self.cancelled_ids.append(broker_order_id)
+            return True
+
+    class _FakeStreamMgr:
+        def __init__(self, brk: _TimeoutMakerBroker) -> None:
+            self._brk = brk
+
+        def get_orderbook(self, symbol: str) -> None:
+            return None
+
+        def get_microstructure(self, symbol: str) -> MicrostructureState | None:
+            return self._brk.micro
+
+    inst = Instrument(symbol="SOLUSDT", asset_class=AssetClass.CRYPTO_PERP, tick_size=0.01, qty_step=0.1, min_qty=0.1)
+    cfg = MakerExecutionConfig(
+        timeout_seconds=0.04,
+        poll_interval_seconds=0.015,
+        fallback_to_market_on_entry=True,
+        max_entry_fallback_slippage_bps=25.0,
+    )
+
+    # 1. Clean timeout with tight drift (+2 bps <= 25 bps) -> cancels PostOnly and crosses remaining qty via IOC
+    brk1 = _TimeoutMakerBroker()
+    ex1 = MakerOrderExecutor(cfg, stream_manager=_FakeStreamMgr(brk1))
+    res1 = await ex1.execute(brk1, OrderRequest(instrument=inst, side=Side.BUY, quantity=1.0))
+    assert res1.status == OrderStatus.FILLED
+    assert len(brk1.cancelled_ids) == 1
+    assert brk1.placed[-1].time_in_force == TimeInForce.IOC
+
+    # 2. maker_only=True (scalper_v2) -> NEVER crosses spread on timeout
+    brk2 = _TimeoutMakerBroker()
+    ex2 = MakerOrderExecutor(cfg, stream_manager=_FakeStreamMgr(brk2))
+    res2 = await ex2.execute(
+        brk2,
+        OrderRequest(instrument=inst, side=Side.BUY, quantity=1.0, metadata={"maker_only": True}),
+    )
+    assert res2.status == OrderStatus.CANCELLED
+    assert all(o.time_in_force == TimeInForce.POST_ONLY for o in brk2.placed)
+
+    # 3. Excessive price drift (> 25 bps) during timeout -> aborts IOC fallback instead of chasing runaway fill
+    brk3 = _TimeoutMakerBroker()
+    ex3 = MakerOrderExecutor(cfg, stream_manager=_FakeStreamMgr(brk3))
+
+    orig_status = brk3.get_order_status
+
+    async def _drift_on_poll(oid: str, ins: Instrument) -> OrderResult:
+        brk3.mid_bid = 100.40
+        brk3.mid_ask = 100.45  # +45 bps above 100.00 anchor (> 25 bps limit)
+        return await orig_status(oid, ins)
+
+    brk3.get_order_status = _drift_on_poll  # type: ignore[method-assign]
+    res3 = await ex3.execute(brk3, OrderRequest(instrument=inst, side=Side.BUY, quantity=1.0))
+    assert res3.status == OrderStatus.CANCELLED
+    assert all(o.time_in_force != TimeInForce.IOC for o in brk3.placed)
+
+
+
 

@@ -64,6 +64,11 @@ class MakerExecutionConfig(BaseModel):
     )
     fallback_to_market_on_exit: bool = True
     fallback_to_market_on_entry: bool = False
+    max_entry_fallback_slippage_bps: float = Field(
+        default=25.0,
+        ge=0.0,
+        description="Maximum adverse drift (bps) from initial anchor allowed when falling back to IOC after a clean maker timeout.",
+    )
     enable_expected_alpha_ioc: bool = Field(
         default=True,
         description="Route high-conviction entries via IOC when expected alpha exceeds 2x taker cost + runaway drift.",
@@ -440,11 +445,45 @@ class MakerOrderExecutor:
             return latest.model_copy(update={"status": OrderStatus.FILLED})
 
         remaining_qty = order.instrument.round_qty(max(0.0, order.quantity - latest.filled_qty))
+        is_maker_only = bool((order.metadata or {}).get("maker_only", False))
+        entry_drift_ok = True
+        if not order.reduce_only and self._config.fallback_to_market_on_entry and anchor_price > 0:
+            try:
+                fb_bid, fb_ask, _ = await self._fetch_bbo(broker, order)
+                cross_px = fb_ask if order.side == Side.BUY else fb_bid
+                if cross_px > 0:
+                    drift_bps = (
+                        ((cross_px - anchor_price) / anchor_price * 10_000.0)
+                        if order.side == Side.BUY
+                        else ((anchor_price - cross_px) / anchor_price * 10_000.0)
+                    )
+                    if drift_bps > self._config.max_entry_fallback_slippage_bps:
+                        entry_drift_ok = False
+                    elif self._risk_manager is not None:
+                        eff_eq = (
+                            equity
+                            if (equity is not None and equity > 0)
+                            else float(getattr(self._risk_manager, "_last_equity", 0.0) or 0.0)
+                        )
+                        if eff_eq > 0 and hasattr(self._risk_manager, "effective_max_position_notional"):
+                            cap = self._risk_manager.effective_max_position_notional(eff_eq) * float(
+                                getattr(self._risk_manager, "current_risk_scale", 1.0)
+                            )
+                            if order.instrument.notional_value(remaining_qty, cross_px) > cap * 1.0001:
+                                entry_drift_ok = False
+            except Exception:
+                pass
+
         should_fallback = (
             not pulled_reason
             and (
                 (order.reduce_only and self._config.fallback_to_market_on_exit)
-                or (not order.reduce_only and self._config.fallback_to_market_on_entry)
+                or (
+                    not order.reduce_only
+                    and self._config.fallback_to_market_on_entry
+                    and not is_maker_only
+                    and entry_drift_ok
+                )
             )
         )
         if should_fallback and remaining_qty > 0:

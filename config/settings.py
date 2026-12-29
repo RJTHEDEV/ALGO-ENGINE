@@ -162,6 +162,10 @@ class Settings(BaseSettings):
     maker_max_chase_bps: float = Field(default=16.0, ge=0.0)
     maker_max_toxicity_score: float = Field(default=0.75, gt=0.0, le=1.0)
     maker_max_adverse_lead_lag_bps: float = Field(default=16.0, gt=0.0)
+    maker_fallback_to_ioc_on_clean_timeout: bool = Field(
+        default=True,
+        description="Cross remaining unfilled breakout entry size via IOC when a 45s PostOnly quote times out cleanly (no toxicity/OFI/lead-lag pull and <=25bp drift).",
+    )
     enable_l2_chop_scalper: bool = Field(
         default=False,
         description="Enable live 1s Stoikov+OFI+OBI L2 maker scalper sleeve on tight-spread majors during CHOP.",

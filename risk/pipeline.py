@@ -75,7 +75,12 @@ class OrderSizingPipeline:
                 open_positions=open_positions,
             )
 
-        raw_combined = corr_scale * vol_scale * sentiment_scale * decay_scale * breadth_scale * dvol_scale
+        # Bound stacked auxiliary soft macro/intel haircuts (correlation, sentiment, breadth, DVOL/venue)
+        # at >= 0.70x so 4-6 mild soft trims never compound down to 0.25x ($5.50 min-lot compression),
+        # while preserving full 3Y-validated vol-target risk parity and CUSUM alpha-decay authority.
+        aux_soft_raw = corr_scale * sentiment_scale * breadth_scale * dvol_scale
+        aux_soft_bounded = max(0.70, min(1.25, aux_soft_raw)) if not is_symbol_decaying else max(0.25, min(1.25, aux_soft_raw))
+        raw_combined = vol_scale * decay_scale * aux_soft_bounded
         combined = round(max(0.25, min(1.35, raw_combined)), 4)
 
         # Small-account exchange-minimum floor: keep soft multipliers above Bybit's ~$5-$6.50 min order floor
