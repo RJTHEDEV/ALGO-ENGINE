@@ -26,6 +26,7 @@ import pandas as pd
 
 from config.settings import Settings, get_settings
 from core.models import AssetClass, Instrument, OrderBookSnapshot, Position, bars_to_dataframe, ensure_utc, utc_now
+from data.etf_flows import EtfFlowClient
 from data.store import ParquetBarStore
 from execution.state_db import StateDB
 from strategy.crypto_algos import compute_adx_series, compute_atr_series, compute_supertrend
@@ -57,6 +58,7 @@ _VALID_TFS = {
 }
 _CANDLE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _DEPTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ETF_FLOW_CLIENT = EtfFlowClient(ttl_seconds=900.0)
 
 
 def _json_bytes(payload: Any) -> bytes:
@@ -705,6 +707,28 @@ def build_web_snapshot(
             "tone": "ok" if stbl.get("regime") == "INFLOW_EXPANSION" else ("warn" if stbl.get("regime") == "LIQUIDITY_DRAIN" else "neutral"),
             "detail": f"Regime: {stbl.get('regime', 'NEUTRAL')} | F&G: {cx.get('fear_greed_value', '-')}",
         },
+        *(
+            [
+                {
+                    "name": "US Spot BTC/ETH ETFs",
+                    "status": (
+                        f"BTC {float(((data['etf_flows'].get('btc') or {}).get('latest_reported') or {}).get('total_m') or 0):+.1f}M"
+                        f" | ETH {float(((data['etf_flows'].get('eth') or {}).get('latest_reported') or {}).get('total_m') or 0):+.1f}M"
+                    ),
+                    "tone": (
+                        "ok"
+                        if data["etf_flows"].get("regime") == "INFLOW"
+                        else ("warn" if data["etf_flows"].get("regime") == "OUTFLOW" else "neutral")
+                    ),
+                    "detail": (
+                        f"5D Combined: {float(data['etf_flows'].get('combined_5d_m') or 0):+.1f}M"
+                        f" • Source: {data['etf_flows'].get('source', 'Farside')}"
+                    ),
+                }
+            ]
+            if isinstance(data.get("etf_flows"), dict)
+            else []
+        ),
         {
             "name": "VC Cliff Unlocks",
             "status": f"VETO ({', '.join(ul_i['active_long_vetoes'])})" if ul_i.get("active_long_vetoes") else "CLEAR",
@@ -891,6 +915,7 @@ def build_web_snapshot(
         "orders": orders_clean,
         "risk_events": risk_events[:18],
         "shields": shields,
+        "etf_flows": data.get("etf_flows"),
         "shadow_arena": shadow_list,
     }
 
@@ -1137,6 +1162,8 @@ class WebCockpitServer:
                 hours=24,
                 fetch_live=self._fetch_live,
             )
+            if self._fetch_live and "etf_flows" not in raw:
+                raw["etf_flows"] = await _ETF_FLOW_CLIENT.get_flows()
             snap = build_web_snapshot(
                 raw,
                 self._settings,

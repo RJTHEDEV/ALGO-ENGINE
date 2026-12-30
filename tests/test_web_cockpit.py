@@ -384,3 +384,26 @@ async def test_web_cockpit_server_http_candles_inspector_sse_and_operator_queue(
     finally:
         await srv.stop()
         await db.close()
+
+
+def test_parse_farside_etf_html_and_web_snapshot_etf_shield() -> None:
+    from data.etf_flows import parse_farside_etf_html
+
+    sample_html = """
+    <table class="etf">
+      <tr><th></th><th></th><th>Total</th></tr>
+      <tr><th></th><th>IBIT</th><th>FBTC</th><th></th></tr>
+      <tr><td>28 Dec 2026</td><td>78.1</td><td>67.6</td><td>145.7</td></tr>
+      <tr><td>29 Dec 2026</td><td>(14.1)</td><td>13.5</td><td>(0.6)</td></tr>
+      <tr><td>30 Dec 2026</td><td>-</td><td>-</td><td>0.0</td></tr>
+      <tr><td>Total</td><td>59,722</td><td>10,041</td><td>69,763</td></tr>
+    </table>
+    """
+    parsed = parse_farside_etf_html(sample_html, "BTC")
+    assert parsed["pending_today"] == "30 Dec 2026"
+    assert parsed["latest_reported"]["date"] == "2026-12-29"
+    assert parsed["latest_reported"]["total_m"] == pytest.approx(-0.6)
+    assert parsed["latest_reported"]["top_inflow"] == {"ticker": "FBTC", "m": 13.5}
+    assert parsed["latest_reported"]["top_outflow"] == {"ticker": "IBIT", "m": -14.1}
+    assert parsed["net_5d_m"] == pytest.approx(145.1)
+    assert parsed["regime"] == "MIXED"

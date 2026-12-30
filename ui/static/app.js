@@ -951,6 +951,8 @@
       sGrid.appendChild(card);
     }
 
+    renderEtfFlows(snap.etf_flows || null);
+
     // Panel 2: Shadow Arena & Thompson Bandit
     const shGrid = $("shadow-grid");
     shGrid.replaceChildren();
@@ -1194,6 +1196,119 @@
     ctx.textAlign = "left";
   }
 
+  function fmtFlowM(val) {
+    const n = Number(val || 0);
+    return `${n >= 0 ? "+" : "-"}$${Math.abs(n).toFixed(1)}M`;
+  }
+
+  function renderEtfFlows(etf) {
+    const pillsEl = $("etf-flow-pills");
+    const canvas = $("etf-flows-canvas");
+    if (!pillsEl || !canvas) return;
+
+    if (!etf || !etf.btc) {
+      pillsEl.innerHTML = `<span class="pill pill-neutral">Waiting for Farside ETF data...</span>`;
+      const ctx = canvas.getContext("2d");
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#64748b";
+      ctx.font = "12px JetBrains Mono, Consolas, monospace";
+      ctx.fillText("US Spot BTC & ETH ETF daily flow table will load on next live refresh.", 18, 84);
+      return;
+    }
+
+    const btc = etf.btc || {};
+    const eth = etf.eth || {};
+    const btcLast = btc.latest_reported || {};
+    const ethLast = eth.latest_reported || {};
+    const btcM = Number(btcLast.total_m || 0);
+    const ethM = Number(ethLast.total_m || 0);
+    const btc5d = Number(btc.net_5d_m || 0);
+    const eth5d = Number(eth.net_5d_m || 0);
+    const regTone = etf.regime === "INFLOW" ? "pill-ok" : (etf.regime === "OUTFLOW" ? "pill-danger" : "pill-neutral");
+
+    const topFundHtml = btcLast.top_inflow
+      ? `<span class="pill pill-info">Top BTC: ${esc(btcLast.top_inflow.ticker)} ${fmtFlowM(btcLast.top_inflow.m)}</span>`
+      : (btcLast.top_outflow ? `<span class="pill pill-warn">Drag BTC: ${esc(btcLast.top_outflow.ticker)} ${fmtFlowM(btcLast.top_outflow.m)}</span>` : "");
+    const pendHtml = btc.pending_today
+      ? `<span class="pill pill-neutral">${esc(btc.pending_today)} Pending</span>`
+      : "";
+
+    pillsEl.innerHTML = `
+      <span class="pill ${regTone}">${esc(etf.regime || "MIXED")}</span>
+      <span class="pill ${btcM >= 0 ? "pill-ok" : "pill-danger"}">BTC (${esc(btcLast.label || "--")}): ${fmtFlowM(btcM)}</span>
+      <span class="pill ${ethM >= 0 ? "pill-ok" : "pill-danger"}">ETH (${esc(ethLast.label || "--")}): ${fmtFlowM(ethM)}</span>
+      <span class="pill ${btc5d >= 0 ? "pill-ok" : "pill-warn"}">BTC 5D: ${fmtFlowM(btc5d)}</span>
+      <span class="pill ${eth5d >= 0 ? "pill-ok" : "pill-warn"}">ETH 5D: ${fmtFlowM(eth5d)}</span>
+      ${topFundHtml}
+      ${pendHtml}
+    `;
+
+    const byDate = new Map();
+    for (const d of btc.daily || []) {
+      byDate.set(d.date, { date: d.date, label: d.label, btc: Number(d.total_m || 0), eth: 0 });
+    }
+    for (const d of eth.daily || []) {
+      const cur = byDate.get(d.date) || { date: d.date, label: d.label, btc: 0, eth: 0 };
+      cur.eth = Number(d.total_m || 0);
+      byDate.set(d.date, cur);
+    }
+    const rows = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-14);
+
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    if (!rows.length) return;
+
+    const maxAbs = Math.max(25, ...rows.flatMap((r) => [Math.abs(r.btc), Math.abs(r.eth)]));
+    const padX = 28;
+    const padTop = 24;
+    const padBot = 24;
+    const plotH = h - padTop - padBot;
+    const zeroY = padTop + plotH / 2;
+
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padX, zeroY);
+    ctx.lineTo(w - padX, zeroY);
+    ctx.stroke();
+
+    const slotW = (w - 2 * padX) / rows.length;
+    const barW = Math.max(7, Math.min(24, slotW * 0.34));
+
+    ctx.font = "10px JetBrains Mono, Consolas, monospace";
+    ctx.textAlign = "center";
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const cx = padX + slotW * i + slotW / 2;
+
+      const hBtc = Math.max(2, (Math.abs(r.btc) / maxAbs) * (plotH * 0.44));
+      const yBtc = r.btc >= 0 ? zeroY - hBtc : zeroY;
+      ctx.fillStyle = r.btc >= 0 ? "rgba(34, 197, 94, 0.88)" : "rgba(239, 68, 68, 0.88)";
+      ctx.fillRect(cx - barW - 1.5, yBtc, barW, hBtc);
+
+      const hEth = Math.max(2, (Math.abs(r.eth) / maxAbs) * (plotH * 0.44));
+      const yEth = r.eth >= 0 ? zeroY - hEth : zeroY;
+      ctx.fillStyle = r.eth >= 0 ? "rgba(56, 189, 248, 0.88)" : "rgba(249, 115, 22, 0.88)";
+      ctx.fillRect(cx + 1.5, yEth, barW, hEth);
+
+      const tot = r.btc + r.eth;
+      ctx.fillStyle = tot >= 0 ? "#86efac" : "#fca5a5";
+      const lblY = tot >= 0
+        ? Math.max(12, Math.min(yBtc, yEth) - 4)
+        : Math.min(h - padBot - 3, Math.max(yBtc + hBtc, yEth + hEth) + 11);
+      ctx.fillText(`${tot >= 0 ? "+" : ""}${tot.toFixed(0)}M`, cx, lblY);
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(r.label, cx, h - 7);
+    }
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("Bars: BTC (Green/Red) | ETH (Cyan/Orange) • Labels = Combined Net ($M)", padX, 13);
+  }
+
   /* -----------------------------------------------------------------------
      7. Accessible Tabs & Live Fill/TP Event Toast Detector
      ----------------------------------------------------------------------- */
@@ -1234,6 +1349,9 @@
         }
       }
       if (moveFocus) selectedTab.focus();
+      if (selectedTab.id === "tab-shields" && state.snapshot) {
+        renderEtfFlows(state.snapshot.etf_flows || null);
+      }
       if (selectedTab.id === "tab-equity" && state.snapshot) {
         drawEquityCurve($("equity-canvas"), state.snapshot.equity_history || []);
         drawDailyPnlChart($("daily-pnl-canvas"), (state.snapshot.closed_summary || {}).daily_pnl || []);
