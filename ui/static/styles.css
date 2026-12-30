@@ -1197,10 +1197,18 @@ button:focus-visible {
 
 .equity-canvas {
   inline-size: 100%;
-  block-size: 210px;
+  block-size: 175px;
   background: #080d16;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
+}
+
+.daily-chart-head {
+  margin-block-start: 0.65rem;
+}
+
+.daily-pnl-canvas {
+  block-size: 135px;
 }
 
 .audit-list {

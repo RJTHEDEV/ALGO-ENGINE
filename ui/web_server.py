@@ -49,7 +49,12 @@ _SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,24}$")
 _ALLOWED_OPERATOR_CMD_RE = re.compile(
     r"^(?:/(?:lockbe|close50|close)\s+[A-Z0-9]{2,24}|/(?:pause|resume)|/flatten\s+CONFIRM)$"
 )
-_VALID_TFS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "4h": timedelta(hours=4)}
+_VALID_TFS = {
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "4h": timedelta(hours=4),
+    "1d": timedelta(days=1),
+}
 _CANDLE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _DEPTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
@@ -490,6 +495,7 @@ def build_web_snapshot(
     win_cnt = 0
     pod_buckets: dict[str, dict[str, float]] = {}
     side_buckets: dict[str, dict[str, float]] = {}
+    daily_buckets: dict[str, dict[str, float]] = {}
 
     for r in closed_rows[:50]:
         pnl = float(r.get("closedPnl") or 0.0)
@@ -516,11 +522,21 @@ def build_web_snapshot(
 
         raw_t = r.get("updatedTime") or r.get("createdTime")
         ts_iso = ""
+        day_key = ""
         if raw_t:
             try:
-                ts_iso = ensure_utc(int(raw_t)).strftime("%m-%d %H:%M")
+                dt_c = ensure_utc(int(raw_t))
+                ts_iso = dt_c.strftime("%m-%d %H:%M")
+                day_key = dt_c.strftime("%Y-%m-%d")
             except Exception:
                 ts_iso = str(raw_t)[:16]
+                day_key = str(raw_t)[:10]
+        if day_key:
+            d_b = daily_buckets.setdefault(day_key, {"pnl": 0.0, "trades": 0.0, "wins": 0.0})
+            d_b["pnl"] += pnl
+            d_b["trades"] += 1.0
+            if pnl > 0:
+                d_b["wins"] += 1.0
         closed_clean.append(
             {
                 "symbol": sym_c,
@@ -551,6 +567,17 @@ def build_web_snapshot(
             )
         return out
 
+    daily_pnl_series = [
+        {
+            "date": d_k,
+            "label": d_k[5:],
+            "pnl_usd": round(d_v["pnl"], 2),
+            "trades": int(d_v["trades"]),
+            "wins": int(d_v["wins"]),
+        }
+        for d_k, d_v in sorted(daily_buckets.items())[-21:]
+    ]
+
     tot_closed = len(closed_clean)
     closed_summary = {
         "trades": tot_closed,
@@ -561,6 +588,7 @@ def build_web_snapshot(
         "profit_factor": round(wins_usd / losses_usd, 2) if losses_usd > 1e-6 else (9.99 if wins_usd > 0 else 0.0),
         "by_pod": _finalize_buckets(pod_buckets),
         "by_side": _finalize_buckets(side_buckets),
+        "daily_pnl": daily_pnl_series,
         "recent": closed_clean[:20],
     }
 

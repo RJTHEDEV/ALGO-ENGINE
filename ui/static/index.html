@@ -211,6 +211,7 @@
                 <button type="button" class="tf-btn" data-tf="15m">15m</button>
                 <button type="button" class="tf-btn active" data-tf="1h" aria-pressed="true">1h</button>
                 <button type="button" class="tf-btn" data-tf="4h">4h</button>
+                <button type="button" class="tf-btn" data-tf="1d">1D</button>
               </div>
             </div>
           </div>
@@ -385,7 +386,12 @@
                 <div id="closed-kpis" class="closed-kpi-pills mono"></div>
               </div>
               <div id="closed-breakdowns" class="closed-breakdowns mono"></div>
-              <canvas id="equity-canvas" class="equity-canvas" width="760" height="210"></canvas>
+              <canvas id="equity-canvas" class="equity-canvas" width="760" height="175"></canvas>
+              <div class="subpanel-head daily-chart-head">
+                <h3>Daily Realized PnL ($)</h3>
+                <span id="daily-pnl-meta" class="mono text-muted">UTC Calendar Days</span>
+              </div>
+              <canvas id="daily-pnl-canvas" class="equity-canvas daily-pnl-canvas" width="760" height="135"></canvas>
             </div>
             <div class="closed-trades-wrap">
               <h3 class="subpanel-title">Recent Realized Closed Trades</h3>

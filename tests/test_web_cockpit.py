@@ -172,6 +172,8 @@ def test_build_web_snapshot_computes_sl_floor_all_pair_tickers_triggers_and_pod_
     by_side = {b["label"]: b for b in snap["closed_summary"]["by_side"]}
     assert by_side["LONG"]["net_pnl_usd"] == pytest.approx(0.58)
     assert by_side["SHORT"]["net_pnl_usd"] == pytest.approx(-0.52)
+    assert len(snap["closed_summary"]["daily_pnl"]) >= 1
+    assert snap["closed_summary"]["daily_pnl"][0]["trades"] == 2
 
     sh0 = snap["shadow_arena"][0]
     assert sh0["label"] == "VolClock ST"

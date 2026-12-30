@@ -1007,6 +1007,7 @@
     $("closed-breakdowns").innerHTML = bdParts.join("");
 
     drawEquityCurve($("equity-canvas"), snap.equity_history || []);
+    drawDailyPnlChart($("daily-pnl-canvas"), cs.daily_pnl || []);
 
     const closedList = $("closed-trades-list");
     closedList.replaceChildren();
@@ -1130,6 +1131,69 @@
     ctx.fillText(`Latest ${fmtUsd(eqs[eqs.length - 1])}`, w - 135, 14);
   }
 
+  function drawDailyPnlChart(canvas, days) {
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const metaEl = $("daily-pnl-meta");
+    if (!days.length) {
+      if (metaEl) metaEl.textContent = "No closed daily trades yet";
+      ctx.fillStyle = "#64748b";
+      ctx.font = "12px JetBrains Mono, Consolas, monospace";
+      ctx.fillText("Waiting for closed trades to populate daily PnL bars...", 18, Math.round(h / 2));
+      return;
+    }
+
+    const totalDaily = days.reduce((acc, d) => acc + Number(d.pnl_usd || 0), 0);
+    const greenDays = days.filter((d) => Number(d.pnl_usd || 0) >= 0).length;
+    if (metaEl) {
+      metaEl.textContent = `${days.length}d • ${greenDays}/${days.length} green • ${fmtSignedUsd(totalDaily, 2)}`;
+      metaEl.className = `mono ${totalDaily >= 0 ? "text-pos" : "text-neg"}`;
+    }
+
+    const vals = days.map((d) => Number(d.pnl_usd || 0));
+    const maxAbs = Math.max(0.5, ...vals.map((v) => Math.abs(v)));
+    const padX = 22;
+    const padTop = 22;
+    const padBot = 24;
+    const plotH = h - padTop - padBot;
+    const zeroY = padTop + plotH / 2;
+
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padX, zeroY);
+    ctx.lineTo(w - padX, zeroY);
+    ctx.stroke();
+
+    const slotW = (w - 2 * padX) / days.length;
+    const barW = Math.max(10, Math.min(44, slotW * 0.62));
+
+    ctx.font = "10px JetBrains Mono, Consolas, monospace";
+    ctx.textAlign = "center";
+    for (let i = 0; i < days.length; i++) {
+      const d = days[i];
+      const v = Number(d.pnl_usd || 0);
+      const cx = padX + slotW * i + slotW / 2;
+      const barH = Math.max(2, (Math.abs(v) / maxAbs) * (plotH * 0.44));
+      const y = v >= 0 ? zeroY - barH : zeroY;
+
+      ctx.fillStyle = v >= 0 ? "rgba(34, 197, 94, 0.85)" : "rgba(239, 68, 68, 0.85)";
+      ctx.fillRect(cx - barW / 2, y, barW, barH);
+
+      ctx.fillStyle = v >= 0 ? "#86efac" : "#fca5a5";
+      const valY = v >= 0 ? Math.max(12, y - 4) : Math.min(h - padBot - 2, y + barH + 11);
+      ctx.fillText(`${v >= 0 ? "+" : ""}${v.toFixed(2)}`, cx, valY);
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(`${d.label}`, cx, h - 7);
+    }
+    ctx.textAlign = "left";
+  }
+
   /* -----------------------------------------------------------------------
      7. Accessible Tabs & Live Fill/TP Event Toast Detector
      ----------------------------------------------------------------------- */
@@ -1172,6 +1236,7 @@
       if (moveFocus) selectedTab.focus();
       if (selectedTab.id === "tab-equity" && state.snapshot) {
         drawEquityCurve($("equity-canvas"), state.snapshot.equity_history || []);
+        drawDailyPnlChart($("daily-pnl-canvas"), (state.snapshot.closed_summary || {}).daily_pnl || []);
       }
     }
 
