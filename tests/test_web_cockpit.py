@@ -381,6 +381,11 @@ async def test_web_cockpit_server_http_candles_inspector_sse_and_operator_queue(
         res_ok = json.loads(body_ok)
         assert res_ok["ok"] is True and "PAUSED" in res_ok["message"]
         assert runner.entries_paused is True
+
+        # 5. CSV Export endpoint returns valid header
+        st_csv, _, body_csv = await _raw_http_request("127.0.0.1", port, "/api/export/trades.csv")
+        assert "200 OK" in st_csv
+        assert body_csv.decode("utf-8").startswith("time_utc,symbol,side,pod,qty,entry_price,exit_price,pnl_usd")
     finally:
         await srv.stop()
         await db.close()

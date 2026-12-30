@@ -9,6 +9,8 @@ intents queue into ``StateDB.operator_commands`` for ``LiveRunner`` + ``RiskMana
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import math
@@ -836,6 +838,43 @@ def build_web_snapshot(
         else (watchlist_rows[0]["symbol"] if watchlist_rows else "SOLUSDT")
     )
 
+    long_notional = sum(float(c["notional_usd"]) for c in pos_cards if c["side"] == "LONG")
+    short_notional = sum(float(c["notional_usd"]) for c in pos_cards if c["side"] == "SHORT")
+    net_notional = long_notional - short_notional
+    est_funding_8h_usd = 0.0
+    for c in pos_cards:
+        fr_pct = c.get("funding_8h_pct")
+        if fr_pct is not None:
+            # LONG pays positive funding (+fr); SHORT receives positive funding (+fr)
+            carry_sign = -1.0 if c["side"] == "LONG" else 1.0
+            est_funding_8h_usd += carry_sign * float(c["notional_usd"]) * (float(fr_pct) / 100.0)
+
+    evo_raw = data.get("evolution_manifest") or {}
+    evo_info: dict[str, Any] | None = None
+    if isinstance(evo_raw, dict) and isinstance(evo_raw.get("incumbent"), dict):
+        inc = evo_raw["incumbent"]
+        evo_info = {
+            "status": "PROMOTE SHADOW" if evo_raw.get("shadow_promotion_recommended") else "CHAMPION HELD",
+            "promote": bool(evo_raw.get("shadow_promotion_recommended")),
+            "full_return_pct": round(float(inc.get("full_return_pct") or 0.0), 1),
+            "oos_return_pct": round(float(inc.get("oos_return_pct") or 0.0), 1),
+            "full_sharpe": round(float(inc.get("full_sharpe") or 0.0), 2),
+            "deflated_sharpe": round(float(inc.get("deflated_sharpe") or 0.0), 3),
+            "updated_at": str(evo_raw.get("updated_at_utc") or evo_raw.get("timestamp") or "")[:19],
+        }
+
+    hot_movers_list = [
+        {
+            "symbol": str(it.get("symbol") or ""),
+            "short_symbol": str(it.get("symbol") or "").replace("USDT", ""),
+            "tag": str(it.get("tag") or "HOT"),
+            "chg_24h_pct": round(float(it.get("chg_24h_pct") or 0.0), 1),
+            "vol_24h_m": round(float(it.get("vol_24h_m") or 0.0), 1),
+        }
+        for it in (dyn_u.get("dynamic_active") or [])
+        if isinstance(it, dict) and it.get("symbol")
+    ]
+
     return {
         "generated_at_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "action_token": action_token,
@@ -907,15 +946,26 @@ def build_web_snapshot(
             "avg_toxicity": round(float(l2.get("avg_tox") or 0.0), 2),
         },
         "positions": pos_cards,
+        "exposure": {
+            "long_notional_usd": round(long_notional, 2),
+            "short_notional_usd": round(short_notional, 2),
+            "net_notional_usd": round(net_notional, 2),
+            "long_lev": round(long_notional / eq, 2) if eq > 0 else 0.0,
+            "short_lev": round(short_notional / eq, 2) if eq > 0 else 0.0,
+            "net_lev": round(net_notional / eq, 2) if eq > 0 else 0.0,
+            "est_funding_8h_usd": round(est_funding_8h_usd, 4),
+        },
         "working_orders": working_quotes_clean,
         "server_stops": exchange_stops_clean,
         "watchlist": watchlist_rows,
+        "hot_movers": hot_movers_list,
         "equity_history": enriched_eq,
         "closed_summary": closed_summary,
         "orders": orders_clean,
         "risk_events": risk_events[:18],
         "shields": shields,
         "etf_flows": data.get("etf_flows"),
+        "evolution": evo_info,
         "shadow_arena": shadow_list,
     }
 
@@ -1398,6 +1448,34 @@ class WebCockpitServer:
                 if self._latest_snapshot is None:
                     await self.refresh_once()
                 await self._send_response(writer, "200 OK", "application/json; charset=utf-8", self._latest_bytes)
+                return
+
+            if path == "/api/export/trades.csv":
+                if self._latest_snapshot is None:
+                    await self.refresh_once()
+                recent_trades = ((self._latest_snapshot or {}).get("closed_summary") or {}).get("recent") or []
+                buf = io.StringIO()
+                w_csv = csv.writer(buf)
+                w_csv.writerow(["time_utc", "symbol", "side", "pod", "qty", "entry_price", "exit_price", "pnl_usd"])
+                for tr in recent_trades:
+                    w_csv.writerow(
+                        [
+                            tr.get("time_utc", ""),
+                            tr.get("symbol", ""),
+                            tr.get("side", ""),
+                            tr.get("pod", ""),
+                            tr.get("qty", 0.0),
+                            tr.get("entry_price", 0.0),
+                            tr.get("exit_price", 0.0),
+                            tr.get("pnl_usd", 0.0),
+                        ]
+                    )
+                await self._send_response(
+                    writer,
+                    "200 OK",
+                    "text/csv; charset=utf-8",
+                    buf.getvalue().encode("utf-8"),
+                )
                 return
 
             if path == "/api/depth":

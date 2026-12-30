@@ -1221,6 +1221,26 @@ button:focus-visible {
   block-size: 165px;
 }
 
+.exposure-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  margin-block-end: 0.65rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 8px;
+  background: rgba(8, 13, 22, 0.78);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.74rem;
+}
+
+.export-csv-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
 .audit-list {
   display: flex;
   flex-direction: column;

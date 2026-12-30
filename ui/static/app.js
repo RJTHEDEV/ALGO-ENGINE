@@ -363,10 +363,28 @@
     return Math.min(100, Math.max(0, ((Number(rVal) + 1.0) / 8.0) * 100.0));
   }
 
-  function renderPositions(positions) {
+  function renderPositions(positions, exposure) {
     $("positions-count-pill").textContent = String(positions.length);
     const wrap = $("positions-container");
     wrap.replaceChildren();
+
+    const expEl = $("exposure-summary-strip");
+    const exp = exposure || {};
+    if (expEl) {
+      if (positions.length) {
+        expEl.hidden = false;
+        const fund8h = Number(exp.est_funding_8h_usd || 0);
+        const netLev = Number(exp.net_lev || 0);
+        expEl.innerHTML = `
+          <span class="pill pill-ok">LONG $${Number(exp.long_notional_usd || 0).toFixed(2)} (${Number(exp.long_lev || 0).toFixed(2)}x)</span>
+          <span class="pill pill-danger">SHORT $${Number(exp.short_notional_usd || 0).toFixed(2)} (${Number(exp.short_lev || 0).toFixed(2)}x)</span>
+          <span class="pill ${netLev >= 0 ? "pill-info" : "pill-warn"}">Net ${netLev >= 0 ? "+" : ""}${netLev.toFixed(2)}x (${fmtSignedUsd(exp.net_notional_usd || 0, 2)})</span>
+          <span class="pill ${fund8h >= 0 ? "pill-ok" : "pill-warn"}">8h Funding Carry: ${fund8h >= 0 ? "+" : "-"}$${Math.abs(fund8h).toFixed(4)}</span>
+        `;
+      } else {
+        expEl.hidden = true;
+      }
+    }
 
     if (!positions.length) {
       const empty = document.createElement("div");
@@ -429,6 +447,9 @@
           <span>Entry ${fmtPx(p.entry_price)} → Mark ${fmtPx(p.mark_price)}</span>
           <span>SL ${p.stop_loss ? fmtPx(p.stop_loss) : "NONE"}${p.sl_verified ? " ✓" : ""}</span>
           <span>Size $${p.notional_usd.toFixed(2)} (${p.equity_share_pct.toFixed(0)}% Eq)</span>
+          ${p.funding_8h_pct !== null && p.funding_8h_pct !== undefined
+            ? `<span class="${(isLong ? -p.funding_8h_pct : p.funding_8h_pct) >= 0 ? "text-pos" : "text-warn"}">Fund8h ${p.funding_8h_pct >= 0 ? "+" : ""}${Number(p.funding_8h_pct).toFixed(4)}%</span>`
+            : ""}
           <span>Age ${esc(p.age_label)}</span>
         </div>
         <div class="r-track-wrap">
@@ -559,7 +580,8 @@
       const cells = tr.cells;
       // Col 0: Pair
       cells[0].dataset.value = r.short_symbol;
-      cells[0].innerHTML = `<span class="mono">${esc(r.short_symbol)}</span>${r.is_hot ? '<span class="hot-badge">🔥</span>' : ""}`;
+      cells[0].innerHTML = `<span class="mono">${esc(r.short_symbol)}</span>${r.is_hot ? `<span class="hot-badge" title="${esc(r.hot_tag)}">🔥</span>` : ""}`;
+      tr.title = `${r.symbol}${r.hot_tag ? ` • ${r.hot_tag}` : ""}${r.oi_m > 0 ? ` • OI $${r.oi_m.toFixed(1)}M` : ""}${r.funding_8h_pct !== null && r.funding_8h_pct !== undefined ? ` • Fund8h ${r.funding_8h_pct >= 0 ? "+" : ""}${Number(r.funding_8h_pct).toFixed(4)}%` : ""}`;
 
       // Col 1: State
       const stateSortVal = r.priority * 100 + Math.min(99, r.flip_pct);
@@ -953,7 +975,25 @@
 
     renderEtfFlows(snap.etf_flows || null);
 
-    // Panel 2: Shadow Arena & Thompson Bandit
+    // Panel 2: Nightly Evolution + Shadow Arena & Thompson Bandit
+    const evoEl = $("evolution-banner");
+    const evo = snap.evolution || null;
+    if (evoEl) {
+      if (evo) {
+        evoEl.hidden = false;
+        evoEl.innerHTML = `
+          <strong class="text-secondary">Nightly Evolution Lab:</strong>
+          <span class="pill ${evo.promote ? "pill-warn" : "pill-ok"}">${esc(evo.status)}</span>
+          <span class="pill pill-info">3Y: ${evo.full_return_pct >= 0 ? "+" : ""}${evo.full_return_pct.toFixed(1)}%</span>
+          <span class="pill pill-info">OOS: ${evo.oos_return_pct >= 0 ? "+" : ""}${evo.oos_return_pct.toFixed(1)}%</span>
+          <span class="pill pill-neutral">Sharpe ${evo.full_sharpe.toFixed(2)}</span>
+          <span class="pill ${evo.deflated_sharpe >= 0.75 ? "pill-ok" : "pill-neutral"}">DSR ${evo.deflated_sharpe.toFixed(3)}</span>
+        `;
+      } else {
+        evoEl.hidden = true;
+      }
+    }
+
     const shGrid = $("shadow-grid");
     shGrid.replaceChildren();
     const pods = snap.shadow_arena || [];
@@ -1048,6 +1088,24 @@
       );
     }
     trigStrip.innerHTML = trigPills.join("");
+
+    const hotStrip = $("hot-movers-strip");
+    const hMovers = snap.hot_movers || [];
+    if (hotStrip) {
+      if (hMovers.length) {
+        hotStrip.hidden = false;
+        const hPills = [`<strong class="text-secondary">🔥 Hot-Mover Radar (${hMovers.length}):</strong>`];
+        for (const hm of hMovers.slice(0, 12)) {
+          const hTone = hm.tag.includes("SURGE") ? "pill-ok" : (hm.tag.includes("DUMP") ? "pill-danger" : "pill-warn");
+          hPills.push(
+            `<span class="pill ${hTone}">${esc(hm.short_symbol)} ${esc(hm.tag)} (${hm.chg_24h_pct >= 0 ? "+" : ""}${hm.chg_24h_pct.toFixed(1)}% • $${hm.vol_24h_m.toFixed(0)}M)</span>`
+          );
+        }
+        hotStrip.innerHTML = hPills.join("");
+      } else {
+        hotStrip.hidden = true;
+      }
+    }
 
     const ordList = $("orders-list");
     ordList.replaceChildren();
@@ -1395,7 +1453,7 @@
     }
 
     renderHeaderAndKpis(snap);
-    renderPositions(snap.positions || []);
+    renderPositions(snap.positions || [], snap.exposure || {});
     updateWatchlistTable(snap.watchlist || []);
     renderBottomDrawer(snap);
   }

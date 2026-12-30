@@ -190,6 +190,7 @@
             </div>
             <span class="section-hint">◆ Amber/Green diamond = live server-side SL on R-track • Click card to inspect chart &amp; L2 book</span>
           </div>
+          <div id="exposure-summary-strip" class="exposure-strip mono" hidden></div>
           <div id="positions-container" class="positions-list">
             <div class="empty-state">No open positions — scanning watchlist for A+ breakouts.</div>
           </div>
@@ -380,6 +381,7 @@
         <!-- Panel 2: Shadow Arena & Thompson Bandit -->
         <div role="tabpanel" id="panel-shadow" aria-labelledby="tab-shadow" hidden="until-found">
           <div class="panel-inner">
+            <div id="evolution-banner" class="triggers-strip mono" hidden></div>
             <div id="shadow-grid" class="shadow-grid"></div>
           </div>
         </div>
@@ -401,7 +403,10 @@
               <canvas id="daily-pnl-canvas" class="equity-canvas daily-pnl-canvas" width="760" height="135"></canvas>
             </div>
             <div class="closed-trades-wrap">
-              <h3 class="subpanel-title">Recent Realized Closed Trades</h3>
+              <div class="subpanel-head">
+                <h3>Recent Realized Closed Trades</h3>
+                <a href="/api/export/trades.csv" download="algo_engine_trades.csv" class="btn-mini export-csv-btn">⬇ Export CSV</a>
+              </div>
               <div id="closed-trades-list" class="audit-list mono"></div>
             </div>
           </div>
@@ -411,6 +416,7 @@
         <div role="tabpanel" id="panel-orders" aria-labelledby="tab-orders" hidden="until-found">
           <div class="panel-inner">
             <div id="exchange-triggers-strip" class="triggers-strip mono"></div>
+            <div id="hot-movers-strip" class="triggers-strip mono" hidden></div>
             <div class="orders-panel-grid">
               <div>
                 <h3 class="subpanel-title">Recent Execution Orders &amp; L2 Shield Pulls</h3>
