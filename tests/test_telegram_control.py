@@ -381,3 +381,54 @@ async def test_telegram_v2_inplace_edit_lockbe_close50_radar_chart_alerts_and_sl
     await asyncio.sleep(0.95)
     assert any("[TRADE_CLOSED]" in payload["text"] and "$+0.84" in payload["text"] for _, payload in alert_calls)
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_telegram_retries_transient_ssl_eof_and_redacts_token(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import requests as req_lib
+
+    settings = Settings(
+        _env_file=None,
+        execution_sqlite_path=tmp_path / "tg_retry.db",
+        telegram_bot_token="987654:SECRET_TEST_TOKEN",
+        telegram_chat_id="999999",
+    )
+    broker = _RemoteMockBroker()
+    db = StateDB(tmp_path / "tg_retry.db")
+    await db.initialize()
+    runner = LiveRunner(
+        settings=settings,
+        brokers={"bybit": broker},
+        watchlist=[],
+        strategy=_DummyLongStrat(),
+        risk_manager=RiskManager(RiskConfig.from_settings(settings)),
+        state_db=db,
+    )
+
+    attempts = {"n": 0}
+
+    def _flaky_post(url: str, **kwargs: Any) -> dict[str, Any]:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise req_lib.exceptions.SSLError(
+                f"Max retries exceeded with url: /bot{settings.telegram_bot_token.get_secret_value()}/sendMessage (UNEXPECTED_EOF_WHILE_READING)"
+            )
+        return {"ok": True}
+
+    ctrl = TelegramController(settings, runner, post_fn=_flaky_post)
+    await ctrl.send_reply("Startup OK")
+    assert attempts["n"] == 3
+
+    def _always_fail(url: str, **kwargs: Any) -> dict[str, Any]:
+        raise req_lib.exceptions.SSLError(
+            f"Max retries exceeded with url: /bot{settings.telegram_bot_token.get_secret_value()}/sendMessage"
+        )
+
+    ctrl_fail = TelegramController(settings, runner, post_fn=_always_fail)
+    caplog.clear()
+    await ctrl_fail.send_reply("Will fail")
+    assert "SECRET_TEST_TOKEN" not in caplog.text
+    assert "***REDACTED***" in caplog.text
+    await db.close()

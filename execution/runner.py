@@ -206,7 +206,10 @@ class WebhookAlerter:
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for res in results:
             if isinstance(res, Exception):
-                logger.warning("Webhook alert delivery failed (%s): %s", event_type, res)
+                msg = str(res)
+                if self._telegram_token:
+                    msg = msg.replace(self._telegram_token, "***REDACTED***")
+                logger.warning("Webhook alert delivery failed (%s): %s", event_type, msg)
 
 
 class LiveRunner:

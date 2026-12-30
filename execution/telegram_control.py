@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -54,6 +55,14 @@ _BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "flatten", "description": "Emergency flatten all (/flatten CONFIRM)"},
     {"command": "help", "description": "Show command reference"},
 ]
+
+
+def _sanitize_telegram_error(exc: Exception | str, token: str = "") -> str:
+    """Redact Telegram bot tokens from exception / URL strings before logging."""
+    msg = str(exc)
+    if token:
+        msg = msg.replace(token, "***REDACTED***")
+    return re.sub(r"/bot[0-9A-Za-z:_-]+/", "/bot***REDACTED***/", msg)
 
 
 def _progress_bar(ratio: float, width: int = 10) -> str:
@@ -215,6 +224,45 @@ class TelegramController:
             return self._status_keyboard() if arg == "CONFIRM" else self._risk_menu_keyboard(confirm_flatten=True)
         return None
 
+    async def _post_with_retry(
+        self,
+        method: str,
+        *,
+        attempts: int = 3,
+        base_delay: float = 0.5,
+        **kwargs: Any,
+    ) -> Any:
+        """POST to Telegram Bot API with retry on transient SSL/connection/timeout errors."""
+        last_exc: Exception | None = None
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                return await asyncio.to_thread(
+                    self._post_fn,
+                    self._api_url(method),
+                    **kwargs,
+                )
+            except (
+                requests.exceptions.SSLError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                OSError,
+            ) as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    raise
+                delay = base_delay * (2 ** (attempt - 1))
+                logger.debug(
+                    "Telegram %s attempt %d/%d transient error (%s); retrying in %.2fs",
+                    method,
+                    attempt,
+                    attempts,
+                    _sanitize_telegram_error(exc, self._token),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        if last_exc is not None:
+            raise last_exc
+
     async def send_reply(
         self,
         text: str,
@@ -230,14 +278,12 @@ class TelegramController:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
-            await asyncio.to_thread(
-                self._post_fn,
-                self._api_url("sendMessage"),
-                json=payload,
-                timeout=10,
-            )
+            await self._post_with_retry("sendMessage", json=payload, timeout=10)
         except Exception as exc:
-            logger.warning("Telegram reply delivery failed: %s", exc)
+            logger.warning(
+                "Telegram reply delivery failed: %s",
+                _sanitize_telegram_error(exc, self._token),
+            )
 
     async def edit_or_send_reply(
         self,
@@ -265,12 +311,7 @@ class TelegramController:
             payload["reply_markup"] = reply_markup
 
         try:
-            resp = await asyncio.to_thread(
-                self._post_fn,
-                self._api_url("editMessageText"),
-                json=payload,
-                timeout=10,
-            )
+            resp = await self._post_with_retry("editMessageText", json=payload, timeout=10)
             data = resp.json() if hasattr(resp, "json") else resp
             if isinstance(data, dict) and not data.get("ok", True):
                 desc = str(data.get("description") or "").lower()
@@ -279,7 +320,7 @@ class TelegramController:
                 if "message can't be edited" in desc or "message to edit not found" in desc:
                     await self.send_reply(text, reply_markup=reply_markup, parse_mode=parse_mode)
         except Exception as exc:
-            logger.debug("Telegram editMessageText fallback (%s)", exc)
+            logger.debug("Telegram editMessageText fallback (%s)", _sanitize_telegram_error(exc, self._token))
             await self.send_reply(text, reply_markup=reply_markup, parse_mode=parse_mode)
 
     async def send_photo(self, png_bytes: bytes, *, caption: str = "") -> bool:
@@ -290,9 +331,8 @@ class TelegramController:
         if caption:
             data_fields["caption"] = caption
         try:
-            await asyncio.to_thread(
-                self._post_fn,
-                self._api_url("sendPhoto"),
+            await self._post_with_retry(
+                "sendPhoto",
                 data=data_fields,
                 files={"photo": ("equity_24h.png", png_bytes, "image/png")},
                 timeout=15,
@@ -303,19 +343,18 @@ class TelegramController:
             await self.send_reply(caption or "24h Equity Chart generated.", reply_markup=self._status_keyboard())
             return True
         except Exception as exc:
-            logger.warning("Telegram sendPhoto failed: %s", exc)
+            logger.warning("Telegram sendPhoto failed: %s", _sanitize_telegram_error(exc, self._token))
             return False
 
     async def _register_commands(self) -> None:
         try:
-            await asyncio.to_thread(
-                self._post_fn,
-                self._api_url("setMyCommands"),
+            await self._post_with_retry(
+                "setMyCommands",
                 json={"commands": _BOT_COMMANDS},
                 timeout=10,
             )
         except Exception as exc:
-            logger.debug("Telegram setMyCommands skipped: %s", exc)
+            logger.debug("Telegram setMyCommands skipped: %s", _sanitize_telegram_error(exc, self._token))
 
     async def start(self) -> None:
         if not self.enabled or self._running:
@@ -361,7 +400,7 @@ class TelegramController:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.debug("Telegram poll error (%s); retrying in %.1fs", exc, backoff)
+                logger.debug("Telegram poll error (%s); retrying in %.1fs", _sanitize_telegram_error(exc, self._token), backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
 
