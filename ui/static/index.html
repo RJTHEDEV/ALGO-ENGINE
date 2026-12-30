@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Algo-Engine • Institutional Quant Cockpit</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div id="sort-announcer" class="visually-hidden" role="status" aria-live="polite"></div>
+
+  <!-- Top Command Header -->
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-mark" aria-hidden="true">◆</span>
+      <span class="brand-title">ALGO-ENGINE</span>
+      <span id="sys-mode-badge" class="pill pill-live">PAPER</span>
+      <span id="sys-status-badge" class="pill pill-ok">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <span id="sys-status-text">CONNECTING</span>
+      </span>
+    </div>
+
+    <div class="topbar-telemetry">
+      <div class="top-chip">
+        <span class="chip-label">Next 1h Close</span>
+        <span id="sys-countdown" class="chip-val mono">--m --s</span>
+      </div>
+      <div class="top-chip">
+        <span class="chip-label">Strategy</span>
+        <span id="sys-strategy" class="chip-val">MultiPod v2</span>
+      </div>
+      <div class="top-chip">
+        <span class="chip-label">Universe</span>
+        <span id="sys-universe" class="chip-val mono">40 Pairs</span>
+      </div>
+      <div class="top-chip">
+        <span class="chip-label">Telegram</span>
+        <span id="sys-tg" class="chip-val">OFF</span>
+      </div>
+      <div class="top-chip">
+        <span class="chip-label">StateDB</span>
+        <span id="sys-db-age" class="chip-val mono">--</span>
+      </div>
+      <button type="button" id="btn-refresh" class="btn-ghost" title="Force immediate refresh (R)">
+        ↻ Refresh
+      </button>
+    </div>
+  </header>
+
+  <!-- Conditional High-Priority Alert Banner -->
+  <div id="alert-banner" class="alert-banner" hidden role="alert"></div>
+
+  <main class="cockpit-shell">
+    <!-- 2-Second Glance Hero KPI Strip -->
+    <section class="kpi-grid" aria-label="Portfolio Key Metrics">
+      <!-- Card 1: Equity & Goal -->
+      <article class="glass-card kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-title">Portfolio Equity</span>
+          <span id="kpi-eq-24h" class="pill pill-neutral">0.00% / 24h</span>
+        </div>
+        <div class="kpi-primary-row">
+          <span id="kpi-equity" class="kpi-big mono">$0.00</span>
+          <div class="kpi-sub-col">
+            <span class="sub-label">Open UPL</span>
+            <span id="kpi-upl" class="sub-val mono">$0.00</span>
+          </div>
+        </div>
+        <div class="meter-block">
+          <div class="meter-labels">
+            <span>Target Goal (<span id="kpi-goal-usd" class="mono">$250</span>)</span>
+            <span id="kpi-goal-pct" class="mono">0.0%</span>
+          </div>
+          <div class="meter-track">
+            <div id="kpi-goal-fill" class="meter-fill fill-accent" style="inline-size: 0%"></div>
+          </div>
+        </div>
+      </article>
+
+      <!-- Card 2: Slots, Leverage & Kill-Switch -->
+      <article class="glass-card kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-title">Risk Slots &amp; Kill Switch</span>
+          <span id="kpi-risk-mode" class="pill pill-ok">FULL (100%)</span>
+        </div>
+        <div class="kpi-primary-row">
+          <span id="kpi-slots" class="kpi-big mono">0 / 3</span>
+          <div class="kpi-sub-col">
+            <span id="kpi-dir-split" class="sub-label mono">0L / 0S • Pend 0</span>
+            <span id="kpi-leverage" class="sub-val mono">Lev 0.00x / 3.0x</span>
+          </div>
+        </div>
+        <div class="meter-block">
+          <div class="meter-labels">
+            <span>Daily Kill Switch</span>
+            <span id="kpi-ks-label" class="mono">0.0% / 10%</span>
+          </div>
+          <div class="meter-track">
+            <div id="kpi-ks-fill" class="meter-fill fill-safe" style="inline-size: 0%"></div>
+          </div>
+        </div>
+      </article>
+
+      <!-- Card 3: Student-t HMM Regime & BTC Macro -->
+      <article class="glass-card kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-title">Student-t HMM Regime</span>
+          <span id="kpi-regime-pill" class="pill pill-info">WAITING</span>
+        </div>
+        <div class="kpi-primary-row">
+          <span id="kpi-btc-price" class="kpi-big mono">BTC --</span>
+          <div class="kpi-sub-col">
+            <span class="sub-label">BTC 24h</span>
+            <span id="kpi-btc-chg" class="sub-val mono">--</span>
+          </div>
+        </div>
+        <div class="meter-block">
+          <div class="meter-labels">
+            <span id="kpi-hmm-breakdown" class="mono">T:0% • C:0% • X:0%</span>
+            <span id="kpi-cocked-count" class="mono text-cyan">0 Cocked</span>
+          </div>
+          <div class="hmm-stack-track" aria-hidden="true">
+            <div id="hmm-bar-trend" class="hmm-seg seg-trend" style="inline-size: 34%"></div>
+            <div id="hmm-bar-chop" class="hmm-seg seg-chop" style="inline-size: 33%"></div>
+            <div id="hmm-bar-casc" class="hmm-seg seg-casc" style="inline-size: 33%"></div>
+          </div>
+        </div>
+      </article>
+
+      <!-- Card 4: L2 Microstructure & Maker Execution -->
+      <article class="glass-card kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-title">L2 &amp; Maker Execution</span>
+          <span id="kpi-l2-badge" class="pill pill-ok">0/0 LIVE</span>
+        </div>
+        <div class="kpi-primary-row">
+          <span id="kpi-maker-pct" class="kpi-big mono">0%</span>
+          <div class="kpi-sub-col">
+            <span class="sub-label">Maker Ratio</span>
+            <span id="kpi-amends-pulls" class="sub-val mono">0 Amnd • 0 Pull</span>
+          </div>
+        </div>
+        <div class="kpi-micro-strip mono">
+          <span id="kpi-micro-obi">OBI +0.00</span>
+          <span id="kpi-micro-ofi">OFI +0.00</span>
+          <span id="kpi-micro-tox">Tox 0.00</span>
+          <span id="kpi-micro-lat">Lat 0.0ms</span>
+        </div>
+      </article>
+    </section>
+
+    <!-- Primary 2-Column Workspace: Left (Positions + Candlestick Chart) | Right (55-Pair Radar) -->
+    <section class="workspace-grid">
+      <div class="left-column">
+        <!-- Live Open Positions with Visual R-Multiple Progress Tracks -->
+        <section class="glass-card section-card" aria-labelledby="positions-heading">
+          <div class="section-header">
+            <div class="section-title-group">
+              <h2 id="positions-heading">Live Open Positions</h2>
+              <span id="positions-count-pill" class="count-badge mono">0</span>
+            </div>
+            <span class="section-hint">Click any position to inspect live chart &amp; SL/TP levels</span>
+          </div>
+          <div id="positions-container" class="positions-list">
+            <div class="empty-state">No open positions — scanning watchlist for A+ breakouts.</div>
+          </div>
+        </section>
+
+        <!-- Interactive TradingView Lightweight Charts Candlestick & Strategy Overlay -->
+        <section class="glass-card section-card chart-section" aria-labelledby="chart-heading">
+          <div class="section-header chart-header">
+            <div class="chart-title-bar">
+              <h2 id="chart-heading" class="mono">SOLUSDT</h2>
+              <span id="chart-pos-badge" class="pill pill-neutral" hidden>FLAT</span>
+              <span class="chart-legend">
+                <span class="legend-dot dot-st-bull"></span>Supertrend(3.5)
+                <span class="legend-dot dot-ema"></span>EMA(20)
+              </span>
+            </div>
+            <div class="chart-controls">
+              <div class="tf-group" role="group" aria-label="Chart Timeframe">
+                <button type="button" class="tf-btn" data-tf="15m">15m</button>
+                <button type="button" class="tf-btn active" data-tf="1h" aria-pressed="true">1h</button>
+                <button type="button" class="tf-btn" data-tf="4h">4h</button>
+              </div>
+            </div>
+          </div>
+          <div class="chart-stage">
+            <div id="tv-chart" class="tv-chart-box"></div>
+            <canvas id="fallback-canvas" class="fallback-canvas" hidden></canvas>
+            <div id="chart-overlay-info" class="chart-overlay-meta mono"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: Interactive Filterable & Sortable 55-Pair Radar + Hot-Mover Matrix -->
+      <section class="glass-card section-card radar-card" aria-labelledby="watchlist-caption">
+        <div class="section-header radar-header">
+          <div class="filter-pills" role="group" aria-label="Watchlist Filter">
+            <button type="button" class="filter-pill active" data-filter="all">
+              All <span id="flt-cnt-all" class="mono">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-filter="hot">
+              🔥 Hot <span id="flt-cnt-hot" class="mono">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-filter="cocked">
+              ⚡ Cocked <span id="flt-cnt-cocked" class="mono">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-filter="open">
+              ● Open <span id="flt-cnt-open" class="mono">0</span>
+            </button>
+          </div>
+          <div class="search-box">
+            <input
+              type="search"
+              id="watchlist-search"
+              placeholder="Filter symbol (/)"
+              aria-label="Filter watchlist symbols"
+              autocomplete="off"
+            >
+          </div>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="watchlist-caption" class="table-wrapper">
+          <table id="watchlist-table" class="radar-table">
+            <caption id="watchlist-caption" class="visually-hidden">
+              Live Watchlist Microstructure and Hot-Mover Readiness Matrix
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col" data-type="text" data-col="0">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    Pair <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="1" aria-sort="ascending">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    State <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="2">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    4h ADX <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="3">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    FlipΔ <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="4">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    OBI <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="5">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    OFI <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="6">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    Tox <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="7">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    Sprd <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+              </tr>
+            </thead>
+            <tbody id="watchlist-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- Bottom Tabbed Intelligence & Audit Drawer -->
+    <section class="glass-card tabs-shell">
+      <div class="tablist-scroller" role="tablist" aria-label="Deep Analytics and Audit Views">
+        <button type="button" role="tab" id="tab-shields" aria-selected="true" data-panel="panel-shields">
+          🛡 Macro Shields &amp; Market Intel
+        </button>
+        <button type="button" role="tab" id="tab-shadow" aria-selected="false" tabindex="-1" data-panel="panel-shadow">
+          🧪 Shadow Arena &amp; Thompson Bandit
+        </button>
+        <button type="button" role="tab" id="tab-equity" aria-selected="false" tabindex="-1" data-panel="panel-equity">
+          📈 Equity Curve &amp; Closed Scorecard
+        </button>
+        <button type="button" role="tab" id="tab-orders" aria-selected="false" tabindex="-1" data-panel="panel-orders">
+          ⚡ Execution Orders &amp; Risk Gate
+        </button>
+      </div>
+
+      <div class="tabpanels-stack">
+        <!-- Panel 1: Traffic-Light Shields & Cross-Exchange Intel -->
+        <div role="tabpanel" id="panel-shields" aria-labelledby="tab-shields" tabindex="0">
+          <div class="panel-inner">
+            <div id="shields-grid" class="shields-grid"></div>
+          </div>
+        </div>
+
+        <!-- Panel 2: Shadow Arena & Thompson Bandit -->
+        <div role="tabpanel" id="panel-shadow" aria-labelledby="tab-shadow" hidden="until-found">
+          <div class="panel-inner">
+            <div id="shadow-grid" class="shadow-grid"></div>
+          </div>
+        </div>
+
+        <!-- Panel 3: Equity Curve & Closed Trades Scorecard -->
+        <div role="tabpanel" id="panel-equity" aria-labelledby="tab-equity" hidden="until-found">
+          <div class="panel-inner equity-panel-grid">
+            <div class="equity-chart-wrap">
+              <div class="subpanel-head">
+                <h3>Equity &amp; Peak-to-Trough Drawdown History</h3>
+                <div id="closed-kpis" class="closed-kpi-pills mono"></div>
+              </div>
+              <canvas id="equity-canvas" class="equity-canvas" width="760" height="220"></canvas>
+            </div>
+            <div class="closed-trades-wrap">
+              <h3 class="subpanel-title">Recent Realized Closed Trades</h3>
+              <div id="closed-trades-list" class="audit-list mono"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Panel 4: Execution Orders & Risk Gate Audit -->
+        <div role="tabpanel" id="panel-orders" aria-labelledby="tab-orders" hidden="until-found">
+          <div class="panel-inner orders-panel-grid">
+            <div>
+              <h3 class="subpanel-title">Recent Execution Orders &amp; L2 Shield Pulls</h3>
+              <div id="orders-list" class="audit-list mono"></div>
+            </div>
+            <div>
+              <h3 class="subpanel-title">RiskManager Gate, Trailing SL &amp; Radar Events</h3>
+              <div id="risk-events-list" class="audit-list mono"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

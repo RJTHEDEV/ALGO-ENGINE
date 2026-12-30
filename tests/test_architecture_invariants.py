@@ -59,7 +59,10 @@ def test_strategy_package_never_imports_brokers_or_execution() -> None:
 
 
 def test_dashboard_and_ui_are_strictly_read_only() -> None:
-    ui_files = list((PROJECT_ROOT / "ui").rglob("*.py")) + [PROJECT_ROOT / "scripts" / "dashboard.py"]
+    ui_files = list((PROJECT_ROOT / "ui").rglob("*.py")) + [
+        PROJECT_ROOT / "scripts" / "dashboard.py",
+        PROJECT_ROOT / "scripts" / "web_dashboard.py",
+    ]
     violations: list[str] = []
     for py_file in ui_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))

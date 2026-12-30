@@ -105,6 +105,7 @@ async def _fetch_dashboard_data(
     decisions: list[dict[str, Any]] = []
     heartbeat: dict[str, Any] | None = None
     equity_series: list[float] = []
+    equity_timeline: list[dict[str, Any]] = []
     strategy_fills: list[dict[str, Any]] = []
     entry_ts_by_sym_side: dict[tuple[str, str], datetime] = {}
     db_last_write: str = "N/A"
@@ -146,10 +147,15 @@ async def _fetch_dashboard_data(
 
             eq_rows = await (
                 await conn.execute(
-                    "SELECT equity FROM heartbeats WHERE equity > 0 ORDER BY id DESC LIMIT 48"
+                    "SELECT timestamp, equity FROM heartbeats WHERE equity > 0 ORDER BY id DESC LIMIT 240"
                 )
             ).fetchall()
-            equity_series = [float(r["equity"]) for r in reversed(eq_rows)]
+            rev_eq = list(reversed(eq_rows))
+            equity_series = [float(r["equity"]) for r in rev_eq[-48:]]
+            equity_timeline = [
+                {"ts": str(r["timestamp"]), "equity": round(float(r["equity"]), 4)}
+                for r in rev_eq
+            ]
 
             strategy_fills = [
                 dict(r)
@@ -198,7 +204,8 @@ async def _fetch_dashboard_data(
                     "('risk_throttle', 'risk_runtime_state', 'l2_telemetry', 'exec_metrics', 'market_regime', "
                     "'regime_posterior', 'recent_events', 'meta_filter', 'active_drift', 'market_intel', "
                     "'macro_shield', 'catalyst_guard', 'beta_hedge', 'shadow_leaderboard', 'bandit_summary', "
-                    "'alpha_decay_state', 'universe_rotation', 'dynamic_universe', 'active_strategy')"
+                    "'alpha_decay_state', 'universe_rotation', 'dynamic_universe', 'active_strategy', "
+                    "'strategy_owner_state', 'trailing_stop_state', 'partial_tp_state')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -402,6 +409,7 @@ async def _fetch_dashboard_data(
         "decisions": decisions,
         "heartbeat": heartbeat,
         "equity_series": equity_series,
+        "equity_timeline": equity_timeline,
         "strategy_fills": strategy_fills,
         "entry_ts_by_sym_side": entry_ts_by_sym_side,
         "positions": positions,
@@ -432,6 +440,9 @@ async def _fetch_dashboard_data(
         "bandit_summary": bot_kv.get("bandit_summary") if isinstance(bot_kv.get("bandit_summary"), list) else [],
         "alpha_decay_state": bot_kv.get("alpha_decay_state") if isinstance(bot_kv.get("alpha_decay_state"), dict) else {},
         "universe_rotation": bot_kv.get("universe_rotation") if isinstance(bot_kv.get("universe_rotation"), dict) else {},
+        "strategy_owner_state": bot_kv.get("strategy_owner_state") if isinstance(bot_kv.get("strategy_owner_state"), dict) else {},
+        "trailing_stop_state": bot_kv.get("trailing_stop_state") if isinstance(bot_kv.get("trailing_stop_state"), dict) else {},
+        "partial_tp_state": bot_kv.get("partial_tp_state") if isinstance(bot_kv.get("partial_tp_state"), dict) else {},
         "evolution_manifest": evo_manifest,
         "ibkr_status": ibkr_status,
         "db_last_write": db_last_write,

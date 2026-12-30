@@ -15,7 +15,7 @@ Engineered for **all-weather survival and compounding across bull, bear, and cho
 5. [Repository Structure](#5-repository-structure)
 6. [Installation & `.env` Setup](#6-installation--env-setup)
 7. [Functional Usage Guide (CLI, Overnight Supervisor & Backtesting)](#7-functional-usage-guide-cli-overnight-supervisor--backtesting)
-8. [Live Terminal Cockpit (`scripts/dashboard.py`)](#8-live-terminal-cockpit-scriptsdashboardpy)
+8. [Live Institutional Web & Terminal Cockpits](#8-live-institutional-web--terminal-cockpits)
 9. [Telegram Mobile Remote Control](#9-telegram-mobile-remote-control)
 10. [Registered Strategies & Optional Pods](#10-registered-strategies--optional-pods)
 11. [Operations, Data & Emergency Utilities](#11-operations-data--emergency-utilities)
@@ -203,10 +203,11 @@ Algo-engine/
 │   ├── engine.py / portfolio.py     # Event-driven single-asset, L2 tick-replay & shared-equity portfolio simulators
 │   └── walk_forward.py              # Rolling/anchored OOS walk-forward validator
 ├── ui/
-│   ├── cockpit.py                   # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
-│   └── data_loader.py               # Strictly read-only StateDB + TUI-silenced persistent Bybit HTTP snapshot loader
-├── scripts/                         # Launchers, dashboard, 3Y & 287h L2 validators, universe screeners & emergency utilities
-└── tests/                           # 190-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
+│   ├── web_server.py / static/          # Local Read-Only Web & App Cockpit (SSE + TradingView Lightweight Charts)
+│   ├── cockpit.py                       # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
+│   └── data_loader.py                   # Strictly read-only StateDB + TUI-silenced persistent Bybit HTTP snapshot loader
+├── scripts/                             # Launchers, web/TUI dashboards, 3Y & 315h L2 validators, screeners & emergency utilities
+└── tests/                               # 192-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
 ```
 
 ---
@@ -328,9 +329,29 @@ Key `.env` variables (see `config/.env.example` for the full list):
 
 ---
 
-## 8. Live Terminal Cockpit (`scripts/dashboard.py`)
+## 8. Live Institutional Web & Terminal Cockpits
 
-Open a **second terminal window** alongside the trading bot to launch the read-only live Rich cockpit:
+Both cockpits are **100% read-only** consumers of `StateDB` (SQLite WAL) and public market snapshots (`127.0.0.1`), continuously enforced by AST invariant tests so opening, refreshing, or closing a dashboard never touches the live trading engine.
+
+### A. Flagship Institutional Web & Desktop-App Cockpit (`http://127.0.0.1:8501`)
+Opens a frameless dark-glass desktop app window in Edge/Chrome (or any browser tab) with `2.5s` real-time Server-Sent Events (`SSE`) streaming:
+
+```powershell
+# Launch local server + frameless Edge/Chrome Desktop App Window
+.\scripts\run_web_dashboard.ps1
+
+# Or open in a standard browser tab / custom target goal
+.\scripts\run_web_dashboard.ps1 -BrowserTab -Goal 250
+```
+
+- **2-Second Glance Hero Strip:** 4 clean KPI cards for **Portfolio Equity & Goal Progress**, **Risk Slots & Kill-Switch Meter**, **Student-$t$ HMM Regime Stack & BTC Macro**, and **L2 Health & Maker Execution**.
+- **Visual R-Multiple Trade Cards + Live TradingView Candlesticks:** Each open position displays a horizontal `-1R SL ── 0R ── +1.5R BE✓ ── +4R TP1✓ ── +7R TP2` progress track, owning pod (`Chandelier` / `Supertrend` / `Scalper v2`), true hold age, and `Liq SAFE` status. Clicking any open trade or watchlist row loads its live **`15m / 1h / 4h` TradingView `Lightweight Charts` candlestick chart** with `Supertrend(3.5)`, `EMA(20)`, and exact horizontal `ENTRY`, `SERVER SL`, `BE`, and `TP1/TP2` lines.
+- **Filterable, Sortable 55-Pair Radar & Hot-Mover Matrix:** One-click pills (`All` | `🔥 Hot` | `⚡ Cocked` | `● Open`), `/` instant symbol search, clickable column sorting, and visual bi-directional `OBI / OFI` flow bars.
+- **Bottom Analytics Drawer:** Dedicated tabs for **Traffic-Light Macro Shields & Market Intel**, **Shadow Arena & Thompson Bandit Weights**, **Equity Curve & Realized Closed Scorecard**, and **Execution Orders & `SHIELD:` Pull Audit**.
+
+### B. Live Terminal Cockpit (`scripts/dashboard.py`)
+
+Prefer staying inside PowerShell or an SSH session? Open a **second terminal window** alongside the trading bot:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\dashboard.py
