@@ -194,6 +194,18 @@ class StateDB:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS operator_commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    command TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    result_text TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'web_cockpit',
+                    created_at TEXT NOT NULL,
+                    executed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_operator_commands_status ON operator_commands (status, id);
+
                 CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals (symbol, timestamp);
                 CREATE INDEX IF NOT EXISTS idx_orders_client_id ON orders (client_order_id);
                 CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts ON fills (symbol, timestamp);
@@ -505,6 +517,79 @@ class StateDB:
             )
         else:
             rows = await self._fetch_rows("SELECT * FROM heartbeats ORDER BY id DESC LIMIT 1", ())
+        return rows[0] if rows else None
+
+    async def enqueue_operator_command(self, command: str, *, source: str = "web_cockpit") -> int:
+        """Queue a local operator command (e.g. ``/lockbe ZEC``, ``/pause``) for ``LiveRunner`` execution."""
+        now_iso = utc_now().isoformat()
+        async with self._session() as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operator_commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    command TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    result_text TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'web_cockpit',
+                    created_at TEXT NOT NULL,
+                    executed_at TEXT
+                )
+                """
+            )
+            cur = await db.execute(
+                "INSERT INTO operator_commands (command, status, source, created_at) VALUES (?, 'PENDING', ?, ?)",
+                (command.strip(), source.strip() or "web_cockpit", now_iso),
+            )
+            await db.commit()
+            return int(cur.lastrowid or 0)
+
+    async def claim_pending_operator_commands(
+        self,
+        *,
+        limit: int = 10,
+        max_age_seconds: int = 120,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim fresh ``PENDING`` operator commands and expire stale ones."""
+        now_dt = utc_now()
+        cutoff_iso = (now_dt - timedelta(seconds=max(10, max_age_seconds))).isoformat()
+        async with self._session() as db:
+            await db.execute(
+                "UPDATE operator_commands SET status = 'EXPIRED', result_text = 'Expired while bot was offline', "
+                "executed_at = ? WHERE status = 'PENDING' AND created_at < ?",
+                (now_dt.isoformat(), cutoff_iso),
+            )
+            cur = await db.execute(
+                "SELECT id, command, source, created_at FROM operator_commands "
+                "WHERE status = 'PENDING' ORDER BY id ASC LIMIT ?",
+                (limit,),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+            if rows:
+                ids = [int(r["id"]) for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                await db.execute(
+                    f"UPDATE operator_commands SET status = 'PROCESSING' WHERE id IN ({placeholders})",
+                    tuple(ids),
+                )
+            await db.commit()
+            return rows
+
+    async def complete_operator_command(
+        self,
+        cmd_id: int,
+        *,
+        status: str = "DONE",
+        result_text: str = "",
+    ) -> None:
+        async with self._session() as db:
+            await db.execute(
+                "UPDATE operator_commands SET status = ?, result_text = ?, executed_at = ? WHERE id = ?",
+                (status, result_text[:600], utc_now().isoformat(), int(cmd_id)),
+            )
+            await db.commit()
+
+    async def get_operator_command(self, cmd_id: int) -> dict[str, Any] | None:
+        rows = await self._fetch_rows("SELECT * FROM operator_commands WHERE id = ?", (int(cmd_id),))
         return rows[0] if rows else None
 
     async def _fetch_rows(self, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:

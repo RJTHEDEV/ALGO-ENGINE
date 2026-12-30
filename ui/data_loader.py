@@ -244,6 +244,9 @@ async def _fetch_dashboard_data(
     closed_pnl_rows: list[dict[str, Any]] = []
     btc_macro: dict[str, float] | None = None
     funding_by_sym: dict[str, float] = {}
+    ticker_by_sym: dict[str, dict[str, float]] = {}
+    working_orders: list[dict[str, Any]] = []
+    server_stop_orders: list[dict[str, Any]] = []
     pending_orders_count: int = 0
     live_pos_error: str | None = None
     ibkr_status: dict[str, Any] = {"connected": False, "equity": 0.0, "positions": 0}
@@ -290,13 +293,21 @@ async def _fetch_dashboard_data(
                 hydrated_positions.append(p)
             positions = hydrated_positions
 
-            # Single bulk ticker call gives BTC macro + live 8h funding for every watchlist pair
+            # Single bulk ticker call gives BTC macro + live 24h price/chg/vol/OI/8h funding for every watchlist pair
+            wl_set = set(watchlist_symbols)
             tick_resp = await asyncio.to_thread(http.get_tickers, category="linear")
             for item in tick_resp.get("result", {}).get("list", []) or []:
                 sym = str(item.get("symbol", "")).upper()
                 fr = float(item.get("fundingRate") or 0.0) * 100.0
-                if sym in watchlist_symbols or sym == "BTCUSDT":
+                if sym in wl_set or sym == "BTCUSDT":
                     funding_by_sym[sym] = fr
+                    ticker_by_sym[sym] = {
+                        "price": float(item.get("lastPrice") or item.get("markPrice") or 0.0),
+                        "chg_24h_pct": float(item.get("price24hPcnt") or 0.0) * 100.0,
+                        "vol_24h_m": float(item.get("turnover24h") or 0.0) / 1_000_000.0,
+                        "oi_m": float(item.get("openInterestValue") or 0.0) / 1_000_000.0,
+                        "funding_8h_pct": fr,
+                    }
                 if sym == "BTCUSDT":
                     btc_macro = {
                         "price": float(item.get("lastPrice") or 0.0),
@@ -305,8 +316,23 @@ async def _fetch_dashboard_data(
                     }
 
             if hasattr(http, "get_open_orders"):
-                oo = await asyncio.to_thread(http.get_open_orders, category="linear", settleCoin="USDT")
-                pending_orders_count = len(oo.get("result", {}).get("list", []) or [])
+                try:
+                    oo_act = await asyncio.to_thread(
+                        http.get_open_orders, category="linear", settleCoin="USDT", orderFilter="Order"
+                    )
+                    oo_stp = await asyncio.to_thread(
+                        http.get_open_orders, category="linear", settleCoin="USDT", orderFilter="StopOrder"
+                    )
+                    working_orders = list(oo_act.get("result", {}).get("list", []) or [])
+                    server_stop_orders = list(oo_stp.get("result", {}).get("list", []) or [])
+                except TypeError:
+                    oo_all = await asyncio.to_thread(http.get_open_orders, category="linear", settleCoin="USDT")
+                    for row_o in oo_all.get("result", {}).get("list", []) or []:
+                        if row_o.get("stopOrderType") or float(row_o.get("triggerPrice") or 0.0) > 0:
+                            server_stop_orders.append(row_o)
+                        else:
+                            working_orders.append(row_o)
+                pending_orders_count = len(working_orders)
 
             if hasattr(http, "get_closed_pnl"):
                 cp_resp = await asyncio.to_thread(http.get_closed_pnl, category="linear", limit=50)
@@ -414,9 +440,12 @@ async def _fetch_dashboard_data(
         "entry_ts_by_sym_side": entry_ts_by_sym_side,
         "positions": positions,
         "pending_orders_count": pending_orders_count,
+        "working_orders": working_orders,
+        "server_stop_orders": server_stop_orders,
         "closed_pnl_rows": closed_pnl_rows,
         "btc_macro": btc_macro,
         "funding_by_sym": funding_by_sym,
+        "ticker_by_sym": ticker_by_sym,
         "watchlist_symbols": watchlist_symbols,
         "watchlist_count": len(watchlist_symbols),
         "core_watchlist_count": core_watchlist_count,

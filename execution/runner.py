@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
+import re
 import signal
 import time
 from collections import deque
@@ -601,6 +603,7 @@ class LiveRunner:
             asyncio.create_task(self._heartbeat_loop(), name="heartbeat_loop"),
             asyncio.create_task(self._watchdog_loop(), name="watchdog_loop"),
             asyncio.create_task(self._daily_digest_loop(), name="daily_digest_loop"),
+            asyncio.create_task(self._operator_command_loop(), name="operator_command_loop"),
         ]
         if self._universe_scanner.config.enabled and "bybit" in self._brokers:
             self._tasks.append(
@@ -2092,6 +2095,7 @@ class LiveRunner:
                     "evaluated": int(getattr(self._strategy, "signals_evaluated", 0)),
                     "filtered": int(getattr(self._strategy, "signals_filtered", 0)),
                     "tg_enabled": bool(self._telegram_controller.enabled),
+                    "entries_paused": bool(self._entries_paused),
                 }
                 state_batch["macro_shield"] = self._macro_shield.status()
                 state_batch["catalyst_guard"] = self._catalyst_guard.status()
@@ -2161,6 +2165,46 @@ class LiveRunner:
                 await self.reconcile_once()
             except Exception:
                 logger.exception("Error during broker reconciliation")
+
+    async def process_pending_operator_commands_once(self) -> list[dict[str, Any]]:
+        """Execute pending desktop Web Cockpit operator commands via ``TelegramController`` + ``RiskManager``."""
+        claim_fn = getattr(self._db, "claim_pending_operator_commands", None)
+        complete_fn = getattr(self._db, "complete_operator_command", None)
+        if claim_fn is None or complete_fn is None:
+            return []
+        claimed = await claim_fn(limit=8)
+        processed: list[dict[str, Any]] = []
+        for item in claimed:
+            cid = int(item["id"])
+            cmd_raw = str(item.get("command") or "").strip()
+            try:
+                html_reply = await self._telegram_controller.handle_command(cmd_raw)
+                plain_reply = html.unescape(re.sub(r"<[^>]+>", "", html_reply or "")).strip()
+                await complete_fn(cid, status="DONE", result_text=plain_reply)
+                self._recent_events.appendleft(
+                    {
+                        "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                        "type": "OPERATOR",
+                        "symbol": (cmd_raw.split()[1] if len(cmd_raw.split()) > 1 else "BOT")[:10],
+                        "detail": f"{cmd_raw} -> {plain_reply[:80]}",
+                    }
+                )
+                await self.reconcile_once()
+                processed.append({"id": cid, "command": cmd_raw, "status": "DONE", "result": plain_reply})
+            except Exception as exc:
+                err_msg = f"Command failed: {exc}"
+                logger.warning("Operator command %r failed: %s", cmd_raw, exc)
+                await complete_fn(cid, status="ERROR", result_text=err_msg)
+                processed.append({"id": cid, "command": cmd_raw, "status": "ERROR", "result": err_msg})
+        return processed
+
+    async def _operator_command_loop(self) -> None:
+        while self._running:
+            await asyncio.sleep(1.0)
+            try:
+                await self.process_pending_operator_commands_once()
+            except Exception as exc:
+                logger.debug("Operator command loop error: %s", exc)
 
     async def refresh_dynamic_watchlist_once(self) -> dict[str, list[str]]:
         """Scan all Bybit USDT perps, hot-plug surging/dumping/new movers, and evict flat cooled-off pairs."""

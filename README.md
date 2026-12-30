@@ -207,7 +207,7 @@ Algo-engine/
 │   ├── cockpit.py                       # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
 │   └── data_loader.py                   # Strictly read-only StateDB + TUI-silenced persistent Bybit HTTP snapshot loader
 ├── scripts/                             # Launchers, web/TUI dashboards, 3Y & 315h L2 validators, screeners & emergency utilities
-└── tests/                               # 192-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
+└── tests/                               # 193-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
 ```
 
 ---
@@ -331,7 +331,7 @@ Key `.env` variables (see `config/.env.example` for the full list):
 
 ## 8. Live Institutional Web & Terminal Cockpits
 
-Both cockpits are **100% read-only** consumers of `StateDB` (SQLite WAL) and public market snapshots (`127.0.0.1`), continuously enforced by AST invariant tests so opening, refreshing, or closing a dashboard never touches the live trading engine.
+Both cockpits consume `StateDB` (SQLite WAL) and public market snapshots on `127.0.0.1` with **zero direct broker order-mutating calls** (continuously enforced by AST invariant tests); optional desktop operator actions queue intents into `StateDB.operator_commands` for `LiveRunner` + `RiskManager` execution.
 
 ### A. Flagship Institutional Web & Desktop-App Cockpit (`http://127.0.0.1:8501`)
 Opens a frameless dark-glass desktop app window in Edge/Chrome (or any browser tab) with `2.5s` real-time Server-Sent Events (`SSE`) streaming:
@@ -344,10 +344,10 @@ Opens a frameless dark-glass desktop app window in Edge/Chrome (or any browser t
 .\scripts\run_web_dashboard.ps1 -BrowserTab -Goal 250
 ```
 
-- **2-Second Glance Hero Strip:** 4 clean KPI cards for **Portfolio Equity & Goal Progress**, **Risk Slots & Kill-Switch Meter**, **Student-$t$ HMM Regime Stack & BTC Macro**, and **L2 Health & Maker Execution**.
-- **Visual R-Multiple Trade Cards + Live TradingView Candlesticks:** Each open position displays a horizontal `-1R SL ── 0R ── +1.5R BE✓ ── +4R TP1✓ ── +7R TP2` progress track, owning pod (`Chandelier` / `Supertrend` / `Scalper v2`), true hold age, and `Liq SAFE` status. Clicking any open trade or watchlist row loads its live **`15m / 1h / 4h` TradingView `Lightweight Charts` candlestick chart** with `Supertrend(3.5)`, `EMA(20)`, and exact horizontal `ENTRY`, `SERVER SL`, `BE`, and `TP1/TP2` lines.
-- **Filterable, Sortable 55-Pair Radar & Hot-Mover Matrix:** One-click pills (`All` | `🔥 Hot` | `⚡ Cocked` | `● Open`), `/` instant symbol search, clickable column sorting, and visual bi-directional `OBI / OFI` flow bars.
-- **Bottom Analytics Drawer:** Dedicated tabs for **Traffic-Light Macro Shields & Market Intel**, **Shadow Arena & Thompson Bandit Weights**, **Equity Curve & Realized Closed Scorecard**, and **Execution Orders & `SHIELD:` Pull Audit**.
+- **2-Second Glance Hero Strip:** 4 clean KPI cards for **Portfolio Equity & Goal Progress**, **Risk Slots, Net Portfolio Stop-Risk Floor & Server-Side SL Verification (`3/3 ✓`)**, **Student-$t$ HMM Regime Stack & BTC Macro**, and **L2 Health & Maker Execution**.
+- **Visual R-Multiple Trade Cards, Live TradingView Candlesticks, L2 Liquidity Wall & Sizing Inspector:** Each open position displays a horizontal `-1R SL ── 0R ── +1.5R BE✓ ── +4R TP1✓ ── +7R TP2` progress track with a live **server-side SL diamond pin**, guaranteed locked `$` / dollar-at-risk pill, and confirmation-gated **`🔒 BE` / `½ 50%` / `✖ Close`** buttons. Clicking any trade or watchlist row loads its **`15m / 1h / 4h` TradingView `Lightweight Charts` candlestick chart**, **50-level L2 Order-Book Depth Wall**, and **Trade Sizing & Feature Conviction Inspector** (`ER72`, `Hurst H`, `1R Stop %`, `Vol-Parity`).
+- **Filterable, Sortable 55-Pair Radar & Hot-Mover Matrix:** One-click pills (`All` | `🔥 Hot` | `⚡ Cocked` | `● Open`), `/` instant symbol search, clickable sorting across **Live Price, `24h %`, `24h Vol ($M)`**, `4h ADX`, `FlipΔ`, and visual `OBI / OFI` flow bars, plus muteable Web Audio fill/TP chimes & persistent toasts.
+- **Bottom Analytics Drawer:** Dedicated tabs for **Traffic-Light Macro Shields & Market Intel**, **Shadow Arena & Thompson Bandit Weights**, **Equity Curve & Per-Pod / Long-vs-Short Closed Scorecard**, and **Active Exchange Triggers, Execution Orders & `SHIELD:` Pull Audit**.
 
 ### B. Live Terminal Cockpit (`scripts/dashboard.py`)
 

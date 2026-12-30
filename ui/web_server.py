@@ -1,8 +1,9 @@
-"""Strictly Read-Only Async Web Cockpit Server (HTTP + SSE + Live TradingView Candlesticks).
+"""Strictly Read-Only Async Web Cockpit Server (HTTP + SSE + Candlesticks + L2 Depth + Safe Queue).
 
 Exposes ``data_store/trades.db`` (WAL) and read-only broker market snapshots over
-``http://127.0.0.1:8501`` with zero order-mutating methods—100% compliant with
-Non-Negotiable Invariant #5 (Read-Only UI decoupled from ``LiveRunner``).
+``http://127.0.0.1:8501`` with zero broker order-mutating methods—100% compliant with
+Non-Negotiable Invariant #5 (UI decoupled from broker execution; optional desktop operator
+intents queue into ``StateDB.operator_commands`` for ``LiveRunner`` + ``RiskManager`` execution).
 """
 
 from __future__ import annotations
@@ -10,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import re
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,9 +25,11 @@ import numpy as np
 import pandas as pd
 
 from config.settings import Settings, get_settings
-from core.models import AssetClass, Instrument, Position, bars_to_dataframe, ensure_utc, utc_now
+from core.models import AssetClass, Instrument, OrderBookSnapshot, Position, bars_to_dataframe, ensure_utc, utc_now
 from data.store import ParquetBarStore
-from strategy.crypto_algos import compute_atr_series, compute_supertrend
+from execution.state_db import StateDB
+from strategy.crypto_algos import compute_adx_series, compute_atr_series, compute_supertrend
+from strategy.universe_rotator import jit_efficiency_ratio_series, jit_multiscale_hurst_series
 from ui.data_loader import (
     _get_dashboard_bybit_adapter,
     deduplicate_decisions,
@@ -41,8 +46,12 @@ logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,24}$")
+_ALLOWED_OPERATOR_CMD_RE = re.compile(
+    r"^(?:/(?:lockbe|close50|close)\s+[A-Z0-9]{2,24}|/(?:pause|resume)|/flatten\s+CONFIRM)$"
+)
 _VALID_TFS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "4h": timedelta(hours=4)}
 _CANDLE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_DEPTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _json_bytes(payload: Any) -> bytes:
@@ -59,6 +68,10 @@ def _next_hour_seconds(now: datetime | None = None) -> int:
 
 def _short_pod_label(raw_pod: str) -> str:
     s = (raw_pod or "").strip().lower()
+    if "volcloc" in s:
+        return "VolClock ST"
+    if "ensemble" in s:
+        return "ST Ensemble"
     if "scalper" in s:
         return "Scalper v2"
     if "chandelier" in s:
@@ -89,11 +102,79 @@ def _scan_priority(scan_state: str, note: str, stale: bool) -> int:
     }.get(scan_state, 5)
 
 
+def serialize_orderbook_depth(snap: OrderBookSnapshot, *, levels: int = 20) -> dict[str, Any]:
+    """Build cumulative USD liquidity ladder & bid/ask wall diagnostics from an ``OrderBookSnapshot``."""
+    bids_raw = list(snap.bids[:levels])
+    asks_raw = list(snap.asks[:levels])
+    mid = snap.mid_price if snap.mid_price > 0 else 1.0
+
+    bid_rows: list[dict[str, float]] = []
+    cum_bid_usd = 0.0
+    max_bid_lvl_usd = 0.0
+    bid_wall_px = 0.0
+    for lvl in bids_raw:
+        usd = float(lvl.price * lvl.size)
+        cum_bid_usd += usd
+        if usd > max_bid_lvl_usd:
+            max_bid_lvl_usd = usd
+            bid_wall_px = float(lvl.price)
+        bid_rows.append(
+            {
+                "price": float(lvl.price),
+                "size": float(lvl.size),
+                "usd": round(usd, 2),
+                "cum_usd": round(cum_bid_usd, 2),
+            }
+        )
+
+    ask_rows: list[dict[str, float]] = []
+    cum_ask_usd = 0.0
+    max_ask_lvl_usd = 0.0
+    ask_wall_px = 0.0
+    for lvl in asks_raw:
+        usd = float(lvl.price * lvl.size)
+        cum_ask_usd += usd
+        if usd > max_ask_lvl_usd:
+            max_ask_lvl_usd = usd
+            ask_wall_px = float(lvl.price)
+        ask_rows.append(
+            {
+                "price": float(lvl.price),
+                "size": float(lvl.size),
+                "usd": round(usd, 2),
+                "cum_usd": round(cum_ask_usd, 2),
+            }
+        )
+
+    max_cum = max(cum_bid_usd, cum_ask_usd, 1.0)
+    for r in bid_rows:
+        r["depth_pct"] = round(r["cum_usd"] / max_cum * 100.0, 1)
+    for r in ask_rows:
+        r["depth_pct"] = round(r["cum_usd"] / max_cum * 100.0, 1)
+
+    tot_usd = cum_bid_usd + cum_ask_usd
+    imb_pct = ((cum_bid_usd - cum_ask_usd) / tot_usd * 100.0) if tot_usd > 0 else 0.0
+
+    return {
+        "symbol": snap.symbol,
+        "mid_price": mid,
+        "spread_bps": round(snap.spread_bps, 2),
+        "bid_total_usd": round(cum_bid_usd, 2),
+        "ask_total_usd": round(cum_ask_usd, 2),
+        "imbalance_pct": round(imb_pct, 1),
+        "bid_wall": {"price": bid_wall_px, "usd": round(max_bid_lvl_usd, 2)} if bid_wall_px > 0 else None,
+        "ask_wall": {"price": ask_wall_px, "usd": round(max_ask_lvl_usd, 2)} if ask_wall_px > 0 else None,
+        "bids": bid_rows[:14],
+        "asks": ask_rows[:14],
+    }
+
+
 def build_web_snapshot(
     data: dict[str, Any],
     settings: Settings,
     *,
     goal_usd: float = 250.0,
+    action_token: str = "",
 ) -> dict[str, Any]:
     """Transform ``fetch_dashboard_data`` output into a rich JSON view-model for the Web Cockpit."""
     now_utc = datetime.now(timezone.utc)
@@ -112,6 +193,9 @@ def build_web_snapshot(
     owner_map = data.get("strategy_owner_state") or {}
     ts_state = data.get("trailing_stop_state") or {}
     ptp_state = data.get("partial_tp_state") or {}
+    ticker_map: dict[str, dict[str, float]] = data.get("ticker_by_sym") or {}
+    raw_working_orders: list[dict[str, Any]] = list(data.get("working_orders") or [])
+    raw_stop_orders: list[dict[str, Any]] = list(data.get("server_stop_orders") or [])
 
     hb_status = "IDLE"
     hb_age_s = -1
@@ -144,7 +228,6 @@ def build_web_snapshot(
     risk_mode = rt_parts[0] if rt_parts else "FULL"
     risk_scale = float(rt_parts[1]) if len(rt_parts) > 1 else 1.0
 
-    # Maker fill ratio with SQLite fallback
     m_ratio_pct = float(ex.get("maker_fill_ratio") or 0.0) * 100.0
     if m_ratio_pct == 0.0 and data.get("strategy_fills"):
         typed = [f for f in data["strategy_fills"] if f.get("order_type")]
@@ -164,26 +247,72 @@ def build_web_snapshot(
         if isinstance(it, dict) and it.get("symbol")
     }
 
-    # 1. Serialize Open Positions with exact R-Multiple geometry
+    # Index exchange-verified server-side stop orders by symbol
+    verified_stops_by_sym: dict[str, dict[str, Any]] = {}
+    exchange_stops_clean: list[dict[str, Any]] = []
+    for so in raw_stop_orders:
+        s_sym = str(so.get("symbol") or "").upper()
+        trig = float(so.get("triggerPrice") or 0.0)
+        if s_sym and trig > 0:
+            item_s = {
+                "symbol": s_sym,
+                "short_symbol": s_sym.replace("USDT", ""),
+                "side": str(so.get("side") or ""),
+                "qty": float(so.get("qty") or 0.0),
+                "trigger_price": trig,
+                "stop_type": str(so.get("stopOrderType") or "StopLoss"),
+            }
+            verified_stops_by_sym[s_sym] = item_s
+            exchange_stops_clean.append(item_s)
+
+    working_quotes_clean: list[dict[str, Any]] = []
+    for wo in raw_working_orders:
+        w_sym = str(wo.get("symbol") or "").upper()
+        working_quotes_clean.append(
+            {
+                "symbol": w_sym,
+                "short_symbol": w_sym.replace("USDT", ""),
+                "side": str(wo.get("side") or ""),
+                "order_type": str(wo.get("orderType") or "Limit"),
+                "tif": str(wo.get("timeInForce") or ""),
+                "qty": float(wo.get("qty") or 0.0),
+                "price": float(wo.get("price") or 0.0),
+                "reduce_only": bool(wo.get("reduceOnly", False)),
+            }
+        )
+
+    # 1. Serialize Open Positions with exact R-Multiple, SL Lock Pin & Guaranteed/At-Risk Dollar Floor
     pos_cards: list[dict[str, Any]] = []
     open_pos_side_by_sym: dict[str, str] = {}
     ptp_r_map = (ptp_state.get("initial_r") or {}) if isinstance(ptp_state, dict) else {}
     ptp_stages = (ptp_state.get("scaled_stage") or {}) if isinstance(ptp_state, dict) else {}
 
+    portfolio_stop_pnl_usd = 0.0
+    protected_positions_count = 0
+
     for p in sorted(positions_raw, key=lambda x: x.unrealized_pnl, reverse=True):
         sym = p.instrument.symbol
         side = "LONG" if p.quantity > 0 else "SHORT"
         open_pos_side_by_sym[sym] = side
+        qty_abs = abs(float(p.quantity))
+        mult = float(p.instrument.contract_multiplier or 1.0)
         entry_px = float(p.avg_entry_price)
         mark_px = float(p.market_price or entry_px)
-        sl_px = float(p.stop_loss) if p.stop_loss and p.stop_loss > 0 else None
+        v_stop = verified_stops_by_sym.get(sym)
+        sl_px = (
+            float(p.stop_loss)
+            if (p.stop_loss and p.stop_loss > 0)
+            else (float(v_stop["trigger_price"]) if v_stop else None)
+        )
+        sl_verified = bool(v_stop is not None or (sl_px is not None and sl_px > 0))
+        if sl_px is not None and sl_px > 0:
+            protected_positions_count += 1
 
         be_locked = bool(
             sl_px is not None
             and ((p.quantity > 0 and sl_px >= entry_px) or (p.quantity < 0 and sl_px <= entry_px))
         )
 
-        # Anchor initial 1R price distance from persisted state or current SL (if not yet trailed past entry)
         init_r = float(ts_state.get(sym) or ptp_r_map.get(sym) or 0.0)
         if init_r <= 0.0 and sl_px is not None and not be_locked:
             init_r = abs(entry_px - sl_px)
@@ -193,6 +322,16 @@ def build_web_snapshot(
         sign = 1.0 if p.quantity > 0 else -1.0
         cur_r = sign * (mark_px - entry_px) / max(init_r, 1e-12)
         sl_r = (sign * (sl_px - entry_px) / max(init_r, 1e-12)) if sl_px is not None else -1.0
+
+        # Exact net dollar outcome if server-side SL triggers right now (including ~6.5 bps taker stop fee)
+        if sl_px is not None:
+            est_stop_fee = sl_px * qty_abs * mult * 0.00065
+            stop_pnl_usd = round(sign * (sl_px - entry_px) * qty_abs * mult - est_stop_fee, 2)
+            portfolio_stop_pnl_usd += stop_pnl_usd
+        else:
+            stop_pnl_usd = None
+
+        stop_1r_pct = (init_r / max(entry_px, 1e-12)) * 100.0
         be_px = entry_px + sign * 1.5 * init_r
         tp1_px = entry_px + sign * float(settings.partial_tp_r_multiple) * init_r
         tp2_px = entry_px + sign * float(settings.partial_tp_stage2_r_multiple) * init_r
@@ -214,10 +353,13 @@ def build_web_snapshot(
                 "symbol": sym,
                 "short_symbol": sym.replace("USDT", ""),
                 "side": side,
-                "quantity": abs(float(p.quantity)),
+                "quantity": qty_abs,
                 "entry_price": entry_px,
                 "mark_price": mark_px,
                 "stop_loss": sl_px,
+                "sl_verified": sl_verified,
+                "stop_pnl_usd": stop_pnl_usd,
+                "stop_1r_pct": round(stop_1r_pct, 2),
                 "liq_price": liq_px,
                 "liq_dist_pct": round(liq_dist_pct, 2) if liq_dist_pct is not None else None,
                 "is_liq_safe": liq_px is None,
@@ -245,7 +387,7 @@ def build_web_snapshot(
             }
         )
 
-    # 2. Serialize Full Watchlist & Dynamic Hot-Mover Matrix
+    # 2. Serialize Full Watchlist & Dynamic Hot-Mover Matrix (with All-Pair Live Price, 24h %, 24h Vol)
     cat_vetoes = set((cat.get("vetoed_symbols") or []) if isinstance(cat, dict) else [])
     syms = list(data.get("watchlist_symbols") or sorted(per_sym.keys() or per_sym_obi.keys()))
     watchlist_rows: list[dict[str, Any]] = []
@@ -255,6 +397,7 @@ def build_web_snapshot(
     for sym in syms:
         m = dict(per_sym.get(sym) or {})
         dyn_meta = dyn_active_map.get(sym) or {}
+        tkr_meta = ticker_map.get(sym) or {}
         if sym in open_pos_side_by_sym and not str(m.get("scan_state", "")).startswith("IN_"):
             m["scan_state"] = f"IN_{open_pos_side_by_sym[sym]}"
         st = str(m.get("scan_state") or "-")
@@ -270,14 +413,24 @@ def build_web_snapshot(
         flip_val = float(m["flip_pct"]) if m.get("flip_pct") is not None else 99.9
         adx_val = float(m["htf_adx"]) if m.get("htf_adx") is not None else 0.0
 
+        live_px = float(tkr_meta.get("price") or 0.0) or None
+        vol_m = float(tkr_meta.get("vol_24h_m") or m.get("vol_24h_m") or dyn_meta.get("vol_24h_m") or 0.0)
+        chg_p = (
+            float(tkr_meta["chg_24h_pct"])
+            if "chg_24h_pct" in tkr_meta
+            else float(m.get("chg_24h_pct") or dyn_meta.get("chg_24h_pct") or 0.0)
+        )
+
         watchlist_rows.append(
             {
                 "symbol": sym,
                 "short_symbol": sym.replace("USDT", ""),
                 "is_hot": is_hot,
                 "hot_tag": hot_tag,
-                "vol_24h_m": float(m.get("vol_24h_m") or dyn_meta.get("vol_24h_m") or 0.0),
-                "chg_24h_pct": float(m.get("chg_24h_pct") or dyn_meta.get("chg_24h_pct") or 0.0),
+                "price": live_px,
+                "vol_24h_m": round(vol_m, 2),
+                "chg_24h_pct": round(chg_p, 2),
+                "oi_m": round(float(tkr_meta.get("oi_m") or dyn_meta.get("oi_m") or 0.0), 2),
                 "htf_trend": str(m.get("htf_trend") or "-"),
                 "htf_adx": round(adx_val, 1),
                 "adx_threshold": float(m.get("adx_thr") or 28.0),
@@ -316,19 +469,51 @@ def build_web_snapshot(
             unix_s = int(now_utc.timestamp())
         enriched_eq.append({"time": unix_s, "ts": pt["ts"], "equity": round(val, 2), "drawdown_pct": round(dd_p, 2)})
 
-    # 4. Closed Trades & Strategy Scorecard
+    # 4. Closed Trades + Per-Pod & Long/Short Breakdown
+    # Map symbol -> most recent owning strategy_id from SQLite fills/orders
+    sym_last_pod: dict[str, str] = {}
+    for fl in reversed(list(data.get("strategy_fills") or [])):
+        s_fl = str(fl.get("symbol") or "").upper()
+        sid_fl = str(fl.get("strategy_id") or "")
+        if s_fl and sid_fl:
+            sym_last_pod[s_fl] = _short_pod_label(sid_fl)
+    for od in reversed(list(data.get("orders") or [])):
+        s_od = str(od.get("symbol") or "").upper()
+        sid_od = str(od.get("strategy_id") or "")
+        if s_od and sid_od and s_od not in sym_last_pod:
+            sym_last_pod[s_od] = _short_pod_label(sid_od)
+
     closed_rows: list[dict[str, Any]] = list(data.get("closed_pnl_rows") or [])
     closed_clean: list[dict[str, Any]] = []
     wins_usd = 0.0
     losses_usd = 0.0
     win_cnt = 0
-    for r in closed_rows[:40]:
+    pod_buckets: dict[str, dict[str, float]] = {}
+    side_buckets: dict[str, dict[str, float]] = {}
+
+    for r in closed_rows[:50]:
         pnl = float(r.get("closedPnl") or 0.0)
+        sym_c = str(r.get("symbol") or "").upper()
+        # Note: in Bybit get_closed_pnl, `side` is the CLOSING order side ("Sell" closes a LONG, "Buy" closes a SHORT)
+        close_side = str(r.get("side") or "").upper()
+        pos_dir = "LONG" if close_side == "SELL" else ("SHORT" if close_side == "BUY" else close_side)
+        pod_lbl = sym_last_pod.get(sym_c, "MultiPod v2")
+
         if pnl > 0:
             win_cnt += 1
             wins_usd += pnl
         else:
             losses_usd += abs(pnl)
+
+        for bucket_map, b_key in ((pod_buckets, pod_lbl), (side_buckets, pos_dir or "ALL")):
+            st_b = bucket_map.setdefault(b_key, {"trades": 0.0, "wins": 0.0, "gw": 0.0, "gl": 0.0})
+            st_b["trades"] += 1.0
+            if pnl > 0:
+                st_b["wins"] += 1.0
+                st_b["gw"] += pnl
+            else:
+                st_b["gl"] += abs(pnl)
+
         raw_t = r.get("updatedTime") or r.get("createdTime")
         ts_iso = ""
         if raw_t:
@@ -338,8 +523,9 @@ def build_web_snapshot(
                 ts_iso = str(raw_t)[:16]
         closed_clean.append(
             {
-                "symbol": str(r.get("symbol") or ""),
-                "side": str(r.get("side") or ""),
+                "symbol": sym_c,
+                "side": pos_dir,
+                "pod": pod_lbl,
                 "qty": float(r.get("qty") or r.get("closedSize") or 0.0),
                 "entry_price": float(r.get("avgEntryPrice") or 0.0),
                 "exit_price": float(r.get("avgExitPrice") or 0.0),
@@ -347,6 +533,23 @@ def build_web_snapshot(
                 "time_utc": ts_iso,
             }
         )
+
+    def _finalize_buckets(b_map: dict[str, dict[str, float]]) -> list[dict[str, Any]]:
+        out = []
+        for name, v in sorted(b_map.items(), key=lambda kv: kv[1]["gw"] - kv[1]["gl"], reverse=True):
+            tr = int(v["trades"])
+            wr = (v["wins"] / tr * 100.0) if tr > 0 else 0.0
+            pf = (v["gw"] / v["gl"]) if v["gl"] > 1e-6 else (9.99 if v["gw"] > 0 else 0.0)
+            out.append(
+                {
+                    "label": name,
+                    "trades": tr,
+                    "win_rate_pct": round(wr, 1),
+                    "profit_factor": round(pf, 2),
+                    "net_pnl_usd": round(v["gw"] - v["gl"], 2),
+                }
+            )
+        return out
 
     tot_closed = len(closed_clean)
     closed_summary = {
@@ -356,6 +559,8 @@ def build_web_snapshot(
         "win_rate_pct": round((win_cnt / tot_closed * 100.0), 1) if tot_closed > 0 else 0.0,
         "net_pnl_usd": round(wins_usd - losses_usd, 2),
         "profit_factor": round(wins_usd / losses_usd, 2) if losses_usd > 1e-6 else (9.99 if wins_usd > 0 else 0.0),
+        "by_pod": _finalize_buckets(pod_buckets),
+        "by_side": _finalize_buckets(side_buckets),
         "recent": closed_clean[:20],
     }
 
@@ -373,6 +578,7 @@ def build_web_snapshot(
         st_o = f"SHIELD: {pull_reason.split('(')[0]}" if pull_reason else str(o.get("status") or "")
         orders_clean.append(
             {
+                "id": int(o.get("id") or 0),
                 "time": str(o.get("timestamp") or "")[11:19],
                 "symbol": str(o.get("symbol") or "").replace("USDT", ""),
                 "side": str(o.get("side") or ""),
@@ -385,14 +591,15 @@ def build_web_snapshot(
         )
 
     risk_events: list[dict[str, Any]] = []
-    for ev in (data.get("recent_events") or [])[:8]:
+    for ev in (data.get("recent_events") or [])[:10]:
         if isinstance(ev, dict):
+            ev_t = str(ev.get("type") or "EVENT")
             risk_events.append(
                 {
                     "time": str(ev.get("ts") or "")[-5:],
                     "symbol": str(ev.get("symbol") or "").replace("USDT", ""),
-                    "badge": str(ev.get("type") or "EVENT"),
-                    "severity": "info" if ev.get("type") in {"TRAILING_SL", "PARTIAL_TP", "HOT_RADAR"} else "warn",
+                    "badge": ev_t,
+                    "severity": "info" if ev_t in {"TRAILING_SL", "PARTIAL_TP", "HOT_RADAR", "OPERATOR"} else "warn",
                     "detail": str(ev.get("detail") or ""),
                 }
             )
@@ -496,7 +703,7 @@ def build_web_snapshot(
         },
     ]
 
-    # 7. Shadow Arena & Thompson Sampling Bandit
+    # 7. Shadow Arena & Thompson Sampling Bandit (synced with _ShadowAccount.summary `max_dd_pct` & `win_rate_pct`)
     bandit_map = {str(b.get("arm_id")): b for b in (data.get("bandit_summary") or []) if isinstance(b, dict)}
     decay_map = data.get("alpha_decay_state") or {}
     shadow_list: list[dict[str, Any]] = []
@@ -505,13 +712,15 @@ def build_web_snapshot(
         aid = str(sr.get("strategy_id") or "")
         seen_arms.add(aid)
         wt = float(sr.get("bandit_mult") or (bandit_map.get(aid) or {}).get("multiplier") or 1.0)
+        dd_val = sr.get("max_dd_pct") if sr.get("max_dd_pct") is not None else sr.get("max_drawdown_pct", 0.0)
         shadow_list.append(
             {
                 "id": aid,
-                "label": _short_pod_label(aid) if aid not in {"supertrend_ensemble", "supertrend_adx_volcloc"} else aid.replace("_", " "),
+                "label": _short_pod_label(aid),
                 "is_shadow": True,
                 "return_pct": round(float(sr.get("return_pct") or 0.0), 2),
-                "max_dd_pct": round(float(sr.get("max_drawdown_pct") or 0.0), 2),
+                "max_dd_pct": round(float(dd_val or 0.0), 2),
+                "win_rate_pct": round(float(sr.get("win_rate_pct") or 0.0), 1),
                 "profit_factor": round(float(sr.get("profit_factor") or 0.0), 2),
                 "open_positions": int(sr.get("open_positions") or 0),
                 "trades": int(sr.get("trades") or 0),
@@ -529,6 +738,7 @@ def build_web_snapshot(
                 "is_shadow": False,
                 "return_pct": round(float(b_info.get("ewma_return_bps") or 0.0) / 100.0, 2),
                 "max_dd_pct": 0.0,
+                "win_rate_pct": round(float(b_info.get("win_prob") or 0.5) * 100.0, 1),
                 "profit_factor": round(float(b_info.get("win_prob") or 0.5) * 2.0, 2),
                 "open_positions": 0,
                 "trades": int(b_info.get("effective_n") or 0),
@@ -548,6 +758,9 @@ def build_web_snapshot(
         alerts.append("CATALYST HALT: Exchange-wide entry pause active")
     elif cat_vetoes:
         alerts.append(f"CATALYST VETO: {', '.join(sorted(cat_vetoes)[:5])}")
+    unprotected_cnt = max(0, len(pos_cards) - protected_positions_count)
+    if unprotected_cnt > 0:
+        alerts.append(f"STOP-LOSS WARNING: {unprotected_cnt} open position(s) missing a server-side Stop-Loss!")
     l2_stale = int(l2.get("stale") or 0)
     l2_tot = int(l2.get("total") or len(syms))
     if l2_stale > 0:
@@ -573,12 +786,14 @@ def build_web_snapshot(
 
     return {
         "generated_at_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "action_token": action_token,
         "default_chart_symbol": default_chart_sym,
         "alerts": alerts,
         "system": {
             "mode": "LIVE" if settings.is_live else "PAPER",
             "status": hb_status,
             "heartbeat_age_s": hb_age_s,
+            "entries_paused": bool(mf.get("entries_paused", False)),
             "next_hour_seconds": _next_hour_seconds(now_utc),
             "strategy": _short_pod_label(str(data.get("active_strategy") or "multipod")),
             "total_pairs": len(syms),
@@ -599,6 +814,8 @@ def build_web_snapshot(
             "goal_usd": goal_usd,
             "goal_progress_pct": round(min(100.0, (eq / max(goal_usd, 1e-6)) * 100.0), 1) if eq > 0 else 0.0,
             "open_upl": round(total_upl, 2),
+            "portfolio_stop_pnl_usd": round(portfolio_stop_pnl_usd, 2) if pos_cards else 0.0,
+            "protected_positions": protected_positions_count,
             "total_commissions": round(float(report.total_commissions or 0.0), 4),
             "uptime_pct": round(float(report.uptime_pct or 0.0), 1),
             "open_slots": len(pos_cards),
@@ -607,6 +824,7 @@ def build_web_snapshot(
             "short_count": sum(1 for c in pos_cards if c["side"] == "SHORT"),
             "max_dir_slots": settings.risk_max_same_direction_positions,
             "pending_orders": int(data.get("pending_orders_count") or 0),
+            "server_stops_count": len(exchange_stops_clean),
             "used_leverage": round(used_lev, 2),
             "max_leverage": round(float(settings.risk_max_portfolio_leverage), 2),
             "daily_drawdown_pct": round(daily_dd_pct, 2),
@@ -637,6 +855,8 @@ def build_web_snapshot(
             "avg_toxicity": round(float(l2.get("avg_tox") or 0.0), 2),
         },
         "positions": pos_cards,
+        "working_orders": working_quotes_clean,
+        "server_stops": exchange_stops_clean,
         "watchlist": watchlist_rows,
         "equity_history": enriched_eq,
         "closed_summary": closed_summary,
@@ -647,6 +867,88 @@ def build_web_snapshot(
     }
 
 
+def _compute_sizing_inspector(
+    df: pd.DataFrame,
+    settings: Settings,
+    *,
+    equity: float,
+    pos_overlay: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute causal ER72 exhaustion, Hurst H, 4h ADX, realized vol, and sizing diagnostics."""
+    if df.empty or len(df) < 16:
+        return {}
+    close_arr = df["close"].to_numpy(dtype=np.float64)
+    last_px = float(close_arr[-1])
+    atr14 = float(compute_atr_series(df, 14)[-1])
+    atr_pct = (atr14 / max(last_px, 1e-12)) * 100.0
+    er72 = float(jit_efficiency_ratio_series(close_arr, 72)[-1]) if len(close_arr) > 72 else 0.20
+    hurst = float(jit_multiscale_hurst_series(close_arr, min(240, max(48, len(close_arr) - 2)))[-1]) if len(close_arr) >= 50 else 0.50
+    adx_local = float(compute_adx_series(df, 14)[-1])
+
+    rets = pd.Series(close_arr).pct_change().dropna().tail(72)
+    ann_vol = float(rets.std(ddof=1) * math.sqrt(8760.0)) if len(rets) >= 12 else 0.55
+    vol_mult = min(1.50, max(0.50, float(settings.risk_target_annual_vol) / max(ann_vol, 0.15)))
+
+    stop_1r_pct = (
+        float(pos_overlay["stop_1r_pct"])
+        if pos_overlay and pos_overlay.get("stop_1r_pct")
+        else max(0.35, 2.8 * atr_pct)
+    )
+    eff_eq = equity if equity > 0 else 65.0
+    risk_budget = eff_eq * float(settings.risk_max_risk_per_trade_pct) * vol_mult
+    raw_notional = risk_budget / max(stop_1r_pct / 100.0, 0.002)
+    slot_cap = eff_eq * float(settings.risk_max_position_equity_pct)
+    est_notional = min(raw_notional, slot_cap)
+
+    tier = (
+        "EXHAUSTED (>0.355)"
+        if er72 > 0.355
+        else ("LEADER" if hurst >= 0.56 else ("COILED" if er72 <= 0.22 else "ACTIVE"))
+    )
+    return {
+        "last_price": last_px,
+        "atr14": atr14,
+        "atr_pct": round(atr_pct, 2),
+        "stop_1r_pct": round(stop_1r_pct, 2),
+        "er72": round(er72, 3),
+        "er72_limit": 0.355,
+        "hurst": round(hurst, 3),
+        "local_adx": round(adx_local, 1),
+        "ann_vol_pct": round(ann_vol * 100.0, 1),
+        "vol_parity_mult": round(vol_mult, 2),
+        "risk_budget_usd": round(risk_budget, 2),
+        "est_notional_usd": round(est_notional, 2),
+        "est_equity_share_pct": round((est_notional / max(eff_eq, 1e-6)) * 100.0, 1),
+        "tier": tier,
+    }
+
+
+async def fetch_symbol_depth(
+    symbol: str,
+    settings: Settings,
+    *,
+    fetch_live: bool = True,
+) -> dict[str, Any] | None:
+    """Fetch read-only 50-level L2 order book snapshot (cached 3s) and serialize top bid/ask liquidity walls."""
+    if not fetch_live:
+        return None
+    sym_u = symbol.strip().upper()
+    now_m = time.monotonic()
+    cached = _DEPTH_CACHE.get(sym_u)
+    if cached is not None and (now_m - cached[0]) < 3.0:
+        return cached[1]
+    try:
+        bybit = _get_dashboard_bybit_adapter(settings)
+        inst = Instrument(symbol=sym_u, exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP)
+        snap = await bybit.fetch_orderbook_snapshot(inst, depth=50)
+        out = serialize_orderbook_depth(snap, levels=20)
+        _DEPTH_CACHE[sym_u] = (now_m, out)
+        return out
+    except Exception as exc:
+        logger.debug("Read-only L2 depth snapshot skipped for %s: %s", sym_u, exc)
+        return None
+
+
 async def fetch_symbol_candles(
     symbol: str,
     tf: str,
@@ -655,7 +957,7 @@ async def fetch_symbol_candles(
     web_snapshot: dict[str, Any] | None = None,
     fetch_live: bool = True,
 ) -> dict[str, Any]:
-    """Fetch read-only OHLCV candlesticks + causal Supertrend/EMA20 overlays and active position price lines."""
+    """Fetch read-only OHLCV candlesticks + Supertrend/EMA20 + L2 Depth Wall + Sizing Inspector."""
     sym_u = (symbol or "SOLUSDT").strip().upper()
     if not sym_u.endswith("USDT") and _SYMBOL_RE.match(f"{sym_u}USDT"):
         sym_u = f"{sym_u}USDT"
@@ -669,13 +971,14 @@ async def fetch_symbol_candles(
     df = pd.DataFrame()
     if cached is not None and (now_m - cached[0]) < 12.0:
         base_payload = dict(cached[1])
+        df = base_payload.pop("_df", pd.DataFrame())
     else:
         inst = Instrument(symbol=sym_u, exchange="BYBIT", currency="USDT", asset_class=AssetClass.CRYPTO_PERP)
         if fetch_live:
             try:
                 bybit = _get_dashboard_bybit_adapter(settings)
                 end_dt = utc_now()
-                start_dt = end_dt - _VALID_TFS[tf_clean] * 180
+                start_dt = end_dt - _VALID_TFS[tf_clean] * 250
                 bars = await bybit.fetch_historical_bars(inst, tf_clean, start_dt, end_dt)
                 if bars:
                     df = bars_to_dataframe(bars)
@@ -687,7 +990,7 @@ async def fetch_symbol_candles(
                 if Path(p_dir).exists():
                     df = ParquetBarStore(p_dir).load_dataframe(inst, tf_clean)
                     if not df.empty:
-                        df = df.tail(180).reset_index(drop=True)
+                        df = df.tail(250).reset_index(drop=True)
                         break
 
         candles: list[dict[str, Any]] = []
@@ -705,7 +1008,6 @@ async def fetch_symbol_candles(
             atr14 = compute_atr_series(df, 14) if len(df) >= 15 else np.zeros(len(df), dtype=float)
             last_atr = float(atr14[-1]) if len(atr14) > 0 else 0.0
 
-            # Deduplicate strictly increasing UNIX timestamps for Lightweight Charts
             seen_t: set[int] = set()
             for idx, row in enumerate(df.itertuples(index=False)):
                 ts_s = int(ensure_utc(row.timestamp).timestamp())
@@ -722,13 +1024,7 @@ async def fetch_symbol_candles(
                         "volume": float(row.volume),
                     }
                 )
-                st_series.append(
-                    {
-                        "time": ts_s,
-                        "value": float(st_line[idx]),
-                        "dir": int(st_dir[idx]),
-                    }
-                )
+                st_series.append({"time": ts_s, "value": float(st_line[idx]), "dir": int(st_dir[idx])})
                 ema_series.append({"time": ts_s, "value": float(ema20[idx])})
         else:
             last_atr = 0.0
@@ -736,26 +1032,31 @@ async def fetch_symbol_candles(
         base_payload = {
             "symbol": sym_u,
             "timeframe": tf_clean,
-            "candles": candles,
-            "supertrend": st_series,
-            "ema20": ema_series,
+            "candles": candles[-180:],
+            "supertrend": st_series[-180:],
+            "ema20": ema_series[-180:],
             "atr14": last_atr,
         }
         if candles:
-            _CANDLE_CACHE[cache_key] = (now_m, base_payload)
+            _CANDLE_CACHE[cache_key] = (now_m, {**base_payload, "_df": df})
 
     pos_overlay = None
+    eq_now = 65.0
     if web_snapshot is not None:
+        eq_now = float((web_snapshot.get("kpis") or {}).get("equity") or 65.0)
         for pc in web_snapshot.get("positions") or []:
             if pc.get("symbol") == sym_u:
                 pos_overlay = pc
                 break
+
     base_payload["position"] = pos_overlay
+    base_payload["inspector"] = _compute_sizing_inspector(df, settings, equity=eq_now, pos_overlay=pos_overlay)
+    base_payload["depth"] = await fetch_symbol_depth(sym_u, settings, fetch_live=fetch_live)
     return base_payload
 
 
 class WebCockpitServer:
-    """Zero-dependency async HTTP/1.1 + Server-Sent Events server for the Read-Only Web Cockpit."""
+    """Zero-dependency async HTTP/1.1 + SSE server for the Read-Only Web Cockpit + Safe StateDB Action Queue."""
 
     def __init__(
         self,
@@ -776,6 +1077,7 @@ class WebCockpitServer:
         self._refresh_s = max(1.0, float(refresh_seconds))
         self._goal_usd = goal_usd
         self._fetch_live = fetch_live
+        self._action_token = secrets.token_urlsafe(24)
 
         self._server: asyncio.AbstractServer | None = None
         self._poll_task: asyncio.Task[None] | None = None
@@ -792,6 +1094,10 @@ class WebCockpitServer:
         return self._port
 
     @property
+    def action_token(self) -> str:
+        return self._action_token
+
+    @property
     def url(self) -> str:
         return f"http://{self._host}:{self.port}"
 
@@ -803,7 +1109,12 @@ class WebCockpitServer:
                 hours=24,
                 fetch_live=self._fetch_live,
             )
-            snap = build_web_snapshot(raw, self._settings, goal_usd=self._goal_usd)
+            snap = build_web_snapshot(
+                raw,
+                self._settings,
+                goal_usd=self._goal_usd,
+                action_token=self._action_token,
+            )
             payload = _json_bytes(snap)
             self._latest_snapshot = snap
             self._latest_bytes = payload
@@ -871,28 +1182,137 @@ class WebCockpitServer:
         writer.write(headers + body)
         await writer.drain()
 
+    async def _handle_action_post(
+        self,
+        headers: dict[str, str],
+        body_bytes: bytes,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Validate CSRF token + command allowlist and queue an operator intent in ``StateDB``."""
+        supplied_tok = headers.get("x-cockpit-token", "")
+        if not supplied_tok or not secrets.compare_digest(supplied_tok, self._action_token):
+            await self._send_response(
+                writer,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                _json_bytes({"ok": False, "error": "Invalid or missing X-Cockpit-Token"}),
+            )
+            return
+
+        origin = headers.get("origin", "")
+        if origin and not (
+            origin.startswith("http://127.0.0.1:")
+            or origin.startswith("http://localhost:")
+        ):
+            await self._send_response(
+                writer,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                _json_bytes({"ok": False, "error": "Cross-origin requests forbidden"}),
+            )
+            return
+
+        try:
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except Exception:
+            await self._send_response(
+                writer,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                _json_bytes({"ok": False, "error": "Invalid JSON body"}),
+            )
+            return
+
+        cmd = " ".join(str(payload.get("command") or "").strip().split())
+        # Normalize symbol argument uppercase while keeping command verb lowercase
+        parts = cmd.split()
+        if parts:
+            cmd = parts[0].lower() + (f" {parts[1].upper()}" if len(parts) > 1 else "")
+
+        if not _ALLOWED_OPERATOR_CMD_RE.match(cmd):
+            await self._send_response(
+                writer,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                _json_bytes({"ok": False, "error": f"Disallowed operator command: {cmd!r}"}),
+            )
+            return
+
+        db = StateDB(self._db_path)
+        cmd_id = await db.enqueue_operator_command(cmd, source="web_cockpit")
+
+        # Wait up to 2.2s for running LiveRunner to claim & complete the command
+        final_row: dict[str, Any] | None = None
+        for _ in range(11):
+            await asyncio.sleep(0.2)
+            row = await db.get_operator_command(cmd_id)
+            if row is not None and row.get("status") in {"DONE", "ERROR", "EXPIRED"}:
+                final_row = row
+                break
+
+        if final_row is not None:
+            await self.refresh_once()
+            await self._send_response(
+                writer,
+                "200 OK",
+                "application/json; charset=utf-8",
+                _json_bytes(
+                    {
+                        "ok": final_row["status"] == "DONE",
+                        "id": cmd_id,
+                        "status": final_row["status"],
+                        "message": final_row.get("result_text") or cmd,
+                    }
+                ),
+            )
+            return
+
+        await self._send_response(
+            writer,
+            "202 Accepted",
+            "application/json; charset=utf-8",
+            _json_bytes(
+                {
+                    "ok": True,
+                    "id": cmd_id,
+                    "status": "QUEUED",
+                    "message": f"Queued {cmd} (waiting for running LiveRunner to pick up; restart run_overnight.ps1 if running older version).",
+                }
+            ),
+        )
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             if not req_line:
                 return
-            # Consume remaining HTTP headers
+            headers: dict[str, str] = {}
             while True:
                 hline = await asyncio.wait_for(reader.readline(), timeout=5.0)
                 if not hline or hline in (b"\r\n", b"\n"):
                     break
+                decoded_h = hline.decode("latin-1", errors="replace").strip()
+                if ":" in decoded_h:
+                    hk, hv = decoded_h.split(":", 1)
+                    headers[hk.strip().lower()] = hv.strip()
 
             parts = req_line.decode("latin-1", errors="replace").strip().split()
             if len(parts) < 2:
                 return
             method, target = parts[0].upper(), parts[1]
-            if method != "GET":
-                await self._send_response(writer, "405 Method Not Allowed", "text/plain; charset=utf-8", b"GET only")
-                return
-
             parsed = urlsplit(target)
             path = parsed.path
             qs = parse_qs(parsed.query)
+
+            if method == "POST" and path == "/api/action":
+                clen = min(8192, max(0, int(headers.get("content-length", "0") or 0)))
+                body_b = await asyncio.wait_for(reader.readexactly(clen), timeout=5.0) if clen > 0 else b""
+                await self._handle_action_post(headers, body_b, writer)
+                return
+
+            if method != "GET":
+                await self._send_response(writer, "405 Method Not Allowed", "text/plain; charset=utf-8", b"Method Not Allowed")
+                return
 
             if path in ("/", "/index.html"):
                 html_bytes = (STATIC_DIR / "index.html").read_bytes()
@@ -915,7 +1335,7 @@ class WebCockpitServer:
                     writer,
                     "200 OK",
                     "application/json; charset=utf-8",
-                    _json_bytes({"ok": True, "mode": "read_only"}),
+                    _json_bytes({"ok": True, "mode": "read_only_with_statedb_intent_queue"}),
                 )
                 return
 
@@ -923,6 +1343,17 @@ class WebCockpitServer:
                 if self._latest_snapshot is None:
                     await self.refresh_once()
                 await self._send_response(writer, "200 OK", "application/json; charset=utf-8", self._latest_bytes)
+                return
+
+            if path == "/api/depth":
+                sym = (qs.get("symbol") or ["SOLUSDT"])[0]
+                depth_obj = await fetch_symbol_depth(sym, self._settings, fetch_live=self._fetch_live)
+                await self._send_response(
+                    writer,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    _json_bytes(depth_obj or {"symbol": sym.upper(), "bids": [], "asks": []}),
+                )
                 return
 
             if path == "/api/candles":

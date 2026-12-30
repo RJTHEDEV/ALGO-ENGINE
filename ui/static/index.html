@@ -11,6 +11,21 @@
 </head>
 <body>
   <div id="sort-announcer" class="visually-hidden" role="status" aria-live="polite"></div>
+  <p class="visually-hidden">Screen reader trading notifications</p>
+  <div id="a11y-live-alert" class="visually-hidden" aria-live="assertive"></div>
+
+  <!-- Persistent Toast Notification Region (Modern Web Guidance popover="manual") -->
+  <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>
+
+  <!-- Native Modal Confirmation Dialog for Operator Actions (Modern Web Guidance Rule 1) -->
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title" closedby="any">
+    <h1 id="confirm-dialog-title" class="dialog-title">Confirm Operator Action</h1>
+    <p id="confirm-dialog-desc" class="dialog-desc">Are you sure you want to queue this command for LiveRunner?</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn-ghost" autofocus>Cancel</button>
+      <button type="submit" value="confirm" id="confirm-dialog-submit" class="btn-action btn-danger">Confirm</button>
+    </form>
+  </dialog>
 
   <!-- Top Command Header -->
   <header class="topbar">
@@ -26,7 +41,7 @@
 
     <div class="topbar-telemetry">
       <div class="top-chip">
-        <span class="chip-label">Next 1h Close</span>
+        <span class="chip-label">Next 1h</span>
         <span id="sys-countdown" class="chip-val mono">--m --s</span>
       </div>
       <div class="top-chip">
@@ -38,13 +53,23 @@
         <span id="sys-universe" class="chip-val mono">40 Pairs</span>
       </div>
       <div class="top-chip">
-        <span class="chip-label">Telegram</span>
+        <span class="chip-label">TG</span>
         <span id="sys-tg" class="chip-val">OFF</span>
       </div>
       <div class="top-chip">
-        <span class="chip-label">StateDB</span>
+        <span class="chip-label">DB</span>
         <span id="sys-db-age" class="chip-val mono">--</span>
       </div>
+
+      <button type="button" id="btn-sound-toggle" class="btn-ghost" aria-pressed="true" title="Toggle fill &amp; TP audio chime">
+        🔔 Sound ON
+      </button>
+      <button type="button" id="btn-pause-resume" class="btn-ghost" title="Pause or resume new entries">
+        ⏸ Pause Entries
+      </button>
+      <button type="button" id="btn-flatten-all" class="btn-action btn-danger-outline" title="Emergency cancel orders &amp; flatten all open positions">
+        🚨 Flatten All
+      </button>
       <button type="button" id="btn-refresh" class="btn-ghost" title="Force immediate refresh (R)">
         ↻ Refresh
       </button>
@@ -81,23 +106,23 @@
         </div>
       </article>
 
-      <!-- Card 2: Slots, Leverage & Kill-Switch -->
+      <!-- Card 2: Slots, Net SL Risk Floor, Server-Side Stop Verification & Kill Switch -->
       <article class="glass-card kpi-card">
         <div class="kpi-head">
-          <span class="kpi-title">Risk Slots &amp; Kill Switch</span>
+          <span class="kpi-title">Risk Slots &amp; Stop Floor</span>
           <span id="kpi-risk-mode" class="pill pill-ok">FULL (100%)</span>
         </div>
         <div class="kpi-primary-row">
           <span id="kpi-slots" class="kpi-big mono">0 / 3</span>
           <div class="kpi-sub-col">
-            <span id="kpi-dir-split" class="sub-label mono">0L / 0S • Pend 0</span>
-            <span id="kpi-leverage" class="sub-val mono">Lev 0.00x / 3.0x</span>
+            <span id="kpi-dir-split" class="sub-label mono">0L / 0S • Quotes 0</span>
+            <span id="kpi-sl-floor" class="sub-val mono">Net SL Floor $0.00</span>
           </div>
         </div>
         <div class="meter-block">
           <div class="meter-labels">
-            <span>Daily Kill Switch</span>
-            <span id="kpi-ks-label" class="mono">0.0% / 10%</span>
+            <span id="kpi-sl-verified" class="mono">SL Protected 0/0 • Lev 0.00x</span>
+            <span id="kpi-ks-label" class="mono">KS 0.0% / 10%</span>
           </div>
           <div class="meter-track">
             <div id="kpi-ks-fill" class="meter-fill fill-safe" style="inline-size: 0%"></div>
@@ -153,24 +178,24 @@
       </article>
     </section>
 
-    <!-- Primary 2-Column Workspace: Left (Positions + Candlestick Chart) | Right (55-Pair Radar) -->
+    <!-- Primary 2-Column Workspace: Left (Positions + Chart/L2 Depth + Sizing Inspector) | Right (55-Pair Radar) -->
     <section class="workspace-grid">
       <div class="left-column">
-        <!-- Live Open Positions with Visual R-Multiple Progress Tracks -->
+        <!-- Live Open Positions with Visual R-Multiple Track, SL Lock Pin & Operator Controls -->
         <section class="glass-card section-card" aria-labelledby="positions-heading">
           <div class="section-header">
             <div class="section-title-group">
               <h2 id="positions-heading">Live Open Positions</h2>
               <span id="positions-count-pill" class="count-badge mono">0</span>
             </div>
-            <span class="section-hint">Click any position to inspect live chart &amp; SL/TP levels</span>
+            <span class="section-hint">◆ Amber/Green diamond = live server-side SL on R-track • Click card to inspect chart &amp; L2 book</span>
           </div>
           <div id="positions-container" class="positions-list">
             <div class="empty-state">No open positions — scanning watchlist for A+ breakouts.</div>
           </div>
         </section>
 
-        <!-- Interactive TradingView Lightweight Charts Candlestick & Strategy Overlay -->
+        <!-- Interactive Candlestick Chart + Live 50-Level L2 Depth Wall + Sizing & Feature Inspector -->
         <section class="glass-card section-card chart-section" aria-labelledby="chart-heading">
           <div class="section-header chart-header">
             <div class="chart-title-bar">
@@ -189,10 +214,39 @@
               </div>
             </div>
           </div>
-          <div class="chart-stage">
-            <div id="tv-chart" class="tv-chart-box"></div>
-            <canvas id="fallback-canvas" class="fallback-canvas" hidden></canvas>
-            <div id="chart-overlay-info" class="chart-overlay-meta mono"></div>
+
+          <!-- Trade Sizing & Feature Conviction Inspector Strip -->
+          <div id="sizing-inspector-strip" class="inspector-strip mono">
+            <span>Select any position or watchlist row to inspect ER72 exhaustion, Hurst H, 1R stop %, and vol-parity sizing.</span>
+          </div>
+
+          <!-- Split Chart + Live L2 Order-Book Depth Wall -->
+          <div class="chart-and-depth-grid">
+            <div class="chart-stage">
+              <div id="tv-chart" class="tv-chart-box"></div>
+              <canvas id="fallback-canvas" class="fallback-canvas" hidden></canvas>
+              <div id="chart-overlay-info" class="chart-overlay-meta mono"></div>
+            </div>
+
+            <aside class="depth-book-panel" aria-label="Live L2 Order Book Depth">
+              <div class="depth-head">
+                <span class="depth-title">L2 Liquidity Book</span>
+                <span id="depth-spread-lbl" class="mono text-muted">Sprd --</span>
+              </div>
+              <div class="depth-imb-wrap">
+                <div class="depth-imb-labels mono">
+                  <span id="depth-bid-tot" class="text-pos">Bid $--</span>
+                  <span id="depth-ask-tot" class="text-neg">Ask $--</span>
+                </div>
+                <div class="depth-imb-bar">
+                  <div id="depth-imb-bid-fill" class="depth-imb-bid" style="inline-size: 50%"></div>
+                </div>
+              </div>
+              <div id="depth-asks" class="depth-side depth-asks mono"></div>
+              <div id="depth-mid" class="depth-mid mono">--</div>
+              <div id="depth-bids" class="depth-side depth-bids mono"></div>
+              <div id="depth-walls" class="depth-walls mono"></div>
+            </aside>
           </div>
         </section>
       </div>
@@ -228,7 +282,7 @@
         <div tabindex="0" role="region" aria-labelledby="watchlist-caption" class="table-wrapper">
           <table id="watchlist-table" class="radar-table">
             <caption id="watchlist-caption" class="visually-hidden">
-              Live Watchlist Microstructure and Hot-Mover Readiness Matrix
+              Live Watchlist Microstructure, Price, 24h Volume and Hot-Mover Readiness Matrix
             </caption>
             <thead>
               <tr>
@@ -244,32 +298,42 @@
                 </th>
                 <th scope="col" data-type="number" data-col="2">
                   <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
-                    4h ADX <span class="sort-icon" aria-hidden="true"></span>
+                    Price <span class="sort-icon" aria-hidden="true"></span>
                   </button>
                 </th>
                 <th scope="col" data-type="number" data-col="3">
                   <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
-                    FlipΔ <span class="sort-icon" aria-hidden="true"></span>
+                    24h% <span class="sort-icon" aria-hidden="true"></span>
                   </button>
                 </th>
                 <th scope="col" data-type="number" data-col="4">
                   <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
-                    OBI <span class="sort-icon" aria-hidden="true"></span>
+                    Vol24h <span class="sort-icon" aria-hidden="true"></span>
                   </button>
                 </th>
                 <th scope="col" data-type="number" data-col="5">
                   <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
-                    OFI <span class="sort-icon" aria-hidden="true"></span>
+                    4h ADX <span class="sort-icon" aria-hidden="true"></span>
                   </button>
                 </th>
                 <th scope="col" data-type="number" data-col="6">
                   <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
-                    Tox <span class="sort-icon" aria-hidden="true"></span>
+                    FlipΔ <span class="sort-icon" aria-hidden="true"></span>
                   </button>
                 </th>
                 <th scope="col" data-type="number" data-col="7">
                   <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
-                    Sprd <span class="sort-icon" aria-hidden="true"></span>
+                    OBI <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="8">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    OFI <span class="sort-icon" aria-hidden="true"></span>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" data-col="9">
+                  <button type="button" commandfor="watchlist-table" command="--sort" aria-description="Sortable">
+                    Tox <span class="sort-icon" aria-hidden="true"></span>
                   </button>
                 </th>
               </tr>
@@ -290,10 +354,10 @@
           🧪 Shadow Arena &amp; Thompson Bandit
         </button>
         <button type="button" role="tab" id="tab-equity" aria-selected="false" tabindex="-1" data-panel="panel-equity">
-          📈 Equity Curve &amp; Closed Scorecard
+          📈 Equity Curve &amp; Per-Pod Scorecard
         </button>
         <button type="button" role="tab" id="tab-orders" aria-selected="false" tabindex="-1" data-panel="panel-orders">
-          ⚡ Execution Orders &amp; Risk Gate
+          ⚡ Working Triggers, Orders &amp; Risk Gate
         </button>
       </div>
 
@@ -312,7 +376,7 @@
           </div>
         </div>
 
-        <!-- Panel 3: Equity Curve & Closed Trades Scorecard -->
+        <!-- Panel 3: Equity Curve & Per-Pod / Directional Closed Scorecard -->
         <div role="tabpanel" id="panel-equity" aria-labelledby="tab-equity" hidden="until-found">
           <div class="panel-inner equity-panel-grid">
             <div class="equity-chart-wrap">
@@ -320,7 +384,8 @@
                 <h3>Equity &amp; Peak-to-Trough Drawdown History</h3>
                 <div id="closed-kpis" class="closed-kpi-pills mono"></div>
               </div>
-              <canvas id="equity-canvas" class="equity-canvas" width="760" height="220"></canvas>
+              <div id="closed-breakdowns" class="closed-breakdowns mono"></div>
+              <canvas id="equity-canvas" class="equity-canvas" width="760" height="210"></canvas>
             </div>
             <div class="closed-trades-wrap">
               <h3 class="subpanel-title">Recent Realized Closed Trades</h3>
@@ -329,16 +394,19 @@
           </div>
         </div>
 
-        <!-- Panel 4: Execution Orders & Risk Gate Audit -->
+        <!-- Panel 4: Live Exchange Triggers, Execution Orders & Risk Gate Audit -->
         <div role="tabpanel" id="panel-orders" aria-labelledby="tab-orders" hidden="until-found">
-          <div class="panel-inner orders-panel-grid">
-            <div>
-              <h3 class="subpanel-title">Recent Execution Orders &amp; L2 Shield Pulls</h3>
-              <div id="orders-list" class="audit-list mono"></div>
-            </div>
-            <div>
-              <h3 class="subpanel-title">RiskManager Gate, Trailing SL &amp; Radar Events</h3>
-              <div id="risk-events-list" class="audit-list mono"></div>
+          <div class="panel-inner">
+            <div id="exchange-triggers-strip" class="triggers-strip mono"></div>
+            <div class="orders-panel-grid">
+              <div>
+                <h3 class="subpanel-title">Recent Execution Orders &amp; L2 Shield Pulls</h3>
+                <div id="orders-list" class="audit-list mono"></div>
+              </div>
+              <div>
+                <h3 class="subpanel-title">RiskManager Gate, Trailing SL &amp; Operator Events</h3>
+                <div id="risk-events-list" class="audit-list mono"></div>
+              </div>
             </div>
           </div>
         </div>
