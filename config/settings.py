@@ -174,6 +174,37 @@ class Settings(BaseSettings):
         default=True,
         description="Restrict live L2 scalper sleeve new entries to MEAN_REVERTING_CHOP regime so MultiPod v2 owns trends.",
     )
+    dynamic_watchlist_enabled: bool = Field(
+        default=True,
+        description="Scan all ~850+ Bybit USDT linear perpetuals every 15m and hot-plug surging, dumping & new high-volume pairs.",
+    )
+    dynamic_watchlist_max_pairs: int = Field(
+        default=15,
+        ge=0,
+        le=60,
+        description="Maximum rotating dynamic hot-mover slots alongside the Core static watchlist.",
+    )
+    dynamic_watchlist_interval_seconds: int = Field(
+        default=900,
+        ge=60,
+        le=86400,
+        description="Exchange-wide dynamic hot-mover scan cadence in seconds (900 = 15m).",
+    )
+    dynamic_watchlist_min_turnover_usd: float = Field(
+        default=15_000_000.0,
+        ge=0.0,
+        description="Minimum 24h USD turnover required for dynamic watchlist inclusion.",
+    )
+    dynamic_watchlist_min_move_pct: float = Field(
+        default=6.0,
+        ge=0.0,
+        description="Minimum |24h % move| for SURGE/DUMP dynamic discovery (<$50M mega-vol pairs).",
+    )
+    dynamic_watchlist_min_age_hours: float = Field(
+        default=96.0,
+        ge=1.0,
+        description="Minimum listing age in hours (96h = 4 days) so 1h/4h indicators are warmed up before trading new listings.",
+    )
     signal_batch_window_seconds: float = Field(
         default=1.2,
         ge=0.0,

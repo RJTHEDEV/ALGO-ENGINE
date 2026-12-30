@@ -205,6 +205,8 @@ class TelegramController:
             return self._risk_menu_keyboard(confirm_flatten=True)
         if head == "/radar":
             return self._back_keyboard("/radar")
+        if head == "/hot":
+            return self._back_keyboard("/hot")
         if head == "/scorecard":
             return self._back_keyboard("/scorecard")
         if head == "/shadow":
@@ -434,7 +436,8 @@ class TelegramController:
                 "<b>Algo-Engine Remote Cockpit</b>\n"
                 "<code>/status</code> — Equity, UPL, Risk, Regime &amp; L2\n"
                 "<code>/positions</code> — Open trades + Lock BE / 50% / Close\n"
-                "<code>/radar</code> — Top watchlist L2 OBI &amp; Toxicity radar\n"
+                "<code>/radar</code> — Watchlist L2 + Hot-Mover Radar\n"
+                "<code>/hot</code> — Live Exchange-Wide Surgers, Dumpers &amp; New Pairs\n"
                 "<code>/chart</code> — 24h Equity &amp; Drawdown PNG chart\n"
                 "<code>/scorecard</code> — Closed-trade Win/Loss &amp; PnL\n"
                 "<code>/alerts [all|fills|critical]</code> — Push verbosity\n"
@@ -453,6 +456,9 @@ class TelegramController:
 
         if cmd == "/radar":
             return self._cmd_radar()
+
+        if cmd == "/hot":
+            return self._cmd_hot_movers()
 
         if cmd == "/scorecard":
             return await self._cmd_scorecard()
@@ -714,6 +720,7 @@ class TelegramController:
             "MID_TREND": 3,
             "CHOP": 4,
         }
+        dyn_map = getattr(r, "_dynamic_movers", {}) or {}
         for e in r._entries:
             sym = e.instrument.symbol
             sm = r._streams.get(e.broker)
@@ -737,7 +744,8 @@ class TelegramController:
                 st = "STALE"
             elif notes.get(sym) and st in {"MID_TREND", "CHOP", "-"}:
                 st = str(notes[sym])[:10]
-            rows.append((prio_map.get(st, 5), flip, sym.replace("USDT", ""), htf_lbl, flip, st, obi, tox))
+            disp_sym = f"*{sym.replace('USDT', '')[:7]}" if sym in dyn_map else sym.replace("USDT", "")[:8]
+            rows.append((prio_map.get(st, 5), flip, disp_sym, htf_lbl, flip, st, obi, tox))
 
         if not rows:
             return "<b>📡 Watchlist Scanner &amp; L2 Radar</b>\nWaiting for bar &amp; L2 streams..."
@@ -756,9 +764,44 @@ class TelegramController:
             )[:10]
             table_lines.append(f"{sym:<8} {htf_lbl:<4} {fl_s}  {st_short:<10} {obi:>+5.2f}  {tox:>4.2f}")
         body = html.escape("\n".join(table_lines))
+        hot_footer = ""
+        if dyn_map:
+            top_hot = sorted(dyn_map.values(), key=lambda c: c.activity_score, reverse=True)[:5]
+            hot_str = ", ".join(
+                f"{html.escape(c.symbol.replace('USDT', ''))}({c.price_change_24h_pct:+.0f}% ${c.turnover_24h_usd / 1e6:.0f}M)"
+                for c in top_hot
+            )
+            hot_footer = f"\n🔥 <b>Hot Movers ({len(dyn_map)}):</b> <code>{hot_str}</code> (<code>/hot</code>)"
         return (
             f"<b>📡 Scanner &amp; L2 Radar ({cocked} Cocked • {chop} Chop / {len(r._entries)} Pairs)</b>\n"
             f"<pre>{body}</pre>"
+            f"{hot_footer}"
+        )
+
+    def _cmd_hot_movers(self) -> str:
+        r = self._runner
+        dyn_map = getattr(r, "_dynamic_movers", {}) or {}
+        scanner = getattr(r, "_universe_scanner", None)
+        summary = scanner.last_scan_summary if scanner is not None else {}
+        scanned = int(summary.get("scanned_perps") or 0)
+        core_cnt = len(getattr(r, "_core_symbols", set()) or set())
+        if not dyn_map:
+            return (
+                f"<b>🔥 Exchange-Wide Hot-Mover Radar (0 Active | Core: {core_cnt})</b>\n"
+                "No non-core pairs currently active (waiting for scan or dynamic radar disabled)."
+            )
+        movers = sorted(dyn_map.values(), key=lambda c: c.activity_score, reverse=True)
+        tbl = ["SYM      TAG       24H%    VOL24H  SPRD", "---------------------------------------"]
+        for c in movers[:15]:
+            s_short = c.symbol.replace("USDT", "")[:8]
+            t_short = c.category_tag[:9]
+            vol_s = f"${c.turnover_24h_usd / 1e6:>5.0f}M"
+            tbl.append(
+                f"{s_short:<8} {t_short:<9} {c.price_change_24h_pct:>+5.1f}% {vol_s} {c.spread_bps:>4.1f}b"
+            )
+        return (
+            f"<b>🔥 Dynamic Hot-Mover Radar ({len(movers)} Hot + {core_cnt} Core | {scanned} Scanned)</b>\n"
+            f"<pre>{html.escape(chr(10).join(tbl))}</pre>"
         )
 
     def _cmd_shadow(self) -> str:

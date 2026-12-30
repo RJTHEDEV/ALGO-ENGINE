@@ -782,6 +782,44 @@ class BybitAdapter(BaseBroker):
 
         ws.all_liquidation_stream(symbol=instrument.symbol, callback=_on_message)
 
+    async def unsubscribe_symbol(
+        self,
+        instrument: Instrument,
+        timeframes: tuple[str, ...] = ("1h", "4h"),
+        *,
+        depth: int = 50,
+    ) -> None:
+        """Best-effort WebSocket topic unsubscription when a cooled-off dynamic symbol rotates out."""
+        try:
+            self.validate_instrument(instrument)
+        except Exception:
+            return
+        category = self._category_for(instrument.asset_class)
+        sym = instrument.symbol
+
+        kline_ws = self._ws_clients.get(self._kline_pool_key(category, sym)) or self._ws_clients.get(category)
+        if kline_ws is not None and hasattr(kline_ws, "unsubscribe"):
+            for tf in timeframes:
+                interval = _TIMEFRAME_TO_BYBIT_INTERVAL.get(tf)
+                if interval:
+                    try:
+                        kline_ws.unsubscribe(f"kline.{interval}.{sym}")
+                    except Exception:
+                        pass
+            if instrument.asset_class == AssetClass.CRYPTO_PERP:
+                try:
+                    kline_ws.unsubscribe(f"allLiquidation.{sym}")
+                except Exception:
+                    pass
+
+        l2_ws = self._ws_clients.get(self._l2_pool_key(category, sym)) or self._ws_clients.get(category)
+        if l2_ws is not None and hasattr(l2_ws, "unsubscribe"):
+            for topic in (f"orderbook.{depth}.{sym}", f"publicTrade.{sym}"):
+                try:
+                    l2_ws.unsubscribe(topic)
+                except Exception:
+                    pass
+
     def _ensure_private_ws(self) -> Any:
         if "private" not in self._ws_clients:
             from pybit.unified_trading import WebSocket

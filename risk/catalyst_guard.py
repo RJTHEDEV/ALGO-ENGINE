@@ -112,13 +112,7 @@ class CatalystGuard:
 
         # Map base ticker (e.g. "EGLD", "1000PEPE") and full symbol ("EGLDUSDT") -> canonical symbol
         self._ticker_to_symbol: dict[str, str] = {}
-        for s in watchlist_symbols:
-            sym = s.strip().upper()
-            if not sym:
-                continue
-            self._ticker_to_symbol[sym] = sym
-            if sym.endswith("USDT") and len(sym) > 4:
-                self._ticker_to_symbol[sym[:-4]] = sym
+        self.register_symbols(watchlist_symbols)
 
         self._seen_headlines: set[str] = set()
         self._last_poll_mono: float = 0.0
@@ -126,6 +120,16 @@ class CatalystGuard:
         self._breakeven_locks: dict[str, tuple[datetime, str]] = {}
         self._global_pause_until: tuple[datetime, str] | None = None
         self._last_assessments: list[dict[str, Any]] = []
+
+    def register_symbols(self, symbols: list[str] | tuple[str, ...] | set[str]) -> None:
+        """Register additional dynamic watchlist symbols so delisting/exploit headlines match immediately."""
+        for s in symbols:
+            sym = str(s).strip().upper()
+            if not sym:
+                continue
+            self._ticker_to_symbol[sym] = sym
+            if sym.endswith("USDT") and len(sym) > 4:
+                self._ticker_to_symbol[sym[:-4]] = sym
 
     @property
     def enabled(self) -> bool:

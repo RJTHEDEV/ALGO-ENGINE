@@ -47,6 +47,7 @@ from data.sentiment import BybitSentimentClient, SentimentSnapshot
 from data.stablecoin_liquidity import StablecoinLiquidityClient
 from data.store import TIMEFRAME_TO_TIMEDELTA
 from data.streams import LiveStreamManager
+from data.universe_scanner import DynamicMoverCandidate, DynamicUniverseConfig, DynamicUniverseScanner
 from execution.batch_ranker import SignalBatchRanker, score_entry_signal
 from execution.partial_tp import PartialTakeProfitManager, PartialTPConfig
 from execution.shadow_arena import ShadowArena
@@ -329,6 +330,18 @@ class LiveRunner:
         self._symbol_to_entry: dict[str, WatchlistEntry] = {
             e.instrument.symbol: e for e in self._entries
         }
+        self._core_symbols: set[str] = {e.instrument.symbol for e in self._entries}
+        self._dynamic_movers: dict[str, DynamicMoverCandidate] = {}
+        self._universe_scanner: DynamicUniverseScanner = DynamicUniverseScanner(
+            DynamicUniverseConfig(
+                enabled=settings.dynamic_watchlist_enabled,
+                max_dynamic_pairs=settings.dynamic_watchlist_max_pairs,
+                scan_interval_seconds=settings.dynamic_watchlist_interval_seconds,
+                min_turnover_24h_usd=settings.dynamic_watchlist_min_turnover_usd,
+                min_abs_move_24h_pct=settings.dynamic_watchlist_min_move_pct,
+                min_listing_age_hours=settings.dynamic_watchlist_min_age_hours,
+            )
+        )
         self._streams: dict[str, LiveStreamManager] = {
             name: LiveStreamManager(brk) for name, brk in self._brokers.items()
         }
@@ -529,6 +542,13 @@ class LiveRunner:
                     )
             await self._subscribe_entry_streams(entry)
 
+        # Hot-plug initial top surging, dumping, and newly-graduated high-volume Bybit movers alongside Core 40
+        if self._universe_scanner.config.enabled and "bybit" in self._brokers:
+            try:
+                await self.refresh_dynamic_watchlist_once()
+            except Exception as exc:
+                logger.warning("Initial dynamic universe scan skipped: %s", exc)
+
         # Cold-start warm replay: if ShadowArena has 0 activity after StateDB restore, replay last 36 seeded 1h bars
         if not self._shadow_arena.has_activity and self._entries:
             try:
@@ -582,6 +602,10 @@ class LiveRunner:
             asyncio.create_task(self._watchdog_loop(), name="watchdog_loop"),
             asyncio.create_task(self._daily_digest_loop(), name="daily_digest_loop"),
         ]
+        if self._universe_scanner.config.enabled and "bybit" in self._brokers:
+            self._tasks.append(
+                asyncio.create_task(self._dynamic_watchlist_loop(), name="dynamic_watchlist_loop")
+            )
 
     async def stop(self) -> None:
         """Graceful shutdown: stop loops, cancel open working orders, log final state, disconnect."""
@@ -1961,10 +1985,15 @@ class LiveRunner:
                     )
 
                     cat_veto, _ = self._catalyst_guard.is_entry_vetoed(sym)
+                    dyn_cand = self._dynamic_movers.get(sym)
                     row_info: dict[str, Any] = {
                         "note": "CATALYST" if cat_veto else self._last_symbol_note.get(sym, ""),
                         "adx_thr": scan_adx_thr,
                     }
+                    if dyn_cand is not None:
+                        row_info["hot_tag"] = dyn_cand.category_tag
+                        row_info["vol_24h_m"] = round(dyn_cand.turnover_24h_usd / 1_000_000.0, 1)
+                        row_info["chg_24h_pct"] = round(dyn_cand.price_change_24h_pct, 1)
                     if scan_info is not None:
                         row_info.update(scan_info)
                     if micro is not None:
@@ -2066,6 +2095,13 @@ class LiveRunner:
                 }
                 state_batch["macro_shield"] = self._macro_shield.status()
                 state_batch["catalyst_guard"] = self._catalyst_guard.status()
+                state_batch["dynamic_universe"] = {
+                    **self._universe_scanner.last_scan_summary,
+                    "enabled": self._universe_scanner.config.enabled,
+                    "core_count": len(self._core_symbols),
+                    "dynamic_count": len(self._dynamic_movers),
+                    "dynamic_active": [c.to_dict() for c in self._dynamic_movers.values()],
+                }
                 state_batch["active_strategy"] = self._strategy.strategy_id
                 if hasattr(self._strategy, "export_state"):
                     state_batch["strategy_owner_state"] = self._strategy.export_state()
@@ -2125,6 +2161,152 @@ class LiveRunner:
                 await self.reconcile_once()
             except Exception:
                 logger.exception("Error during broker reconciliation")
+
+    async def refresh_dynamic_watchlist_once(self) -> dict[str, list[str]]:
+        """Scan all Bybit USDT perps, hot-plug surging/dumping/new movers, and evict flat cooled-off pairs."""
+        if not self._universe_scanner.config.enabled or "bybit" not in self._brokers:
+            return {"added": [], "evicted": [], "retained": []}
+        brk = self._brokers["bybit"]
+        if not hasattr(brk, "_ensure_http") or "bybit" not in self._streams:
+            return {"added": [], "evicted": [], "retained": []}
+
+        vetoes = set((self._catalyst_guard.status() or {}).get("vetoed_symbols") or [])
+        candidates = await self._universe_scanner.scan_bybit(
+            brk._ensure_http(),
+            core_symbols=self._core_symbols,
+            active_dynamic_symbols=set(self._dynamic_movers.keys()),
+            vetoed_symbols=vetoes,
+            account_equity_usd=self._broker_equities.get("bybit") or None,
+        )
+        desired_by_sym = {c.symbol: c for c in candidates}
+        # Always adopt any pre-existing open Bybit perp/spot position not in Core 40 so restarts never orphan exits/SLs
+        adopted_open_syms: set[str] = set()
+        for pos_sym, pos_obj in list(self._positions.items()):
+            if (
+                not pos_obj.is_flat
+                and pos_sym not in self._symbol_to_entry
+                and pos_sym not in desired_by_sym
+                and pos_obj.instrument.asset_class in {AssetClass.CRYPTO_PERP, AssetClass.CRYPTO_SPOT}
+            ):
+                adopted_open_syms.add(pos_sym)
+                desired_by_sym[pos_sym] = DynamicMoverCandidate(
+                    symbol=pos_sym,
+                    instrument=pos_obj.instrument,
+                    category_tag="OPEN_POS",
+                    turnover_24h_usd=0.0,
+                    open_interest_usd=0.0,
+                    price_change_24h_pct=0.0,
+                    spread_bps=0.0,
+                    funding_rate=0.0,
+                    listing_age_days=99.0,
+                    min_order_notional_usd=5.0,
+                    activity_score=999.0,
+                )
+
+        primary_tf = (
+            next((e.timeframe for e in self._entries if e.broker == "bybit"), None)
+            or self._strategy.timeframes[0]
+        )
+        all_tfs = tuple([primary_tf] + [tf for tf in self._strategy.timeframes if tf != primary_tf])
+        stream_mgr = self._streams["bybit"]
+
+        evicted: list[str] = []
+        retained: list[str] = []
+
+        # 1. Evict cooled-off dynamic pairs ONLY when completely flat and with zero working/reserved orders
+        for sym in list(self._dynamic_movers.keys()):
+            if sym in desired_by_sym:
+                self._dynamic_movers[sym] = desired_by_sym[sym]
+                retained.append(sym)
+                continue
+            pos = self._positions.get(sym)
+            has_open_pos = pos is not None and not pos.is_flat
+            if has_open_pos or sym in self._inflight_orders or sym in self._optimistic_reservations:
+                retained.append(sym)
+                continue
+            entry_old = self._symbol_to_entry.pop(sym, None)
+            self._dynamic_movers.pop(sym, None)
+            self._last_symbol_note.pop(sym, None)
+            self._entries = [e for e in self._entries if e.instrument.symbol != sym]
+            if entry_old is not None:
+                await stream_mgr.unsubscribe_symbol(entry_old.instrument, all_tfs)
+            evicted.append(sym)
+
+        # 2. Seed warmup bars and hot-plug newly discovered movers up to max_dynamic_pairs (always allowing adopted open positions)
+        added: list[str] = []
+        warmup_bars = max(self._strategy.lookback_bars + 10, 250)
+        end_utc = utc_now()
+        for sym, cand in desired_by_sym.items():
+            if sym in self._symbol_to_entry:
+                continue
+            if (
+                sym not in adopted_open_syms
+                and len(self._dynamic_movers) >= self._universe_scanner.config.max_dynamic_pairs
+            ):
+                break
+            entry_new = WatchlistEntry(broker="bybit", instrument=cand.instrument, timeframe=primary_tf)
+            for tf in all_tfs:
+                tf_delta = TIMEFRAME_TO_TIMEDELTA.get(tf)
+                if tf_delta is None:
+                    continue
+                tf_bars = warmup_bars if tf == primary_tf else max(45, warmup_bars // 2)
+                start_utc = end_utc - tf_delta * int(tf_bars * 1.5)
+                try:
+                    hist_bars = await brk.fetch_historical_bars(cand.instrument, tf, start_utc, end_utc)
+                    if hist_bars:
+                        hist_df = bars_to_dataframe(hist_bars)
+                        stream_mgr.seed_bars(cand.instrument, tf, hist_df)
+                        if tf == primary_tf:
+                            self._l2_scalper_sleeve.seed_symbol_bars(sym, hist_df)
+                            for s_acc in self._shadow_arena._accounts.values():
+                                if hasattr(s_acc.strategy, "seed_symbol_bars"):
+                                    s_acc.strategy.seed_symbol_bars(sym, hist_df)
+                except Exception as exc:
+                    logger.debug("Dynamic warmup seed skipped for %s (%s): %s", sym, tf, exc)
+
+            await self._subscribe_entry_streams(entry_new, resync_l2=True)
+            self._entries.append(entry_new)
+            self._symbol_to_entry[sym] = entry_new
+            self._dynamic_movers[sym] = cand
+            self._catalyst_guard.register_symbols([sym])
+            added.append(sym)
+            await asyncio.sleep(0.05)
+
+        if added or evicted:
+            add_preview = ", ".join(
+                f"{s.replace('USDT', '')}({self._dynamic_movers[s].category_tag} {self._dynamic_movers[s].price_change_24h_pct:+.0f}%)"
+                for s in added[:5]
+            )
+            logger.info(
+                "Dynamic Hot-Mover Radar rotated: +%d added (%s), -%d evicted | Active: %d Core + %d Hot",
+                len(added),
+                add_preview or "none",
+                len(evicted),
+                len(self._core_symbols),
+                len(self._dynamic_movers),
+            )
+            if added:
+                self._recent_events.appendleft(
+                    {
+                        "ts": utc_now().strftime("%Y-%m-%d %H:%M"),
+                        "type": "HOT_RADAR",
+                        "symbol": "BYBIT",
+                        "detail": f"+{len(added)} movers ({add_preview})",
+                    }
+                )
+
+        return {"added": added, "evicted": evicted, "retained": retained}
+
+    async def _dynamic_watchlist_loop(self) -> None:
+        interval = max(60, int(self._universe_scanner.config.scan_interval_seconds))
+        while self._running:
+            await asyncio.sleep(interval)
+            if not self._running:
+                break
+            try:
+                await self.refresh_dynamic_watchlist_once()
+            except Exception as exc:
+                logger.warning("Dynamic watchlist scan iteration failed: %s", exc)
 
     async def _heartbeat_loop(self) -> None:
         while self._running:

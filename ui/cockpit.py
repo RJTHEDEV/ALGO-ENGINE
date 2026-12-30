@@ -145,7 +145,11 @@ def _build_header_and_alert(data: dict[str, Any], settings: Settings) -> tuple[P
     h.append(f"ALGO-ENGINE [{mode_label}] ", style="bold cyan")
     h.append(f"[{hb_status} {hb_age_str}] ", style=hb_style)
     h.append(f"Next 1h: {_next_hour_countdown()} ", style="white")
-    h.append(f"| Pairs:{data['watchlist_count']} ", style="dim")
+    dyn_u = data.get("dynamic_universe") or {}
+    dyn_cnt = int(dyn_u.get("dynamic_count") or len(dyn_u.get("dynamic_active") or []))
+    core_cnt = int(data.get("core_watchlist_count") or max(0, data["watchlist_count"] - dyn_cnt))
+    pairs_lbl = f"{data['watchlist_count']}({core_cnt}+{dyn_cnt}Hot)" if dyn_cnt > 0 else f"{data['watchlist_count']}"
+    h.append(f"| Pairs:{pairs_lbl} ", style="cyan" if dyn_cnt > 0 else "dim")
     h.append(f"| TG:{'ON' if tg_on else 'OFF'} ", style="cyan" if tg_on else "dim")
     ib_txt = f"ON(${float(ib.get('equity', 0.0)):,.2f})" if ib.get("connected") else "OFF"
     h.append(f"| IBKR:{ib_txt} ", style="cyan" if ib.get("connected") else "dim")
@@ -668,6 +672,12 @@ def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13, f
             tox_s = f"[{'bold red' if tox > 0.65 else ('yellow' if tox > 0.45 else 'dim')}]{tox:.2f}[/]" if tox is not None else "[dim]-[/dim]"
             f8h = funding_map.get(sym)
             f8h_s = f"{f8h:+.3f}%" if f8h is not None else "-"
+            hot_tag = str(m.get("hot_tag") or "")
+            sym_disp = f"{sym.replace('USDT', '')}[bold yellow]*[/bold yellow]" if hot_tag else sym.replace("USDT", "")
+            if hot_tag and ("MID-TREND" in state_s or state_s == "[dim]-[/dim]"):
+                chg_p = float(m.get("chg_24h_pct") or 0.0)
+                tag_col = "green" if "SURGE" in hot_tag else ("red" if "DUMP" in hot_tag else "yellow")
+                state_s = f"[{tag_col}]{hot_tag[:6]} {chg_p:+.0f}%[/{tag_col}]"
             if full_width:
                 hwk = m.get("hawkes")
                 if m.get("hawkes_exh"):
@@ -680,9 +690,9 @@ def _build_watchlist_matrix_panel(data: dict[str, Any], *, max_rows: int = 13, f
                 cvd_s = f"{cvd:+.0f}" if cvd is not None else "-"
                 ll = m.get("ll")
                 ll_s = f"{ll:+.1f}" if ll is not None else "-"
-                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, ofi_s, hwk_s, cvd_s, tox_s, ll_s, f8h_s)
+                t.add_row(sym_disp, htf_s, fl_s, state_s, sprd, obi_s, ofi_s, hwk_s, cvd_s, tox_s, ll_s, f8h_s)
             else:
-                t.add_row(sym.replace("USDT", ""), htf_s, fl_s, state_s, sprd, obi_s, ofi_s, tox_s, f8h_s)
+                t.add_row(sym_disp, htf_s, fl_s, state_s, sprd, obi_s, ofi_s, tox_s, f8h_s)
     else:
         t.add_row("[dim]No watchlist loaded[/dim]", *(["-"] * (11 if full_width else 8)))
     return Panel(t, border_style="cyan", padding=(0, 1))
@@ -948,6 +958,21 @@ def _build_intel_and_pods_panel(data: dict[str, Any]) -> Layout:
         )
         bn = ", ".join(urot.get("benched") or []) or "None"
         left_t.add_row("Universe Rotator", ld_txt, f"Exhaustion Benched(ER>0.355): {bn}")
+
+    dyn_info = data.get("dynamic_universe") or {}
+    if isinstance(dyn_info, dict) and dyn_info.get("enabled"):
+        d_act = dyn_info.get("dynamic_active") or []
+        d_max = int(dyn_info.get("max_dynamic_pairs") or 15)
+        d_scan = int(dyn_info.get("scanned_perps") or 0)
+        preview = ", ".join(
+            f"{str(it.get('symbol', '')).replace('USDT', '')}({float(it.get('chg_24h_pct', 0)):+.0f}%)"
+            for it in d_act[:6]
+        ) or "Scanning..."
+        left_t.add_row(
+            "Dynamic Hot Radar",
+            f"[bold yellow]{len(d_act)}/{d_max} HOT[/bold yellow] ({d_scan} scanned)",
+            preview,
+        )
 
     evo = data.get("evolution_manifest") or {}
     if isinstance(evo, dict) and isinstance(evo.get("incumbent"), dict):

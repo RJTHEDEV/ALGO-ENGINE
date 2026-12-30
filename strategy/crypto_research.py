@@ -72,7 +72,7 @@ def _htf_ema_bias(ltf: pd.DataFrame, bars_by_tf: dict[str, pd.DataFrame], trend_
         if trend_tf in bars_by_tf and not bars_by_tf[trend_tf].empty
         else _resample_ohlcv(ltf, trend_tf)
     )
-    if len(htf) < slow + 1:
+    if len(htf) < max(20, fast + 5):
         return 0
     c = htf["close"].to_numpy(dtype=float)
     ef = _ema(c, fast)[-1]

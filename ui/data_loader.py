@@ -198,7 +198,7 @@ async def _fetch_dashboard_data(
                     "('risk_throttle', 'risk_runtime_state', 'l2_telemetry', 'exec_metrics', 'market_regime', "
                     "'regime_posterior', 'recent_events', 'meta_filter', 'active_drift', 'market_intel', "
                     "'macro_shield', 'catalyst_guard', 'beta_hedge', 'shadow_leaderboard', 'bandit_summary', "
-                    "'alpha_decay_state', 'universe_rotation', 'active_strategy')"
+                    "'alpha_decay_state', 'universe_rotation', 'dynamic_universe', 'active_strategy')"
                 )
                 for k, raw_val in await cur.fetchall():
                     if k and raw_val is not None:
@@ -221,6 +221,17 @@ async def _fetch_dashboard_data(
     except Exception:
         pass
     watchlist_symbols = [e.instrument.symbol for e in watchlist_entries]
+    core_watchlist_count = len(watchlist_symbols)
+    dyn_u = bot_kv.get("dynamic_universe") if isinstance(bot_kv.get("dynamic_universe"), dict) else {}
+    for dyn_item in dyn_u.get("dynamic_active") or []:
+        if isinstance(dyn_item, dict) and dyn_item.get("symbol"):
+            ds = str(dyn_item["symbol"])
+            if ds not in watchlist_symbols:
+                watchlist_symbols.append(ds)
+    l2_kv = bot_kv.get("l2_telemetry") if isinstance(bot_kv.get("l2_telemetry"), dict) else {}
+    for ps_sym in (l2_kv.get("per_sym") or {}).keys():
+        if ps_sym not in watchlist_symbols:
+            watchlist_symbols.append(str(ps_sym))
 
     positions: list[Position] = []
     closed_pnl_rows: list[dict[str, Any]] = []
@@ -400,6 +411,8 @@ async def _fetch_dashboard_data(
         "funding_by_sym": funding_by_sym,
         "watchlist_symbols": watchlist_symbols,
         "watchlist_count": len(watchlist_symbols),
+        "core_watchlist_count": core_watchlist_count,
+        "dynamic_universe": dyn_u,
         "live_pos_error": live_pos_error,
         "risk_throttle": str(bot_kv.get("risk_throttle") or "FULL|1.00|0.0000"),
         "risk_runtime_state": bot_kv.get("risk_runtime_state") if isinstance(bot_kv.get("risk_runtime_state"), dict) else {},

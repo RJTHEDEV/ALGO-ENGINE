@@ -80,6 +80,7 @@ Continuously enforced by static AST and runtime tests in `tests/test_architectur
 ### Primary Alpha Engine (`multipod` — Default)
 - **Dual Trend Pods (`1h` entry / `4h` trend) with Restart-Safe Ownership:** Pairs `SupertrendADX(mult=3.5, ADX>=28)` with `ChandelierTrend(22, 3.0x ATR, 4h ADX>=28)` inside `MultiPodStrategy`. Persists per-symbol pod ownership (`strategy_owner_state`) in `StateDB` across restarts (with cold-restart holding-pod inference) so a restart never hands an open `ChandelierTrend` winner to `SupertrendADX` for a premature `FLAT` exit, and ranks simultaneous top-of-hour breakouts by `4h ADX * Bandit` conviction (`SignalBatchRanker`).
 - **72-Hour Vertical Exhaustion Gate (`ER72 <= 0.355`):** `HurstUniverseRotator` computes Kaufman's 3-day Efficiency Ratio and benches late vertical chase entries (`ER72 > 0.355`) while prioritizing coiled breakout setups (`Coiled`) and persistent trend leaders (`Lead`).
+- **Exchange-Wide Dynamic Hot-Mover & New-Listing Radar (`data/universe_scanner.py`):** Scans all ~850+ Bybit USDT linear perpetuals every 15 minutes (`get_tickers` + cached `get_instruments_info`) and hot-plugs up to **15 rotating dynamic slots** alongside the permanent **Core 40** (`55` max live pairs) for high-volume surgers (`>= +6%`), hard dumpers (`<= -6%`), newly-graduated Innovation/Mainnet listings (`>= 96h` / 4 days old), and `$50M+` volume leaders—filtering out TradFi stocks/ETFs/commodities, wide spreads (`> 12 bps`), extreme funding (`> 0.75%`), `$12+` min-lot traps, and `CatalystGuard` vetoes while protecting open positions from eviction until flat.
 - **2-Stage Climax Partial Take-Profit + Gated Monotonic Trailing Stop:** Banks a `20%` profit slice via reduce-only maker order at `+4.0R` and a second `25%` parabolic climax slice at `+7.0R` (with small-account `min_qty` and `$5.00` runner-notional safety), leaves the initial structural stop untouched below `+1.5R` (preventing premature `0R` stop-choking), locks server-side SL to fee-buffered breakeven at `+1.5R`, and engages a `2.5x ATR` monotonic trail once profit reaches `>= +2.5R`.
 - **Capitulation Blow-Off, Bounded Soft-Trim & Small-Account Min-Lot Risk Guards:** `RiskManager` and `OrderSizingPipeline` automatically veto blown-out initial stops (`> 30%` 1R distance), bound stacked auxiliary soft macro/venue haircuts (`corr * sentiment * breadth * dvol`) at `>= 0.70x` (preserving full `vol_scale` parity and `0.25x` CUSUM alpha-decay authority without crushing A+ setups down to min-lot size), and cap `$5.50` exchange minimum-lot rounding so a minimum contract can never override the account's dollar risk ceiling.
 
@@ -205,7 +206,7 @@ Algo-engine/
 │   ├── cockpit.py                   # 4-Tab Rich terminal layout builder ([1] Overview [2] Watchlist [3] Orders [4] Intel & Pods)
 │   └── data_loader.py               # Strictly read-only StateDB + TUI-silenced persistent Bybit HTTP snapshot loader
 ├── scripts/                         # Launchers, dashboard, 3Y & 287h L2 validators, universe screeners & emergency utilities
-└── tests/                           # 187-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
+└── tests/                           # 190-test pytest suite (unit, async execution, L2 tick/bar parity & AST architecture invariants)
 ```
 
 ---
@@ -256,6 +257,7 @@ Key `.env` variables (see `config/.env.example` for the full list):
 | `MAKER_MAX_ADVERSE_LEAD_LAG_BPS` | `16.0` | Cross-venue Binance+Coinbase fair-value adverse pull threshold (`16 bps`) |
 | `MAKER_FALLBACK_TO_IOC_ON_CLEAN_TIMEOUT` | `true` | Crosses remaining directional breakout qty via `IOC` on a clean `45s` timeout (`<= 25 bps` drift; skipped on pulls & `maker_only`) |
 | `ENABLE_L2_CHOP_SCALPER` | `false` | Enables live `1s` `scalper_v2` sleeve on tight-spread majors during `CHOP` (`ShadowArena` always active) |
+| `DYNAMIC_WATCHLIST_ENABLED` / `DYNAMIC_WATCHLIST_MAX_PAIRS` | `true` / `15` | Scans all ~850+ Bybit USDT perps every 15m and hot-plugs up to `15` surging, dumping & new (`>= 96h`) crypto movers |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | `""` | Enables mobile notifications & two-way Telegram remote control |
 | `GEMINI_API_KEY` | `""` | *(Optional)* Upgrades `CatalystGuard` from deterministic keyword rules to `gemini-3.5-flash-lite` |
 
@@ -355,7 +357,8 @@ When `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set in `.env`, the bot push
 |---|---|
 | `/status` | Live equity, UPL, open slot utilization, drawdown meter, regime & interactive inline button menu |
 | `/positions` | Open positions with live UPL, SL distance, age, and one-tap **Lock BE / Close 50% / Close 100%** buttons |
-| `/radar` | Top watchlist setups ranked by proximity to flip + live L2 OBI & VPIN toxicity |
+| `/radar` | Top watchlist setups (Core 40 + `*` Hot Movers) ranked by proximity to flip + live L2 OBI & VPIN toxicity |
+| `/hot` | Live Exchange-Wide Hot-Mover Radar card (`SURGE`, `DUMP`, `NEW`, `HIGH_VOL`, 24h `%` & `$M` turnover) |
 | `/chart` | Renders & sends a dark-mode 24-hour Equity & Drawdown PNG chart directly to Telegram |
 | `/scorecard` | Realized closed-trade win rate, profit factor, average win/loss, and net PnL |
 | `/shadow` | Live Shadow Arena pod leaderboard, Thompson Bandit weights & CUSUM alpha-decay status |

@@ -405,6 +405,7 @@ class LiveStreamManager:
         self._ob_subscribed: set[str] = set()
         self._trade_subscribed: set[str] = set()
         self._liq_subscribed: set[str] = set()
+        self._unsubscribed_symbols: set[str] = set()
         self._book_listeners: dict[str, list[OrderBookListener]] = defaultdict(list)
         self._trade_listeners: dict[str, list[TradeTickListener]] = defaultdict(list)
         self._resync_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -467,6 +468,7 @@ class LiveStreamManager:
         listener: StreamListener,
     ) -> None:
         """Register a listener and subscribe to live bars on the underlying broker."""
+        self._unsubscribed_symbols.discard(instrument.symbol)
         key = (instrument.symbol, instrument.asset_class, timeframe)
         if listener not in self._listeners[key]:
             self._listeners[key].append(listener)
@@ -485,6 +487,7 @@ class LiveStreamManager:
         if not hasattr(self._broker, "subscribe_orderbook"):
             return
         sym = instrument.symbol
+        self._unsubscribed_symbols.discard(sym)
         self._orderbooks.setdefault(sym, LocalOrderBook(sym, depth=depth))
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
         if listener is not None and listener not in self._book_listeners[sym]:
@@ -504,6 +507,7 @@ class LiveStreamManager:
     ) -> None:
         """Subscribe to public trade tape ticks and update rolling CVD / VPIN state."""
         sym = instrument.symbol
+        self._unsubscribed_symbols.discard(sym)
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
         if listener is not None and listener not in self._trade_listeners[sym]:
             self._trade_listeners[sym].append(listener)
@@ -533,14 +537,46 @@ class LiveStreamManager:
     async def subscribe_liquidations(self, instrument: Instrument) -> None:
         """Subscribe to real-time forced liquidation prints and route into ``MicrostructureTracker``."""
         sym = instrument.symbol
+        self._unsubscribed_symbols.discard(sym)
         if sym in self._liq_subscribed or not hasattr(self._broker, "subscribe_liquidations"):
             return
         self._trackers.setdefault(sym, MicrostructureTracker(sym))
         self._liq_subscribed.add(sym)
         await self._broker.subscribe_liquidations(instrument, self._handle_trade_tick)
 
+    async def unsubscribe_symbol(
+        self,
+        instrument: Instrument,
+        timeframes: tuple[str, ...] = ("1h", "4h"),
+        *,
+        depth: int = 50,
+    ) -> None:
+        """Unsubscribe and release buffers/listeners for an evicted dynamic symbol."""
+        sym = instrument.symbol
+        self._unsubscribed_symbols.add(sym)
+        for key in [k for k in list(self._listeners.keys()) if k[0] == sym]:
+            self._listeners.pop(key, None)
+        for key in [k for k in list(self._bar_subscribed) if k[0] == sym]:
+            self._bar_subscribed.discard(key)
+        for key in [k for k in list(self._buffers.keys()) if k[0] == sym]:
+            self._buffers.pop(key, None)
+
+        self._ob_subscribed.discard(sym)
+        self._trade_subscribed.discard(sym)
+        self._liq_subscribed.discard(sym)
+        self._book_listeners.pop(sym, None)
+        self._trade_listeners.pop(sym, None)
+        self._orderbooks.pop(sym, None)
+        self._trackers.pop(sym, None)
+        self._resync_locks.pop(sym, None)
+
+        if hasattr(self._broker, "unsubscribe_symbol"):
+            await self._broker.unsubscribe_symbol(instrument, timeframes, depth=depth)
+
     async def _handle_orderbook_frame(self, instrument: Instrument, frame: dict[str, Any]) -> None:
         sym = instrument.symbol
+        if sym in self._unsubscribed_symbols:
+            return
         book = self._orderbooks.setdefault(sym, LocalOrderBook(sym))
         tracker = self._trackers.setdefault(sym, MicrostructureTracker(sym))
 
@@ -619,6 +655,8 @@ class LiveStreamManager:
                 await res
 
     async def _handle_trade_tick(self, tick: TradeTick) -> None:
+        if tick.symbol in self._unsubscribed_symbols:
+            return
         tracker = self._trackers.setdefault(tick.symbol, MicrostructureTracker(tick.symbol))
         state = tracker.on_trade(tick)
         for listener in list(self._trade_listeners.get(tick.symbol, [])):
@@ -627,6 +665,8 @@ class LiveStreamManager:
                 await res
 
     async def _on_bar(self, bar: Bar) -> None:
+        if bar.instrument.symbol in self._unsubscribed_symbols:
+            return
         key = (bar.instrument.symbol, bar.instrument.asset_class, bar.timeframe)
         self._buffers[key].append(bar)
         df = self.get_dataframe(bar.instrument, bar.timeframe)
